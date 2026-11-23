@@ -2,7 +2,7 @@
 
 Status: release policy and operational checklist.
 
-Fresh as of: 2026-10-28.
+Fresh as of: 2026-11-23.
 
 Revalidate or delete when: the release target matrix, qualification lifecycle, package
 platforms, artifact channel, compatibility policy, signing/checksum policy, release
@@ -22,6 +22,12 @@ section that becomes the release notes) gets a plain-English editing pass before
 version PR merges. Cut stock phrasing such as em-dash asides, bolded list headers and
 "not X but Y" sentences. Then check each rewritten sentence against the original,
 because plain rewrites of technical claims are where meaning drifts.
+
+After a version ships, add a short post in `site/blog/<version>/index.html`
+and link it from the top of `site/blog/index.html`. Pick a change a reader can
+recognize, give a concrete example, and link to the tagged release for the full
+change list. Use the release's GitHub `publishedAt` in the HTML time element
+and display its calendar date in America/Los_Angeles.
 
 **1.0 remains stopped.** No exact target is promoted, and the public-contract,
 extended-fuzz, security-review, target-qualification, and final-candidate evidence has

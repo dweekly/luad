@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>One loop was costing us a whole function · luad</title>
+  <meta name="description" content="A small fix kept a changing value inside a loop from wiping out useful answers elsewhere in the function.">
+  <meta name="color-scheme" content="dark">
+  <link rel="canonical" href="https://dweekly.github.io/luad/blog/0.3.1/">
+  <link rel="icon" href="../../favicon.ico" sizes="any">
+  <link rel="stylesheet" href="../../styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap">
+  <header class="shell masthead">
+    <a class="blog-brand" href="../../"><img src="../../logo.png" width="30" height="30" alt=""> luad</a>
+    <nav aria-label="Primary">
+      <a href="../">Release blog</a>
+      <a href="../../#install">Install</a>
+      <a href="https://github.com/dweekly/luad">GitHub</a>
+    </nav>
+  </header>
+  <main class="shell blog-main" id="main">
+    <article class="release-post">
+      <p class="blog-meta">luad 0.3.1 · Released <time datetime="2026-09-19T18:21:04Z">September 19, 2026</time></p>
+      <h1>One loop was costing us a whole function</h1>
+      <p>To figure out what argument a Lua 5.1 call receives, luad follows the places its value could have come from. Loops made that surprisingly expensive. On each trip around a loop the description of a changing value could get longer. Eventually luad would spend its whole allowance on that one function. Even a straightforward call after the loop could come back with “analysis limit.”</p>
+      <p>The fix is to let go of the one value that keeps changing. After a bounded number of trips around the loop, luad marks that value uncertain and carries on. Calls elsewhere in the function can still get an exact answer.</p>
+      <p>On a collection of 260 firmware files, the number of results marked <code>analysis-limit</code> fell from 144 to 17. Those are counts of answers, and several can come from one file. This was also the release that put the crescent-moon logo on the README and started publishing test coverage from Linux.</p>
+      <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.3.1">Full release notes and downloads for 0.3.1</a></p>
+    </article>
+    <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>
+  </main>
+</div>
+</body>
+</html>

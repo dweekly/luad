@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Who calls this function? · luad</title>
+  <meta name="description" content="Start with a function in compiled router software and work backward to the call sites and arguments luad can identify.">
+  <meta name="color-scheme" content="dark">
+  <link rel="canonical" href="https://dweekly.github.io/luad/blog/0.4.0/">
+  <link rel="icon" href="../../favicon.ico" sizes="any">
+  <link rel="stylesheet" href="../../styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap">
+  <header class="shell masthead">
+    <a class="blog-brand" href="../../"><img src="../../logo.png" width="30" height="30" alt=""> luad</a>
+    <nav aria-label="Primary">
+      <a href="../">Release blog</a>
+      <a href="../../#install">Install</a>
+      <a href="https://github.com/dweekly/luad">GitHub</a>
+    </nav>
+  </header>
+  <main class="shell blog-main" id="main">
+    <article class="release-post">
+      <p class="blog-meta">luad 0.4.0 · Released <time datetime="2026-10-27T18:17:56Z">October 27, 2026</time></p>
+      <h1>Who calls this function?</h1>
+      <p>Say you’ve found the function that reads a file on a router. Your next question might be which bit of the web interface calls it, and what filename it passes. A list of every string in the firmware makes that a long afternoon. In 0.4.0, <code>luad callers</code> starts with the function and looks one call back through the Lua 5.1 files you give it.</p>
+      <p>The short answer fits in a terminal. You might see a quoted filename or <code>param#0</code>, meaning the caller passed along its own first argument. The report also counts the calls it couldn’t attribute. That distinction matters when a search comes back empty. You can save an export and ask the example reader for callers offline, with the input files and their identities still attached.</p>
+      <p>Another everyday question is whether two builds changed. Earlier versions of <code>diff</code> could miss a string replacement if the two files still had the same number of constants. The comparison now checks the values themselves. Tests use two real releases of LuCI’s utility module and compare the compiled differences against the source changes.</p>
+      <p>This release also sets a default budget of two million instructions across a whole file. If you’re processing a directory, keep an eye on each file’s result. A file that exceeded the budget or couldn’t provide the requested facts has its own entry in the export.</p>
+      <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.4.0">Full release notes and downloads for 0.4.0</a></p>
+    </article>
+    <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>
+  </main>
+</div>
+</body>
+</html>

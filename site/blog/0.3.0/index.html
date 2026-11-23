@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Following a call into the next file · luad</title>
+  <meta name="description" content="Look up a call across Lua modules, search a list of files at once, and see which values could reach a function argument.">
+  <meta name="color-scheme" content="dark">
+  <link rel="canonical" href="https://dweekly.github.io/luad/blog/0.3.0/">
+  <link rel="icon" href="../../favicon.ico" sizes="any">
+  <link rel="stylesheet" href="../../styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap">
+  <header class="shell masthead">
+    <a class="blog-brand" href="../../"><img src="../../logo.png" width="30" height="30" alt=""> luad</a>
+    <nav aria-label="Primary">
+      <a href="../">Release blog</a>
+      <a href="../../#install">Install</a>
+      <a href="https://github.com/dweekly/luad">GitHub</a>
+    </nav>
+  </header>
+  <main class="shell blog-main" id="main">
+    <article class="release-post">
+      <p class="blog-meta">luad 0.3.0 · Released <time datetime="2026-09-18T21:47:44Z">September 18, 2026</time></p>
+      <h1>Following a call into the next file</h1>
+      <p>Router software tends to spread one job over several Lua files. You can find a call in one of them and the function it names in another. Version 0.3.0 gave <code>luad export</code> a way to connect the two for Lua 5.1 modules written in the style used by LuCI, OpenWrt’s web interface.</p>
+      <p>You supply the files and opt in with <code>--link-convention luci-module-setglobal</code>. If two files both claim the name, the result tells you there are two candidates. You can also pass a list of filenames to <code>luad query --input-list</code> and get a result for each file, including the ones the reader skipped or couldn’t read.</p>
+      <p>Within a function, luad learned to show more of what gets passed to a call. If the code builds a little table of settings first, you can see the keys and values luad could reconstruct. If two branches supply different values, both possibilities can appear in the answer. And if you mistype a query with a single equals sign, the command now reports the error and gives you your terminal back.</p>
+      <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.3.0">Full release notes and downloads for 0.3.0</a></p>
+    </article>
+    <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>
+  </main>
+</div>
+</body>
+</html>

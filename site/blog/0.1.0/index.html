@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Reading the Lua that comes out of a router · luad</title>
+  <meta name="description" content="The first public release could open compiled Lua files, identify their layout, and show where a value came from in the original bytes.">
+  <meta name="color-scheme" content="dark">
+  <link rel="canonical" href="https://dweekly.github.io/luad/blog/0.1.0/">
+  <link rel="icon" href="../../favicon.ico" sizes="any">
+  <link rel="stylesheet" href="../../styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap">
+  <header class="shell masthead">
+    <a class="blog-brand" href="../../"><img src="../../logo.png" width="30" height="30" alt=""> luad</a>
+    <nav aria-label="Primary">
+      <a href="../">Release blog</a>
+      <a href="../../#install">Install</a>
+      <a href="https://github.com/dweekly/luad">GitHub</a>
+    </nav>
+  </header>
+  <main class="shell blog-main" id="main">
+    <article class="release-post">
+      <p class="blog-meta">luad 0.1.0 · Released <time datetime="2026-09-16T22:39:17Z">September 16, 2026</time></p>
+      <h1>Reading the Lua that comes out of a router</h1>
+      <p>Open a router’s firmware and you can find files ending in <code>.lua</code> that you can’t read in a text editor. They’ve already been compiled. Even a desktop copy of Lua can have trouble opening one, because the Lua compiler used to build the router’s software may store numbers or string lengths differently.</p>
+      <p>The first public release of luad gave you a place to start. Run <code>luad inspect FILE</code> to see which version and layout it recognizes, including the 32-bit layout used by some OpenWrt builds. Then <code>luad disasm FILE</code> shows what the instructions do. If a string in the listing catches your eye, luad gives you an offset so you can check the bytes in the original file. You can do all of this without running the Lua program.</p>
+      <p>Lua 5.1 and 5.4 were the most useful places to start. Some Lua 5.2 and 5.3 headers could fool the first release into reporting the wrong layout. That was worth knowing on day one if you were deciding how much to trust a listing.</p>
+      <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.1.0">Full release notes and downloads for 0.1.0</a></p>
+    </article>
+    <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>
+  </main>
+</div>
+</body>
+</html>

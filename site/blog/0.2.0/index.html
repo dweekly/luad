@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Let the file tell you how to read it · luad</title>
+  <meta name="description" content="A width in a Lua header can change how every byte after it is read. This release tightened those checks and made errors easier to locate.">
+  <meta name="color-scheme" content="dark">
+  <link rel="canonical" href="https://dweekly.github.io/luad/blog/0.2.0/">
+  <link rel="icon" href="../../favicon.ico" sizes="any">
+  <link rel="stylesheet" href="../../styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap">
+  <header class="shell masthead">
+    <a class="blog-brand" href="../../"><img src="../../logo.png" width="30" height="30" alt=""> luad</a>
+    <nav aria-label="Primary">
+      <a href="../">Release blog</a>
+      <a href="../../#install">Install</a>
+      <a href="https://github.com/dweekly/luad">GitHub</a>
+    </nav>
+  </header>
+  <main class="shell blog-main" id="main">
+    <article class="release-post">
+      <p class="blog-meta">luad 0.2.0 · Released <time datetime="2026-09-18T06:19:40Z">September 17, 2026</time></p>
+      <h1>Let the file tell you how to read it</h1>
+      <p>A width written near the beginning of a compiled Lua file tells the reader how many bytes to take for certain values. Get that width wrong and everything after it can slide out of place. The especially awkward outcome is a listing that still looks plausible.</p>
+      <p>Version 0.2.0 checks the widths and sample numbers stored in Lua 5.2, 5.3, and 5.5 headers. When luad encounters a layout it can’t read, the diagnostic points back to the relevant bytes. If you’re inspecting a directory with a mixture of formats, you can distinguish a damaged file from one that needs a different reader. You can still inspect the structure of those three Lua versions even where deeper analysis is unavailable.</p>
+      <p>The release includes a walkthrough with a mix of files like the ones you’d find in extracted firmware. It shows how to inventory them, look for a constant, and go back to the instruction bytes. The Linux and macOS downloads come with checksums and build attestations so you can verify the copy you’re using.</p>
+      <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.2.0">Full release notes and downloads for 0.2.0</a></p>
+    </article>
+    <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>
+  </main>
+</div>
+</body>
+</html>

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>The search for a backspace · luad</title>
+  <meta name="description" content="A search in a JSON library turned up the letter b. Following that one wrong answer led to a better way to find strings in compiled Lua.">
+  <meta name="color-scheme" content="dark">
+  <link rel="canonical" href="https://dweekly.github.io/luad/blog/0.4.2/">
+  <link rel="icon" href="../../favicon.ico" sizes="any">
+  <link rel="stylesheet" href="../../styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap">
+  <header class="shell masthead">
+    <a class="blog-brand" href="../../"><img src="../../logo.png" width="30" height="30" alt=""> luad</a>
+    <nav aria-label="Primary">
+      <a href="../">Release blog</a>
+      <a href="../../#install">Install</a>
+      <a href="https://github.com/dweekly/luad">GitHub</a>
+    </nav>
+  </header>
+  <main class="shell blog-main" id="main">
+    <article class="release-post">
+      <p class="blog-meta">luad 0.4.2 · Released <time datetime="2026-11-23T03:49:50Z">November 22, 2026</time></p>
+      <h1>The search for a backspace</h1>
+      <p>We were looking for a backspace in a compiled copy of <code>json.lua</code>. The search picked out the letter <code>b</code>. The clue was in the way luad showed its work. On screen, a backspace is easier to read as <code>\b</code>. Somewhere between reading the file and answering the query, luad had started searching the spelling it printed.</p>
+      <p>In 0.4.2 the search uses the bytes in the file. If you know the exact text, <code>luad xrefs FILE --to-string TEXT</code> takes you straight to the instructions that read it on profiles where luad can trace those reads. With Pandoc’s compiled Creole reader, looking up <code>----</code> found the instruction that loads its horizontal-rule marker. We changed the marker to four plus signs, rebuilt it, and watched both the search result and Pandoc’s rendering change.</p>
+      <p>Sometimes all you need is the file that mentions a string. Debian’s VLC package gave us 16 compiled playlist readers. Exporting their constants found <code>/dev/radio0</code> in just one, the Rockbox FM preset reader. On this Lua 5.2 file, asking for instruction references now points you to <code>luad export FILE --facts constant</code> so you can still answer that simpler question.</p>
+      <p>Two fixes matter if a script reads luad’s output. Lua 5.4 leaves the producer’s <code>size_t</code> width out of its header, so luad now reports zero for that field. And a bad constant tag in a single file gives exit code 1. Exit code 5 means the reader hit a limit, such as a table with too many constants.</p>
+      <p>The caller summaries got a small fix of their own. In the argparse library, two callers pass fields from the same argument. What used to print as <code>field</code> in both places now reads <code>param#0["options"]</code> in one and <code>param#0["commands"]</code> in the other. <a href="https://github.com/dweekly/luad/blob/v0.4.2/docs/PRIOR-ART-AND-CORPORA.md">Read the project trials</a>.</p>
+      <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.4.2">Full release notes and downloads for 0.4.2</a></p>
+    </article>
+    <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>
+  </main>
+</div>
+</body>
+</html>
