@@ -36,7 +36,8 @@ promises need their own qualification. Being experimental doesn't loosen the rul
 counterexample gets fixed before new features get added.
 
 [Limitations](#limitations) lists what doesn't work yet. The
-[release blog](https://dweekly.github.io/luad/blog/) explains the changes behind each version.
+[release blog](https://dweekly.github.io/luad/blog/) shows how to inspect compiled
+plugins, libraries, firmware modules, and application caches with each version.
 
 ## What it does
 

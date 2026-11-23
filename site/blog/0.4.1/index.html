@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>When a Lua module starts by loading another one · luad</title>
-  <meta name="description" content="LuCI modules often call require before they define a function. A new option lets you follow calls across those files and see the assumption that made the link possible.">
+  <title>Trace calls across LuCI modules that load helpers · luad</title>
+  <meta name="description" content="Nine calls to an HTTP helper appear under one explicit assumption. Here’s how to decide whether to count them.">
   <meta name="color-scheme" content="dark">
   <link rel="canonical" href="https://dweekly.github.io/luad/blog/0.4.1/">
   <link rel="icon" href="../../favicon.ico" sizes="any">
@@ -24,11 +24,13 @@
   <main class="shell blog-main" id="main">
     <article class="release-post">
       <p class="blog-meta">luad 0.4.1 · Released <time datetime="2026-10-28T18:38:25Z">October 28, 2026</time></p>
-      <h1>When a Lua module starts by loading another one</h1>
-      <p>A typical LuCI module does a little housekeeping before it defines any functions. It loads a helper with <code>require</code>, perhaps builds a table, then gets on with its job. That was enough for luad to leave a gap when tracing a call from one file into another. Loading a helper can run code, and the bytecode in front of you only tells part of that story.</p>
-      <p>With 0.4.1 you can ask <code>callers</code> or <code>export</code> to follow those links with <code>--link-convention luci-module-trusted-init</code>. You’re assuming that startup code leaves the module’s exported functions and environment alone. Each answer that depends on that assumption carries the label <code>trusted-init</code>. If the file itself assigns a name two different functions, luad still leaves the target open.</p>
-      <p>We checked the results against the source of 13 LuCI files. The tests found all 39 calls written directly in the form <code>luci.x.f(…)</code>. The assumption matters when someone else reads the results, too. The example tool for looking up callers offline now declines a bundle that relies on trusted initialization, because it can’t carry that qualification through to its answer.</p>
-      <p>There’s also a change for people building luad. Updating the C toolchain on macOS changed the fingerprint of the Lua compiler and broke 17 checks, even though the compiler still produced the same bytecode. Those checks now compile known Lua files and compare the bytes they produce.</p>
+      <h1>Trace calls across LuCI modules that load helpers</h1>
+      <p>You’ve found <code>luci.http.prepare_content</code> in OpenWrt’s web interface and want to know which other modules call it. Several of the modules run <code>require</code> while loading. The helper they load could change which function an exported name points to. That matters when you want to attach a name to a call in a different file.</p>
+      <p>The release walkthrough builds 13 files from LuCI 23.05 with stock Lua 5.1.5. With those builds in <code>luci-build</code>, ask for the callers of prototype <code>0/8</code> in the HTTP module. Run the command again with <code>luci-module-setglobal</code> to compare the strict result.</p>
+      <pre><code>luad callers luci-build/libs_luci-lib-base_luasrc_http.luac --proto 0/8 \
+  luci-build/*.luac --link-convention luci-module-trusted-init -f json</code></pre>
+      <p>The strict lookup reports zero cross-file callers. With <code>trusted-init</code>, nine appear. Counting them means accepting that startup code leaves the relevant exported functions and module environment alone. Each of the nine carries that assumption in its evidence. Both reports say coverage is incomplete. A name assigned dynamically can still leave a gap.</p>
+      <p>When you hand the result to someone else, include the file list and the assumption alongside the count. The release’s offline example reader declines bundles that rely on trusted initialization, so use the CLI to inspect these links. <a href="https://github.com/dweekly/luad/blob/v0.4.1/docs/examples/RECIPES.md">Build the LuCI subset and reproduce both counts</a>.</p>
       <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.4.1">Full release notes and downloads for 0.4.1</a></p>
     </article>
     <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>

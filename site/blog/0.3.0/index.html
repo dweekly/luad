@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Following a call into the next file · luad</title>
-  <meta name="description" content="Look up a call across Lua modules, search a list of files at once, and see which values could reach a function argument.">
+  <title>Find which stripped Lua module contains an error message · luad</title>
+  <meta name="description" content="Search json.lua, LuaSocket, and argparse in one pass, then take the matching constant back to its function.">
   <meta name="color-scheme" content="dark">
   <link rel="canonical" href="https://dweekly.github.io/luad/blog/0.3.0/">
   <link rel="icon" href="../../favicon.ico" sizes="any">
@@ -24,10 +24,12 @@
   <main class="shell blog-main" id="main">
     <article class="release-post">
       <p class="blog-meta">luad 0.3.0 · Released <time datetime="2026-09-18T21:47:44Z">September 18, 2026</time></p>
-      <h1>Following a call into the next file</h1>
-      <p>Router software tends to spread one job over several Lua files. You can find a call in one of them and the function it names in another. Version 0.3.0 gave <code>luad export</code> a way to connect the two for Lua 5.1 modules written in the style used by LuCI, OpenWrt’s web interface.</p>
-      <p>You supply the files and opt in with <code>--link-convention luci-module-setglobal</code>. If two files both claim the name, the result tells you there are two candidates. You can also pass a list of filenames to <code>luad query --input-list</code> and get a result for each file, including the ones the reader skipped or couldn’t read.</p>
-      <p>Within a function, luad learned to show more of what gets passed to a call. If the code builds a little table of settings first, you can see the keys and values luad could reconstruct. If two branches supply different values, both possibilities can appear in the answer. And if you mistype a query with a single equals sign, the command now reports the error and gives you your terminal back.</p>
+      <h1>Find which stripped Lua module contains an error message</h1>
+      <p>You have a directory of compiled libraries and an error that mentions a line and column. Which file is worth opening first? Version 0.3.0 added a file list to <code>query</code>, so you can put the same question to every file and keep a record of which ones luad could read.</p>
+      <p>For this retrospective we used the released binary on locally compiled, stripped Lua 5.1.5 copies of json.lua, LuaSocket’s URL module, and argparse. Put their paths in <code>inputs.txt</code>, one per line. The <a href="https://github.com/dweekly/luad/blob/v0.4.2/docs/PRIOR-ART-AND-CORPORA.md#agent-project-trials-2026-11-21">trial notes</a> identify the exact source and compiler for each file. Search for the formatter as it would appear in the program, before Lua fills in the numbers.</p>
+      <pre><code>luad query --input-list inputs.txt --where 'string == "%s at line %d col %d"'</code></pre>
+      <p>Three files were queried, with zero skipped or failed. The only match was <code>proto:0/9:k:6</code> in json.lua. That tells you which function’s constant pool to examine. To find the instruction that reads slot 6, run <code>luad xrefs json.luac --to proto:0/9:k:6</code> on the same build.</p>
+      <p>This query uses plain ASCII. If you use 0.3.0 to look for control characters, check the exported raw bytes. Older string queries could match the way a character was printed. <a href="../0.4.2/">Exact-byte lookup in 0.4.2</a>.</p>
       <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.3.0">Full release notes and downloads for 0.3.0</a></p>
     </article>
     <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>
