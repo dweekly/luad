@@ -14,8 +14,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    analyze_chunk_callees, analyze_chunk_origins, CallArgumentWindow, CalleeLookupKind,
-    CalleeResolution, OriginExpression, OriginExpressionKind, OriginLiteral, OriginUnknownReason,
+    analyze_chunk_callees, analyze_chunk_origins, CallArgumentWindow, CallOriginFact,
+    CalleeLookupKind, CalleeResolution, OriginExpression, OriginExpressionKind, OriginLiteral,
+    OriginUnknownReason,
 };
 
 /// Longest description in bytes. A cut description ends in `…`.
@@ -31,6 +32,8 @@ const MAX_NESTING: usize = 12;
 pub enum CallNameMatch {
     /// The function called is read from this name.
     Name,
+    /// The name is one of several that a branch chooses between.
+    OneOf,
     /// Only the last part of the name is known, as in `x.exec(...)` or `x:exec(...)`.
     LastPart,
     /// A function read from this name is an argument, as in `pcall(os.execute, ...)`.
@@ -65,8 +68,8 @@ pub struct CallListing {
     pub calls: Vec<ListedCall>,
     /// Every call instruction in the chunk, listed or not.
     pub call_sites: usize,
-    /// Calls whose function has no known name, by reason. Any of them could be a call to a
-    /// requested name.
+    /// Calls whose function has no known name, by what is known instead, such as `parameter`
+    /// or `call-result`. Any of them could be a call to a requested name.
     pub unnamed: BTreeMap<String, usize>,
 }
 
@@ -82,6 +85,8 @@ fn last_part(name: &str) -> &str {
 
 struct Call<'a> {
     callee: &'a CalleeResolution,
+    /// The called value, for calls that `callee` does not fully name.
+    origin: Option<&'a OriginExpression>,
     window: &'a CallArgumentWindow,
     /// What supplies the arguments after the fixed ones.
     tail: Option<Tail>,
@@ -397,6 +402,16 @@ impl Describer<'_> {
             CalleeResolution::ResolvedPrototype { prototype, .. } => {
                 self.push(&format!("<function {prototype}>"));
             }
+            CalleeResolution::LookupLabel { .. }
+                if !call.is_method
+                    && call
+                        .origin
+                        .is_some_and(|o| matches!(o.kind, OriginExpressionKind::Field { .. })) =>
+            {
+                if let Some(origin) = call.origin {
+                    self.value(origin, depth);
+                }
+            }
             CalleeResolution::LookupLabel { key, .. } => {
                 let method = call.is_method;
                 if method && !arguments.is_empty() {
@@ -418,9 +433,15 @@ impl Describer<'_> {
                     }
                 }
             }
-            CalleeResolution::Unresolved { reason } => {
-                self.push(&format!("<{}>", kebab(reason)));
-            }
+            CalleeResolution::Unresolved { reason } => match call.origin {
+                Some(origin) => match &origin.kind {
+                    OriginExpressionKind::Prototype { prototype } => {
+                        self.push(&format!("<function {prototype}>"));
+                    }
+                    _ => self.value(origin, depth),
+                },
+                None => self.push(&format!("<{}>", kebab(reason))),
+            },
         }
         self.push("(");
         self.list(&arguments, ", ", |d, argument| d.value(argument, depth));
@@ -445,26 +466,74 @@ fn is_name(text: &str) -> bool {
         && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn match_call(
-    callee: &CalleeResolution,
-    window: &CallArgumentWindow,
-    calls: &Calls<'_>,
-    requested: &[String],
-) -> Option<CallNameMatch> {
+/// The values a called register can hold.
+fn options<'a>(call: &Call<'a>) -> &'a [OriginExpression] {
+    match call.origin {
+        Some(OriginExpression {
+            kind: OriginExpressionKind::Alternatives { options },
+            ..
+        }) => options,
+        Some(origin) => std::slice::from_ref(origin),
+        None => &[],
+    }
+}
+
+/// What is known about a function that has no known name.
+fn unnamed_reason(call: &Call<'_>, calls: &Calls<'_>) -> Option<String> {
+    use OriginExpressionKind as Kind;
+    let CalleeResolution::Unresolved { reason } = call.callee else {
+        return None;
+    };
+    let options = options(call);
+    if options.is_empty() {
+        return Some(kebab(reason));
+    }
+    options.iter().find_map(|option| match &option.kind {
+        Kind::Prototype { .. } | Kind::Field { .. } | Kind::Global { .. } => None,
+        _ if value_name(option, calls).is_some() => None,
+        Kind::Parameter { .. } => Some("parameter".to_string()),
+        Kind::Upvalue { .. } => Some("upvalue".to_string()),
+        Kind::CallResult { .. } => Some("call-result".to_string()),
+        Kind::Unknown { reason } => Some(kebab(reason)),
+        _ => Some("other-value".to_string()),
+    })
+}
+
+fn match_call(call: &Call<'_>, calls: &Calls<'_>, requested: &[String]) -> Option<CallNameMatch> {
     let any = |path: &str| requested.iter().any(|name| names(path, name));
-    match callee {
+    let any_last = |key: &str| requested.iter().any(|name| last_part(name) == key);
+    match call.callee {
         CalleeResolution::ResolvedPath { segments, .. } if any(&segments.join(".")) => {
             return Some(CallNameMatch::Name);
         }
         CalleeResolution::LookupLabel {
             key: ConstantValue::ShortString(key) | ConstantValue::LongString(key),
             ..
-        } if requested.iter().any(|name| last_part(name) == key.display) => {
-            return Some(CallNameMatch::LastPart);
+        } if any_last(&key.display) => return Some(CallNameMatch::LastPart),
+        CalleeResolution::Unresolved { .. } => {
+            let options = options(call);
+            let mut paths = options.iter().filter_map(|o| value_name(o, calls));
+            if paths.any(|path| any(&path)) {
+                return Some(match options {
+                    [_] => CallNameMatch::Name,
+                    _ => CallNameMatch::OneOf,
+                });
+            }
+            let last_part = options.iter().any(|option| match &option.kind {
+                OriginExpressionKind::Field {
+                    base,
+                    key: OriginLiteral::String { value },
+                    ..
+                } => value_name(base, calls).is_none() && any_last(&value.display),
+                _ => false,
+            });
+            if last_part {
+                return Some(CallNameMatch::LastPart);
+            }
         }
         _ => {}
     }
-    arguments(window)
+    arguments(call.window)
         .filter_map(|argument| value_name(argument, calls))
         .any(|path| any(&path))
         .then_some(CallNameMatch::Argument)
@@ -478,29 +547,30 @@ fn match_call(
 pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallListing {
     let callees = analyze_chunk_callees(chunk);
     let origins = analyze_chunk_origins(chunk);
-    let windows: HashMap<&StableId, &CallArgumentWindow> = origins
+    let origins: HashMap<&StableId, &CallOriginFact> = origins
         .prototypes
         .iter()
         .flat_map(|p| &p.calls)
-        .map(|call| (&call.call_id, &call.argument_window))
+        .map(|call| (&call.call_id, call))
         .collect();
     let facts: Vec<_> = callees
         .prototypes
         .iter()
         .flat_map(|p| &p.calls)
-        .filter_map(|fact| Some((fact, *windows.get(&fact.call_id)?)))
+        .filter_map(|fact| Some((fact, *origins.get(&fact.call_id)?)))
         .collect();
     let mut tails = HashMap::new();
     let mut methods = HashSet::new();
     find_tails(&chunk.main_proto, &mut tails, &mut methods);
     let calls: Calls<'_> = facts
         .iter()
-        .map(|&(fact, window)| {
+        .map(|&(fact, origin)| {
             let callee = &fact.resolution;
             let tail = tails.get(&fact.call_id).cloned();
             let call = Call {
                 callee,
-                window,
+                origin: origin.callee_origin.as_ref(),
+                window: &origin.argument_window,
                 tail,
                 is_method: match callee {
                     CalleeResolution::ResolvedPath { evidence, .. } => {
@@ -517,13 +587,15 @@ pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallLis
         .collect();
 
     let mut listing = CallListing::default();
-    for (fact, window) in facts {
+    for (fact, origin) in facts {
+        let (call, window) = (&calls[&fact.call_id], &origin.argument_window);
         listing.call_sites += 1;
-        if let CalleeResolution::Unresolved { reason } = &fact.resolution {
-            *listing.unnamed.entry(kebab(reason)).or_default() += 1;
+        let reason = unnamed_reason(call, &calls);
+        let is_unnamed = reason.is_some();
+        if let Some(reason) = reason {
+            *listing.unnamed.entry(reason).or_default() += 1;
         }
-        let is_unnamed = matches!(fact.resolution, CalleeResolution::Unresolved { .. });
-        let matched = match_call(&fact.resolution, window, &calls, requested)
+        let matched = match_call(call, &calls, requested)
             .or((unnamed && is_unnamed).then_some(CallNameMatch::Unnamed));
         if matched.is_none() && !requested.is_empty() {
             continue;
@@ -534,7 +606,7 @@ pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallLis
             out: String::new(),
             full: false,
         };
-        describer.call(&calls[&fact.call_id], 0);
+        describer.call(call, 0);
         listing.calls.push(ListedCall {
             call_id: fact.call_id.clone(),
             caller_proto: fact.proto_path.clone(),

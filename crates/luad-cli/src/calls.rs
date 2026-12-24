@@ -24,7 +24,7 @@ pub struct CallsFile {
     pub calls_listed: usize,
     /// Every call instruction in the file.
     pub call_sites: usize,
-    /// Calls whose function has no known name, by reason.
+    /// Calls whose function has no known name, by what is known instead.
     pub unnamed: BTreeMap<String, usize>,
 }
 
@@ -182,6 +182,7 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
                             Some(CallNameMatch::LastPart) => {
                                 "  [only the last part of the name matches]"
                             }
+                            Some(CallNameMatch::OneOf) => "  [one of several functions]",
                             Some(CallNameMatch::Argument) => "  [passed as an argument]",
                             Some(CallNameMatch::Unnamed) => "  [function not known]",
                             Some(CallNameMatch::Name) | None => "",

@@ -153,6 +153,80 @@ fn names_match_whole_parts_from_the_end() {
     assert_eq!(with_unnamed.calls.len(), listing.calls.len() + 1);
 }
 
+/// A function without one known name is described by what it is, and counted by that.
+#[test]
+fn functions_without_a_name_are_described() {
+    use CallNameMatch::{LastPart, OneOf, Unnamed};
+    for (source, expected, reason, matched) in [
+        (
+            "function f(a) a(1) end",
+            "param[0](1.0)",
+            Some("parameter"),
+            None,
+        ),
+        (
+            "function f(a) return function() a(1) end end",
+            "0/0:param[0](1.0)",
+            Some("parameter"),
+            None,
+        ),
+        ("g()(1)", "g()(1.0)", Some("call-result"), None),
+        (
+            "local r = x and os.execute or io.popen r(1)",
+            "<io.popen | os.execute>(1.0)",
+            None,
+            Some(OneOf),
+        ),
+        (
+            "local r = x and y or io.popen r(1)",
+            "<y | io.popen>(1.0)",
+            None,
+            None,
+        ),
+        (
+            "function f(a) local r = x and a or os.execute r(1) end",
+            "<param[0] | os.execute>(1.0)",
+            Some("parameter"),
+            Some(OneOf),
+        ),
+        (
+            "function f(a) local r = x and a.execute or y r(1) end",
+            "<y | param[0].execute>(1.0)",
+            None,
+            Some(LastPart),
+        ),
+        (
+            "function f(a) a.b.execute(1) end",
+            "param[0].b.execute(1.0)",
+            None,
+            Some(LastPart),
+        ),
+    ] {
+        let chunk = compile_and_parse_lua51(source, true).unwrap();
+        let listing = list_calls(&chunk, &["os.execute".to_string()], true);
+        let every = list_calls(&chunk, &[], false);
+        let last = every.calls.last().expect("the call under test");
+        assert_eq!(last.expression, expected, "{source}");
+        let counted: Vec<_> = listing
+            .unnamed
+            .iter()
+            .map(|(r, n)| (r.as_str(), *n))
+            .collect();
+        assert_eq!(
+            counted,
+            reason.map(|r| (r, 1)).into_iter().collect::<Vec<_>>(),
+            "{source}"
+        );
+        let found: Vec<_> = listing.calls.iter().map(|call| call.matched).collect();
+        let matched = matched.or(reason.map(|_| Unnamed));
+        assert_eq!(
+            found,
+            matched.map(Some).into_iter().collect::<Vec<_>>(),
+            "{source}"
+        );
+    }
+}
+
 #[test]
 fn constant_arguments_are_told_apart() {
     let calls = list(
@@ -259,7 +333,7 @@ fn a_folder_of_luci_files_lists_every_command_call_in_the_sources() {
     assert_eq!(summary["other_files_named_lua"], 1);
 
     let text = String::from_utf8(run(&[&["calls", folder], &names[..]].concat()).stdout).unwrap();
-    let passwd = r#"proto:0/24:pc:20 os.execute(("(echo %s; sleep 1; echo %s) | passwd %s >/dev/null 2>&1" % {<unknown>.shellquote(param[1]), <unknown>.shellquote(param[1]), <unknown>.shellquote(param[0])}))"#;
+    let passwd = r#"proto:0/24:pc:20 os.execute(("(echo %s; sleep 1; echo %s) | passwd %s >/dev/null 2>&1" % {<unsupported-value>.util.shellquote(param[1]), <unsupported-value>.util.shellquote(param[1]), <unsupported-value>.util.shellquote(param[0])}))"#;
     assert!(text.contains(passwd), "{text}");
     assert!(text.contains("Skipped 2 files that aren't compiled Lua, 1 of them named .lua."));
 

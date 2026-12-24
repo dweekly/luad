@@ -238,6 +238,11 @@ pub struct CallOriginFact {
     pub call_kind: String,
     pub callee_register: u8,
     pub argument_window: CallArgumentWindow,
+    /// Origin of the called value. Not part of the serialized fact, which leaves naming the
+    /// callee to `callees`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub callee_origin: Option<OriginExpression>,
 }
 
 /// Whether a parameter-rooted table access reads the key or writes it.
@@ -2020,6 +2025,9 @@ fn call_fact(
         call_kind: instruction.mnemonic.clone(),
         callee_register: base,
         argument_window,
+        callee_origin: forced_reason
+            .is_none()
+            .then(|| origin_from_flow(get_register(state, base))),
     }
 }
 

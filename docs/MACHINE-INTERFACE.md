@@ -543,10 +543,12 @@ A name matches whole parts from the end, so `exec` finds `luci.sys.exec` but not
 
 - `name`: the callee resolves to that name. This is the same evidence as `callees`, and says
   which name was read, not that the program left the standard function in place.
+- `one-of`: a branch chooses the function, and this name is one of the choices.
 - `last-part`: only the last part is known, as in `x.execute(...)` where `x` is not resolved.
 - `argument`: a function read from that name is passed on, as in `pcall(os.execute, cmd)`.
 - `unnamed`: the callee is not resolved. Listed only with `--unnamed`. Without it, `unnamed`
-  in the file and summary records counts these calls. Each could be a call to the name.
+  in the file record counts these calls by what is known about the function instead, such as
+  `parameter` or `call-result`. Each could be a call to the name.
 
 `expression` joins the callee with its `origins`, so results of other calls appear in
 place. It looks like Lua but is not source: `param[0]` is the first parameter of the
