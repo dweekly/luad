@@ -11,16 +11,25 @@ is promoted to a supported tier and no interface carries a compatibility promise
   files with renumbered opcodes. Before anything is written, instructions, constants and
   debug data are compared with the original, and the copy is checked against stock Lua's
   loading rules.
-- A small hostile file can no longer make luad use gigabytes of memory by using one constant
-  many times, nesting functions deeply, or splitting its code into many tiny blocks. A 1 MB
-  file that uses one large string 4,000 times peaked at 7.8 GB in 0.5.0 `disasm` and now
-  peaks at 11 MB. A 1 MB file of nested functions went from 2.8 GB to 50 MB in
-  `inspect -f json`. An 80 KB file of 20,000 blocks ran `cfg` out of memory at 4 GB and now
-  peaks at 38 MB. Apart from the control-flow fix below, output is unchanged.
+- A small hostile file can no longer make `disasm`, `inspect` and `cfg` use gigabytes of
+  memory by using one constant many times, nesting functions deeply, or splitting its code
+  into many tiny blocks. A 1 MB file that uses one large string 4,000 times peaked at 7.8 GB
+  in 0.5.0 `disasm` and now peaks at 11 MB. A 1 MB file of nested functions went from 2.8 GB
+  to 50 MB in `inspect -f json`. An 80 KB file of 20,000 blocks ran `cfg` out of memory at 4
+  GB and now peaks at 38 MB. Apart from the changes below, output is the same.
+- Still open: `callees`, `callgraph`, `origins`, `xrefs`, `callers`, `query` and `export` can
+  need far more memory and time than the size of a Lua 5.1 file suggests. A 400 KB file of
+  100,000 tiny blocks takes 2 GB in `callees` and 2.6 GB in `origins`; 0.5.0 ran past 8 GB.
+  `export` takes 2 GB on a 96 KB file that stores and calls one global name 8,000 times.
+  Keep a memory and time limit on files you don't trust.
 - `cfg` no longer shows a fallthrough edge after an instruction that always sends control
-  elsewhere: Lua 5.1 `FORPREP`, Lua 5.1 `LOADBOOL` with a nonzero C, and Lua 5.4 `TFORPREP`
-  and `LFALSESKIP`. Their one edge is now an `UnconditionalJump`, and dominators change
-  to match. `origins`, `callers` and `export` drop values that only the false edge allowed.
+  elsewhere: `FORPREP` in Lua 5.1, `LOADBOOL` with a nonzero C in Lua 5.1 to 5.3, and
+  `TFORPREP` and `LFALSESKIP` in Lua 5.4. Their one edge is now an `UnconditionalJump`, and
+  dominators change to match. `origins`, `callers` and `export` drop values that only the
+  false edge allowed. In `explain -f json` these instructions have a new field,
+  `always_transfers: true`.
+- `explain` and `query` on Lua 5.4 `LOADK` show the constant as Lua text, cut to 64 bytes,
+  instead of an internal Rust dump of every byte. The Rust lifter for 5.5 does the same.
 - `disasm -f json` lists at most 10,000 instruction problems per file in the `diagnostics`
   of its prototypes, then a `CORE-LIMIT-003` entry. Each instruction still carries its own.
 - Rust API: strings, byte strings and paths in the chunk model, disassembly and analysis
