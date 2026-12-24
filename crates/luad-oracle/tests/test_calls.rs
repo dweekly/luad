@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use luad_analysis::{list_calls, CallListing, CallNameMatch};
+use luad_analysis::{list_calls, CallListing, CallNameMatch, MAX_CALL_NAME};
 use luad_core::diagnostic::Verdict;
 use luad_core::model::{Chunk, ConstantValue};
 use luad_dialect_lua51::{validate_chunk_lua51, Opcode51 as Op, RawInstruction51 as Raw};
@@ -103,6 +103,28 @@ fn tables_that_a_call_could_change_are_not_described() {
             assert!(!found.contains("\"a\""), "{source}: {found}");
         }
     }
+    // Named fields follow the same rule.
+    for source in [
+        "local t local function g() t.k = 'b' end t = {k = 'a'} g() sink(t)",
+        "local t = {k = 'a'} o[t] = true next(o).k = 'b' sink(t)",
+        "local t = {k = 'a'} t[t] = true next(t).k = 'b' sink(t)",
+        "local i local function g() i[1] = 'b' end i = {'a'} local t = {k = i} g() sink(t)",
+        "local t while x do t = {k = 'a'} if g then g() end g = function() t.k = 'b' end end \
+         local u = {k = 'a'} o[1] = u g() sink(u)",
+    ] {
+        let found = sinks(source);
+        assert!(!found.is_empty(), "{source}");
+        for found in found {
+            assert!(!found.contains("\"a\""), "{source}: {found}");
+        }
+    }
+    // A closure made after the call, or of another variable, changes nothing.
+    for source in [
+        "local t = {k = 'a'} f() sink(t) G = function() return t end",
+        "local u G = function() return u end local t = {k = 'a'} f() sink(t)",
+    ] {
+        assert_eq!(sinks(source), [r#"sink({k = "a"})"#], "{source}");
+    }
     // Lua stores the first 50 entries before it evaluates the 51st. The table is still
     // private then, but `f` can change another table it already holds.
     let rest = "1, ".repeat(49);
@@ -161,6 +183,8 @@ fn names_match_whole_parts_from_the_end() {
         .collect();
     assert_eq!(extra, [r#"<dynamic-key>("10")"#]);
     assert_eq!(with_unnamed.calls.len(), listing.calls.len() + 1);
+    let long = format!("{}.execute", "a".repeat(MAX_CALL_NAME));
+    assert!(list_calls(&chunk, &[long], false).calls.is_empty());
 }
 
 /// A function without one known name is described by what it is, and counted by that.
@@ -204,6 +228,12 @@ fn functions_without_a_name_are_described() {
             "<y | param[0].execute>(1.0)",
             None,
             Some(LastPart),
+        ),
+        (
+            "local r = x and os or io r.execute(1)",
+            "<io | os>.execute(1.0)",
+            None,
+            Some(OneOf),
         ),
         (
             "function f(a) a.b.execute(1) end",
@@ -469,13 +499,51 @@ fn a_table_stored_by_unusual_code_is_not_private() {
             abc(Op::Return, 0, 1, 0),
         ]
     });
-    for chunk in [stored, captured] {
+    // `t[1] = "b"` written as a list, through a copy of the variable that holds `t`.
+    let copied = chunk_with(&["a", "b", "sink"], |k| {
+        vec![
+            abc(Op::NewTable, 0, 1, 0),
+            abc(Op::Move, 1, 0, 0),
+            abx(Op::LoadK, 2, k("a")),
+            abc(Op::SetList, 1, 1, 1),
+            abc(Op::Move, 4, 1, 0),
+            abc(Op::Move, 6, 0, 0),
+            abx(Op::LoadK, 7, k("b")),
+            abc(Op::SetList, 6, 1, 1),
+            abx(Op::GetGlobal, 5, k("sink")),
+            abc(Op::Move, 6, 4, 0),
+            abc(Op::Call, 5, 2, 1),
+            abc(Op::Return, 0, 1, 0),
+        ]
+    });
+    for chunk in [stored, captured, copied] {
         let last = expressions(&chunk).pop().unwrap();
         assert!(
             last.starts_with("sink(") && !last.contains("\"a\""),
             "{last}"
         );
     }
+}
+
+/// `{k = x, f()}` leaves its results in registers, where each is one value.
+#[test]
+fn results_left_behind_by_a_table_are_single_values() {
+    let abc = Raw::encode_iabc;
+    let abx = Raw::encode_iabx;
+    let chunk = chunk_with(&["k", "f", "sink"], |k| {
+        vec![
+            abc(Op::NewTable, 0, 0, 1),
+            abc(Op::SetTable, 0, 256 + k("k") as u16, 256 + k("k") as u16),
+            abx(Op::GetGlobal, 1, k("f")),
+            abc(Op::Call, 1, 1, 0),
+            abc(Op::SetList, 0, 0, 1),
+            abx(Op::GetGlobal, 2, k("sink")),
+            abc(Op::Move, 3, 1, 0),
+            abc(Op::Call, 2, 2, 1),
+            abc(Op::Return, 0, 1, 0),
+        ]
+    });
+    assert_eq!(expressions(&chunk), ["f()", "sink(<open-result-window>)"]);
 }
 
 /// Without a name for its function, a call has to be in the count of those that could match.

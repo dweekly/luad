@@ -712,8 +712,20 @@ fn unnamed_reason(call: &Call<'_>, calls: &Calls<'_>) -> Option<String> {
 }
 
 fn match_call(call: &Call<'_>, calls: &Calls<'_>, requested: &[String]) -> Option<CallNameMatch> {
-    let any = |path: &str| requested.iter().any(|name| names(path, name));
-    let any_last = |key: &str| requested.iter().any(|name| last_part(name) == key);
+    let requested = || {
+        let names = requested.iter().map(String::as_str);
+        names.filter(|name| name.len() <= MAX_CALL_NAME)
+    };
+    let any = |path: &str| requested().any(|name| names(path, name));
+    let any_last = |key: &str| requested().any(|name| last_part(name) == key);
+    let by_value = || {
+        let names = call.origin.map(|origin| value_names(origin, calls));
+        let is_found = names.is_some_and(|names| names.found.iter().any(|path| any(path)));
+        is_found.then(|| match call.origin.is_some_and(has_choice) {
+            true => CallNameMatch::OneOf,
+            false => CallNameMatch::Name,
+        })
+    };
     match call.callee {
         CalleeResolution::ResolvedPath { segments, .. } => {
             let segments: Vec<&str> = segments.iter().map(|segment| &**segment).collect();
@@ -724,14 +736,12 @@ fn match_call(call: &Call<'_>, calls: &Calls<'_>, requested: &[String]) -> Optio
         CalleeResolution::LookupLabel {
             key: ConstantValue::ShortString(key) | ConstantValue::LongString(key),
             ..
-        } if any_last(&key.display) => return Some(CallNameMatch::LastPart),
+        } if any_last(&key.display) => {
+            return by_value().or(Some(CallNameMatch::LastPart));
+        }
         CalleeResolution::Unresolved { .. } => {
-            let names = call.origin.map(|origin| value_names(origin, calls));
-            if names.is_some_and(|names| names.found.iter().any(|path| any(path))) {
-                return Some(match call.origin.is_some_and(has_choice) {
-                    true => CallNameMatch::OneOf,
-                    false => CallNameMatch::Name,
-                });
+            if let Some(matched) = by_value() {
+                return Some(matched);
             }
             let options = call.origin.map_or(&[][..], choices);
             let last_part = options.iter().any(|option| match &option.kind {

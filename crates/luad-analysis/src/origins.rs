@@ -344,6 +344,8 @@ struct Environment {
     /// Per call, and per write to a shared table, the registers holding a table that no other
     /// value can refer to yet.
     private_tables: BTreeMap<usize, Registers>,
+    /// Per register some closure captures, the first instruction that can run afterwards.
+    captured_from: BTreeMap<u8, usize>,
 }
 
 /// A set of registers that costs nothing to copy, because one is kept for every call.
@@ -375,6 +377,55 @@ impl Registers {
     }
 }
 
+/// Find when each register is first captured by a closure.
+///
+/// The closure keeps the register's variable, so it can reach any table put there later.
+/// "Later" includes code above the closure that a loop runs again.
+fn captured_registers(
+    instructions: &[SemanticInstruction],
+    cfg: &ControlFlowGraph,
+) -> BTreeMap<u8, usize> {
+    let mut captured = BTreeMap::new();
+    let mut creating = 0;
+    for instruction in instructions {
+        if instruction.mnemonic == "CLOSURE" {
+            creating = instruction.pc;
+        }
+        // Only a binding that captures a local reads a register.
+        if is_closure_binding(instruction) {
+            for read in &instruction.reads {
+                if let EffectTarget::Register { index } = read {
+                    captured.entry(*index).or_insert(creating);
+                }
+            }
+        }
+    }
+    if captured.is_empty() {
+        return captured;
+    }
+    let mut jumps_back: Vec<(usize, usize)> = cfg
+        .blocks
+        .iter()
+        .flat_map(|block| {
+            block
+                .successors
+                .iter()
+                .map(|edge| (block.end_pc, cfg.blocks[edge.to_block].start_pc))
+        })
+        .filter(|(from, to)| to <= from)
+        .collect();
+    // Latest first, so that each jump is tried once everything that leads to it is known.
+    jumps_back.sort_unstable_by(|left, right| right.cmp(left));
+    for first in captured.values_mut() {
+        for (from, to) in &jumps_back {
+            if from >= first {
+                *first = (*first).min(*to);
+            }
+        }
+    }
+    captured
+}
+
 /// Find tables that a call cannot change, such as `{a, f(b), c}` while `f` runs.
 ///
 /// A table is private from its `NEWTABLE` until an instruction reads it other than to fill
@@ -399,7 +450,10 @@ fn private_tables(
             .filter_map(|&pc| instructions.get(pc))
         {
             if private.is_empty()
-                && !matches!(instruction.mnemonic.as_str(), "NEWTABLE" | "SETTABLE")
+                && !matches!(
+                    instruction.mnemonic.as_str(),
+                    "NEWTABLE" | "SETTABLE" | "SETLIST"
+                )
             {
                 continue;
             }
@@ -449,7 +503,9 @@ fn private_tables(
                 ("CALL", _) if !private.is_empty() => {
                     found.insert(instruction.pc, private);
                 }
-                ("SETTABLE", _) if filled.is_none() && !is_closure_binding(instruction) => {
+                ("SETTABLE" | "SETLIST", _)
+                    if filled.is_none() && !is_closure_binding(instruction) =>
+                {
                     found.insert(instruction.pc, private);
                 }
                 ("NEWTABLE", Some(base)) if !captured.contains(base) => {
@@ -565,6 +621,7 @@ fn analyze_proto_tree(
     let captures = &Environment {
         captures: captures.clone(),
         private_tables: private_tables(&instructions, &cfg),
+        captured_from: captured_registers(&instructions, &cfg),
     };
     let dataflow = run_dataflow(proto, &instructions, &cfg, captures);
     let calls = if dataflow.exhausted {
@@ -1075,26 +1132,8 @@ fn transfer(
                 set_register(state, destination, FlowValue::origin(result));
             }
         }
-        "SETLIST" => transfer_setlist(instruction, &before, state),
-        "SETTABLE" => {
-            let base = register_operand(instruction, 0);
-            invalidate_table_aliases(state, &before, base, instruction);
-            let mut written = Vec::new();
-            if let Some(base) = base {
-                let value = origin_from_flow(get_register(&before, base));
-                collect_candidate_options(&value, &mut written);
-            }
-            let is_known = written.iter().all(|value| {
-                matches!(
-                    value.kind,
-                    OriginExpressionKind::Table { .. } | OriginExpressionKind::TableLiteral { .. }
-                )
-            });
-            // `t.k[1] = x` can write to any table that is stored somewhere.
-            if !is_known && captures.private_tables.contains_key(&instruction.pc) {
-                invalidate_table_values(state, instruction, captures);
-            }
-        }
+        "SETLIST" => transfer_setlist(instruction, &before, state, captures),
+        "SETTABLE" => invalidate_written_table(state, &before, instruction, captures),
         "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "POW" => {
             transfer_binary(instruction, &before, state)
         }
@@ -1319,6 +1358,7 @@ fn transfer_setlist(
     instruction: &SemanticInstruction,
     before: &RegisterState,
     state: &mut RegisterState,
+    environment: &Environment,
 ) {
     let Some(base) = register_operand(instruction, 0) else {
         return;
@@ -1332,6 +1372,10 @@ fn transfer_setlist(
     } else {
         count
     };
+    if variable {
+        close_open_window(state, base, instruction);
+    }
+    invalidate_written_table(state, before, instruction, environment);
     let table = origin_from_flow(get_register(before, base));
     let mut table_evidence = table.evidence.clone();
     let mut entries = match table.kind {
@@ -1348,27 +1392,6 @@ fn transfer_setlist(
             return;
         }
     };
-    for (index, value) in before.iter().enumerate() {
-        if index == usize::from(base) {
-            continue;
-        }
-        if let FlowValue::Origin(candidate) = value {
-            let original = OriginExpression {
-                kind: OriginExpressionKind::Table {
-                    entries: entries.clone(),
-                },
-                evidence: table_evidence.clone(),
-            };
-            if same_shape(candidate, &original) {
-                if let Some(slot) = state.get_mut(index) {
-                    *slot = FlowValue::origin(unknown(
-                        OriginUnknownReason::UnsupportedValue,
-                        [instruction.id.clone()],
-                    ));
-                }
-            }
-        }
-    }
     for offset in 0..count {
         let Some(register) = base
             .checked_add(1)
@@ -1402,19 +1425,6 @@ fn transfer_setlist(
                 [instruction.id.clone()],
             )
         }));
-        // What is left in the registers are single results, no longer the whole list. The
-        // second piece of evidence tells them apart from the entry above.
-        for value in state.iter_mut().skip(usize::from(base) + 1) {
-            let FlowValue::Origin(origin) = value else {
-                continue;
-            };
-            let reason = OriginUnknownReason::OpenResultWindow;
-            if origin.kind == (OriginExpressionKind::Unknown { reason }) {
-                let mut evidence = origin.evidence.clone();
-                evidence.push(instruction.id.clone());
-                *value = FlowValue::origin(unknown(reason, evidence));
-            }
-        }
     }
     table_evidence.push(instruction.id.clone());
     set_register(
@@ -1425,6 +1435,55 @@ fn transfer_setlist(
             table_evidence,
         )),
     );
+}
+
+/// Mark the registers a `SETLIST` took an open result list from.
+///
+/// What is left there are single results, no longer the whole list. The second piece of
+/// evidence tells them apart from the entry that stands for the list.
+fn close_open_window(state: &mut RegisterState, base: u8, instruction: &SemanticInstruction) {
+    for value in state.iter_mut().skip(usize::from(base) + 1) {
+        let FlowValue::Origin(origin) = value else {
+            continue;
+        };
+        let reason = OriginUnknownReason::OpenResultWindow;
+        if origin.kind == (OriginExpressionKind::Unknown { reason }) {
+            let mut evidence = origin.evidence.clone();
+            evidence.push(instruction.id.clone());
+            *value = FlowValue::origin(unknown(reason, evidence));
+        }
+    }
+}
+
+/// Forget what is known of every table that a `SETTABLE` or `SETLIST` may write to.
+fn invalidate_written_table(
+    state: &mut RegisterState,
+    before: &RegisterState,
+    instruction: &SemanticInstruction,
+    environment: &Environment,
+) {
+    let base = register_operand(instruction, 0);
+    let is_shared = environment.private_tables.contains_key(&instruction.pc);
+    // A list being built that nothing else refers to can hold only its own entries.
+    if instruction.mnemonic == "SETLIST" && !is_shared {
+        return;
+    }
+    invalidate_table_aliases(state, before, base, instruction);
+    let mut written = Vec::new();
+    if let Some(base) = base {
+        let value = origin_from_flow(get_register(before, base));
+        collect_candidate_options(&value, &mut written);
+    }
+    let is_known = written.iter().all(|value| {
+        matches!(
+            value.kind,
+            OriginExpressionKind::Table { .. } | OriginExpressionKind::TableLiteral { .. }
+        )
+    });
+    // `t.k[1] = x` can write to any table that is stored somewhere.
+    if !is_known && is_shared {
+        invalidate_table_values(state, instruction, environment);
+    }
 }
 
 fn invalidate_table_aliases(
@@ -1679,13 +1738,24 @@ struct NestedTables {
     /// Registers holding a table built within the scan that nothing else refers to.
     unshared: BTreeSet<u8>,
     fields: BTreeMap<OriginLiteral, NestedTable>,
+    /// The field each register's table was stored in, while nothing else refers to it.
+    sources: BTreeMap<u8, OriginLiteral>,
+    /// The last instruction that gave other code a way to reach every field.
+    all_shared_at: Option<usize>,
+    last_change: Option<NestedChange>,
 }
 
 struct NestedTable {
-    /// The register the table was stored from, while it still holds the table.
-    source: Option<u8>,
-    shared: bool,
-    changed_by: Option<StableId>,
+    stored_at: usize,
+    shared_at: Option<usize>,
+}
+
+/// An instruction that may change any shared table.
+struct NestedChange {
+    pc: usize,
+    id: StableId,
+    /// `all_shared_at` as it was then.
+    all_shared_at: Option<usize>,
 }
 
 impl NestedTables {
@@ -1702,12 +1772,17 @@ impl NestedTables {
             && aliases
                 .iter()
                 .any(|&alias| reads_register(instruction, alias));
-        for table in self.fields.values_mut() {
-            table.shared |= reads_described
-                || table
-                    .source
-                    .is_some_and(|source| reads_register(instruction, source));
+        if reads_described {
+            self.all_shared_at = Some(instruction.pc);
         }
+        let fields = &mut self.fields;
+        self.sources.retain(|&register, key| {
+            let is_read = reads_register(instruction, register);
+            if let Some(table) = fields.get_mut(key).filter(|_| is_read) {
+                table.shared_at.get_or_insert(instruction.pc);
+            }
+            !is_read
+        });
         if !fills_described {
             self.unshared.retain(|&register| {
                 Some(register) == filled || !reads_register(instruction, register)
@@ -1717,9 +1792,11 @@ impl NestedTables {
         let may_change_others = matches!(mnemonic, "CALL" | "TAILCALL")
             || is_fill && !fills_described && !fills_unshared;
         if may_change_others {
-            for table in self.fields.values_mut().filter(|table| table.shared) {
-                table.changed_by = Some(instruction.id.clone());
-            }
+            self.last_change = Some(NestedChange {
+                pc: instruction.pc,
+                id: instruction.id.clone(),
+                all_shared_at: self.all_shared_at,
+            });
         }
     }
 
@@ -1730,7 +1807,9 @@ impl NestedTables {
         instruction: &SemanticInstruction,
         value: Option<&OriginExpression>,
     ) {
-        self.fields.remove(key);
+        if self.fields.remove(key).is_some() {
+            self.sources.retain(|_, field| field != key);
+        }
         let Some(TypedOperand::Register { index: source }) = instruction.operands.get(2) else {
             return;
         };
@@ -1743,17 +1822,26 @@ impl NestedTables {
             &value.kind,
             OriginExpressionKind::Table { entries } if !entries.iter().any(contains_table)
         );
+        let is_shared = !unshared || !holds_only_plain_values;
+        if !is_shared {
+            self.sources.insert(*source, key.clone());
+        }
         self.fields.insert(
             key.clone(),
             NestedTable {
-                source: Some(*source),
-                shared: !unshared || !holds_only_plain_values,
-                changed_by: None,
+                stored_at: instruction.pc,
+                shared_at: is_shared.then_some(instruction.pc),
             },
         );
     }
 
-    fn forget_overwritten(&mut self, instruction: &SemanticInstruction) {
+    /// Account for the registers `instruction` replaces. A table built in a register that a
+    /// closure captured is shared from the start.
+    fn forget_overwritten(
+        &mut self,
+        instruction: &SemanticInstruction,
+        captured: impl Fn(u8) -> bool,
+    ) {
         let overwritten = |register: u8| {
             let target = EffectTarget::Register { index: register };
             crate::call_frame::may_clobber(instruction, &target)
@@ -1767,18 +1855,26 @@ impl NestedTables {
                 })
         };
         self.unshared.retain(|&register| !overwritten(register));
-        for table in self.fields.values_mut() {
-            table.source = table.source.filter(|&source| !overwritten(source));
-        }
+        self.sources.retain(|&register, _| !overwritten(register));
         if instruction.mnemonic == "NEWTABLE" {
-            self.unshared.extend(register_operand(instruction, 0));
+            self.unshared
+                .extend(register_operand(instruction, 0).filter(|&register| !captured(register)));
         }
     }
 
+    /// The fields whose table may have changed since it was stored, with a possible cause.
     fn changed(&self) -> impl Iterator<Item = (&OriginLiteral, &StableId)> {
-        self.fields
-            .iter()
-            .filter_map(|(key, table)| Some((key, table.changed_by.as_ref()?)))
+        self.last_change.iter().flat_map(|change| {
+            self.fields
+                .iter()
+                .filter(|(_, table)| {
+                    // A store at the change itself came after what that instruction could do.
+                    table.stored_at < change.pc
+                        && (table.shared_at.is_some_and(|pc| pc <= change.pc)
+                            || change.all_shared_at.is_some_and(|pc| pc > table.stored_at))
+                })
+                .map(|(key, _)| (key, &change.id))
+        })
     }
 }
 
@@ -1791,6 +1887,7 @@ fn reconstruct_table_literal(
     call_pc: usize,
     arg_register: u8,
     stored_values: &BTreeMap<usize, FlowValue>,
+    captured_from: &BTreeMap<u8, usize>,
     budget: &ArgumentBudget,
 ) -> Option<OriginExpression> {
     let limit = || {
@@ -1865,6 +1962,8 @@ fn reconstruct_table_literal(
     // only the absent ones as missing, so a possibly-overwritten value must not be one of
     // the fields it was given.
     let mut last_escape_pc: Option<usize> = None;
+    let captured =
+        |register: u8, pc: usize| captured_from.get(&register).is_some_and(|&from| from <= pc);
     if span_pcs.len() > MAX_TABLE_SCAN_STEPS {
         incomplete = true;
     }
@@ -1872,6 +1971,9 @@ fn reconstruct_table_literal(
     let initial_reg = register_operand(newtable_inst, 0).unwrap_or(current_reg);
     let mut aliases = BTreeSet::new();
     aliases.insert(initial_reg);
+    // Whether a closure made earlier shares a variable that has held the table. Nothing has
+    // happened to the table yet, but any later call may write to it.
+    let mut is_captured = captured(initial_reg, newtable_pc);
 
     let mut fields: BTreeMap<OriginLiteral, TableLiteralField> = BTreeMap::new();
     let mut field_pcs: BTreeMap<OriginLiteral, usize> = BTreeMap::new();
@@ -1896,21 +1998,25 @@ fn reconstruct_table_literal(
                     return None;
                 }
                 // Another table's array part now holds this one.
-                if aliases.iter().any(|&alias| reads_register(inst, alias)) {
+                if aliases.iter().any(|&alias| reads_register(inst, alias))
+                    || is_captured
+                    || last_escape_pc.is_some()
+                {
                     last_escape_pc = Some(pc);
                 }
             }
         }
 
         if inst.mnemonic == "SETTABLE" {
+            // As a key, a table can be found again with `next`.
+            let stores_table = inst.operands.iter().skip(1).any(
+                |operand| matches!(operand, TypedOperand::Register { index } if aliases.contains(index)),
+            );
             if let Some(dest) = register_operand(inst, 0) {
                 if aliases.contains(&dest) {
                     seen_settable = true;
                     // A table stored in itself can be reached and changed through that field.
-                    if matches!(
-                        inst.operands.get(2),
-                        Some(TypedOperand::Register { index }) if aliases.contains(index)
-                    ) {
+                    if stores_table {
                         last_escape_pc = Some(pc);
                     }
                     match inst.operands.get(1) {
@@ -1954,13 +2060,9 @@ fn reconstruct_table_literal(
                         }
                     }
                 } else {
-                    let stores_table = matches!(
-                        inst.operands.get(2),
-                        Some(TypedOperand::Register { index }) if aliases.contains(index)
-                    );
                     // Once another holder exists, a write through a register this scan does
                     // not recognize may reach the table by way of that holder.
-                    if stores_table || last_escape_pc.is_some() {
+                    if stores_table || is_captured || last_escape_pc.is_some() {
                         last_escape_pc = Some(pc);
                     }
                 }
@@ -1979,7 +2081,7 @@ fn reconstruct_table_literal(
         if matches!(inst.mnemonic.as_str(), "CALL" | "TAILCALL") {
             let base = register_operand(inst, 0).unwrap_or(0);
             // Any call may write the table through a holder that already exists.
-            if aliases.contains(&base) || last_escape_pc.is_some() {
+            if aliases.contains(&base) || is_captured || last_escape_pc.is_some() {
                 last_escape_pc = Some(pc);
             }
             if let Some((count, variable)) = count_operands(inst).first().copied() {
@@ -2015,6 +2117,7 @@ fn reconstruct_table_literal(
             {
                 if aliases.contains(&src) {
                     aliases.insert(dest);
+                    is_captured |= captured(dest, pc);
                 } else {
                     aliases.remove(&dest);
                 }
@@ -2042,11 +2145,12 @@ fn reconstruct_table_literal(
             if inst.mnemonic == "SELF" && receiver_is_table {
                 if let Some(copy) = register_operand(inst, 0).and_then(|a| a.checked_add(1)) {
                     aliases.insert(copy);
+                    is_captured |= captured(copy, pc);
                 }
             }
         }
 
-        nested.forget_overwritten(inst);
+        nested.forget_overwritten(inst, |register| captured(register, pc));
 
         // Reconstructed aliases obey the same lifetime boundary as dataflow.
         // A discarded result does not preserve aliases in callee scratch slots.
@@ -2242,7 +2346,7 @@ fn collect_calls(
                     instruction,
                     instructions,
                     &state,
-                    Ok((block, &stored_values)),
+                    Ok((block, &stored_values, &captures.captured_from)),
                     budget,
                 ));
             }
@@ -2336,7 +2440,14 @@ fn call_fact(
     instruction: &SemanticInstruction,
     instructions: &[SemanticInstruction],
     state: &[FlowValue],
-    context: Result<(&crate::BasicBlock, &BTreeMap<usize, FlowValue>), OriginUnknownReason>,
+    context: Result<
+        (
+            &crate::BasicBlock,
+            &BTreeMap<usize, FlowValue>,
+            &BTreeMap<u8, usize>,
+        ),
+        OriginUnknownReason,
+    >,
     budget: &ArgumentBudget,
 ) -> CallOriginFact {
     let base = register_operand(instruction, 0).unwrap_or(0);
@@ -2348,12 +2459,13 @@ fn call_fact(
             .and_then(|first| first.checked_add(argument_index as u8))
             .unwrap_or(u8::MAX);
         let origin = match context {
-            Ok((block, stored_values)) => reconstruct_table_literal(
+            Ok((block, stored_values, captured_from)) => reconstruct_table_literal(
                 block,
                 instructions,
                 instruction.pc,
                 register,
                 stored_values,
+                captured_from,
                 budget,
             )
             .unwrap_or_else(|| origin_from_flow(get_register(state, register))),
