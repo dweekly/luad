@@ -5,6 +5,28 @@ is promoted to a supported tier and no interface carries a compatibility promise
 
 ## Unreleased
 
+- Commands no longer report success for a file they could not read correctly. Some vendor
+  firmware renumbers Lua opcodes behind an ordinary header. On 757 such files from four
+  public TP-Link Archer images, 0.4.2 `disasm` and `inspect` exited 0 with wrong
+  instructions, and `export` marked every file `succeeded`. For a chunk that fails
+  validation:
+  - `inspect`, `disasm` and `explain` still print their output, but exit 1 and say why on
+    stderr. Text disassembly starts with a warning, and JSON disassembly includes the
+    validation errors.
+  - `export` marks the file `failed` and emits no facts, unless you select only
+    `prototype`, `constant` and `upvalue` facts.
+- Lua 5.1 validation requires every function to end in RETURN, as the official loader does.
+  The new code is `L51-RETURN-001`. This catches a swap of RETURN and CLOSE, which 0.4.2
+  passed even under `--strict`. A swap of two opcodes with the same operands, such as ADD
+  and SUB, still can't be detected.
+- An out-of-range Lua 5.1 upvalue index (`L51-UPVAL-001`) exits 1 as invalid input. It used
+  to exit 5, the code for resource limits.
+- `inspect` reports instruction errors in its verdict for Lua 5.4, as it already did for
+  other versions.
+- Compiled Lua that starts with a script line such as `#!/usr/bin/env lua` is now read.
+  Two public Netgear Orbi images ship all their compiled Lua this way. Byte offsets and
+  hashes still describe the whole file.
+
 ## 0.4.2 — 2026-11-22
 
 - Find every indexed read of an exact UTF-8 string with `luad xrefs FILE --to-string TEXT`.

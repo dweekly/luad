@@ -333,10 +333,10 @@ impl<'a> SafeReader<'a> {
         Ok((value, loc))
     }
 
-    /// Align reader position to a power-of-two byte boundary, consuming padding bytes.
+    /// Align to a power-of-two byte boundary counted from the start of the chunk, as the
+    /// official loader does, consuming padding bytes.
     pub fn align_to(&mut self, align: usize) -> Result<(), Diagnostic> {
-        let current_pos = self.position();
-        let rem = current_pos % align;
+        let rem = self.cursor_offset() % align;
         if rem != 0 {
             let padding = align - rem;
             let _ = self.read_exact(padding)?;

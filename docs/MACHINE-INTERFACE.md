@@ -158,6 +158,7 @@ The following outcome rules apply at the process boundary:
 | Successful command, including a query with zero matches | 0 | Complete output in the requested format |
 | Downstream closed output pipe early (`BrokenPipe`) | 0 | Truncated output up to pipe close point; no stderr commentary |
 | Parsed input with validation findings | 1 | Complete validation result |
+| `inspect`, `disasm` or `explain` on a chunk that fails validation | 1 | Complete output, which may be wrong; one explanatory line on stderr |
 | Parse failure after a format has been recognized, such as a truncated chunk body | 1 | Empty for single-input analysis commands |
 | Invalid predicate, selector, option, schema major, or command | 2 | Empty |
 | Input/output failure | 3 | Empty, except a framed batch export described below |
@@ -165,10 +166,23 @@ The following outcome rules apply at the process boundary:
 | Resource ceiling reached | 5 | Empty, except a bounded export that reports truncation |
 | Internal defect | 6 | No result may be trusted |
 
+A chunk fails validation when it has an error-severity diagnostic. `inspect`, `disasm` and
+`explain` still print what they decoded, because a damaged file is often worth looking at,
+but they exit 1, or 5 if a limit stopped validation. JSON `inspect` and `disasm` documents
+carry the errors in `diagnostics`, and text disassembly opens with a `; WARNING:` line. A
+common cause is vendor firmware that renumbers opcodes behind an ordinary header: the
+constants are right and the instructions are not. Validation can't detect every such
+change. Swapping two opcodes that take the same operands, such as ADD and SUB, leaves a
+valid chunk, so exit 0 doesn't prove that the opcode numbering is standard.
+
 Operational diagnostics use stderr. A mixed `export` follows its separately documented
 aggregate rule and emits a terminal record for every requested input.
 
 ## Input and parse modes
+
+A first line starting with `#`, such as `#!/usr/bin/env lua`, is skipped when a Lua
+signature follows it directly, as the official loader does. Hashes, lengths and byte
+offsets still describe the whole file, and `detection_evidence` records the skipped length.
 
 `inspect` documents `-` for stdin; the shared input path may accept it elsewhere, but callers should rely only on command help until stdin support is made a uniform contract.
 
@@ -691,6 +705,12 @@ exit code 5 even in a mixed batch. This also applies at a zero fact cap. Default
 so Lua 5.2/5.3/5.5 fail explicitly; default Lua 5.4 retains its available families. For a
 mixed-version structural inventory choose `--facts prototype,constant,upvalue`.
 Opt-in link records preserve their existing explicit unsupported statuses.
+
+A chunk that fails validation also fails its input when the selection includes any family
+other than `prototype`, `constant` and `upvalue`. The stream keeps every diagnostic and a
+failed `file_end` with zero fact counts. Those three families copy length-delimited fields
+rather than interpreting instructions, so `--facts prototype,constant,upvalue` still
+exports them; check the diagnostics before relying on the rest of the file.
 
 `--facts FAMILY,...` selects a non-empty subset of those nine counted families. Names
 are exact and may appear only once; an unknown, duplicate, or empty name is a usage

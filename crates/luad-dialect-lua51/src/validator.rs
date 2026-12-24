@@ -426,6 +426,36 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
         }
     }
 
+    // 3. PUC Lua 5.1.5 `luaG_checkcode` rejects a function whose last word is not RETURN.
+    // The compiler always emits one, so its absence means damaged code or renumbered opcodes.
+    let final_opcode = proto
+        .instructions
+        .last()
+        .and_then(|inst| RawInstruction51::decode(inst.raw_word).opcode);
+    if final_opcode != Some(Opcode51::Return) {
+        if diags.len() >= MAX_DIAGNOSTICS {
+            *limit_reached = true;
+            return;
+        }
+        let (target, source, found) = match proto.instructions.last() {
+            Some(inst) => (
+                inst.id.clone(),
+                inst.source.clone(),
+                final_opcode.map_or("an invalid opcode", |op| op.name()),
+            ),
+            None => (proto.id.clone(), proto.source.clone(), "no instructions"),
+        };
+        diags.push(
+            Diagnostic::error(
+                "L51-RETURN-001",
+                DiagnosticCategory::Instruction,
+                target,
+                format!("Function code must end with RETURN, found {found}"),
+            )
+            .with_source(source),
+        );
+    }
+
     for child in &proto.protos {
         if *limit_reached || diags.len() >= MAX_DIAGNOSTICS {
             *limit_reached = true;
@@ -469,8 +499,11 @@ mod tests {
 
     fn make_test_proto(instructions: Vec<u32>, nups: usize, num_protos: usize) -> Prototype {
         let path = ProtoPath::root();
+        // Every compiled function ends in RETURN, so the fixtures do too.
+        let terminator = RawInstruction51::encode_iabc(Opcode51::Return, 0, 1, 0);
         let inst_words = instructions
             .into_iter()
+            .chain(std::iter::once(terminator))
             .enumerate()
             .map(|(pc, raw_word)| InstructionWord {
                 id: StableId::instruction(path.clone(), pc),

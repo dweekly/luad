@@ -3,7 +3,7 @@ name: luad-inspect
 description: Use the luad CLI to trace a string in a compiled PUC Lua artifact to instruction uses and observed Lua 5.1 callers, including stripped chunks.
 ---
 
-Start with `luad --version` and `luad inspect FILE -f json | jq '{input_identity, interpretation}'`. Retain the artifact hash, profile and declared layout alongside any IDs. For public source experiments use an explicit compiler, e.g. a stock Lua 5.1.5 `luac -s -o module.luac module.lua`. Identify these as locally compiled inputs. Compiling requires no module execution.
+Start with `luad --version` and `luad inspect FILE -f json | jq '{input_identity, interpretation}'`. Retain the artifact hash, profile and declared layout alongside any IDs. For public source experiments use an explicit compiler, e.g. a stock Lua 5.1.5 `luac -s -o module.luac module.lua`. Identify these as locally compiled inputs. Run `luad validate FILE` before trusting instructions from firmware: on 0.4.2 and earlier, `inspect`, `disasm` and `export` exit 0 even when validation fails. Compiling requires no module execution.
 
 **Find the instruction.** Check `luad xrefs --help` for `--to-string`. When available, `luad xrefs FILE --to-string 'Usage: ' -f json` finds indexed references to exact UTF-8 bytes in every prototype. Pass literal characters in argv, including a real newline if needed. A fragment uses `luad query FILE --where 'string contains "Usage"' -f json`. Follow each matched constant ID with `luad xrefs FILE --to ID -f json`. Read `is_truncated` and follow the returned cursor before treating a query page as complete.
 
