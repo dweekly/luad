@@ -3,6 +3,11 @@
 All notable changes are documented here. `luad` is a 0.x experimental tool: no dialect
 is promoted to a supported tier and no interface carries a compatibility promise yet.
 
+## Unreleased
+
+- On a damaged Lua 5.2, 5.3 or 5.5 file, a register range that runs past R(255) no longer
+  wraps around to R(0) in `validate` messages. Debug builds stopped with a panic instead.
+
 ## 0.5.0 — 2026-12-24
 
 - Commands no longer report success for a file they could not read correctly. Some vendor

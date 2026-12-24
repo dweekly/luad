@@ -7,11 +7,14 @@
 //! the raw operands remain preserved beside the derived effects, and validation
 //! reports the anomaly. Lifting must not panic on the way there.
 
-use luad_analysis::{lift_proto_for_dialect, ControlFlowGraph};
+use luad_analysis::{lift_proto_for_dialect, validate_for_analysis, ControlFlowGraph};
 use luad_core::model::Prototype;
 use luad_core::{Dialect, ParseMode, ResourceLimits, SafeReader};
-use luad_dialect_lua51::Lua51Dialect;
+use luad_dialect_lua51::{disassemble_proto_lua51, Lua51Dialect};
+use luad_dialect_lua52::Lua52Dialect;
+use luad_dialect_lua53::Lua53Dialect;
 use luad_dialect_lua54::Lua54Dialect;
+use luad_dialect_lua55::Lua55Dialect;
 
 /// Lua 5.1 word layout: OP[0..6) A[6..14) C[14..23) B[23..32).
 fn word_51(op: u32, a: u32, b: u32, c: u32) -> u32 {
@@ -90,4 +93,60 @@ fn lua54_register_effects_saturate_on_maximal_operands() {
     let lifted = lift_proto_for_dialect("lua5.4", &hostile);
     assert_eq!(lifted.len(), words.len(), "every instruction must lift");
     let _ = ControlFlowGraph::build(&hostile, &lifted);
+}
+
+/// Every opcode number with every mix of smallest, small and largest operand fields, in a
+/// function whose stack is as small, and as large, as the format allows. The sums that
+/// describe a register span must hold in the lifter and in the validator's messages.
+#[test]
+fn every_lifter_and_validator_survives_extreme_operands() {
+    let lua51 = Lua51Dialect::default();
+    let profiles: [(&dyn Dialect, &str, u32); 5] = [
+        (&lua51, "lua51", 6),
+        (&Lua52Dialect, "lua52", 6),
+        (&Lua53Dialect, "lua53", 6),
+        (&Lua54Dialect, "lua54", 7),
+        (&Lua55Dialect, "lua55", 7),
+    ];
+    for (dialect, folder, opcode_bits) in profiles {
+        let profile = dialect.name();
+        let bytes = luad_oracle::load_precompiled_fixture(folder, "control_flow", false)
+            .expect("load maintained fixture");
+        let mut reader =
+            SafeReader::with_options(&bytes, 0, ResourceLimits::default(), ParseMode::Strict);
+        let mut chunk = dialect
+            .decode_chunk(&mut reader)
+            .expect("maintained fixture must decode");
+
+        // The bits above the opcode split into fields of 8 or 9 bits, so cutting them into
+        // small pieces that are all zeros, all ones, or one reaches every field's extremes.
+        let mut words = Vec::new();
+        for opcode in 0..(1u32 << opcode_bits) {
+            for a in [0, 1, 0x7F, 0xFF] {
+                for rest in [
+                    0, 1, 0x1FF, 0x3_FE00, 0x3_FFFF, 0x1_FFFF, 0x2_0000, 0x1_FF00, 0x1_FE00,
+                    0x0_0101, 0x0_0202,
+                ] {
+                    words.push(opcode | (a << opcode_bits) | (rest << (opcode_bits + 8)));
+                }
+            }
+        }
+
+        for maxstacksize in [0, 2, 255] {
+            // The validator stops after a fixed number of problems, so each word gets its
+            // own function with a return after it.
+            for &word in &words {
+                let mut hostile = with_code(&chunk.main_proto, &[word, words[0]]);
+                hostile.maxstacksize = maxstacksize;
+                let lifted = lift_proto_for_dialect(profile, &hostile);
+                assert_eq!(lifted.len(), 2, "{profile} {word:08x}");
+                let _ = ControlFlowGraph::build(&hostile, &lifted);
+                if profile == "lua5.1" {
+                    let _ = disassemble_proto_lua51(&hostile);
+                }
+                chunk.main_proto = hostile;
+                let _ = validate_for_analysis(&chunk);
+            }
+        }
+    }
 }

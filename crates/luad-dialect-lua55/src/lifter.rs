@@ -177,10 +177,10 @@ fn lift_instruction_55(
             explanation = format!("Set R({}) to true", raw.a);
         }
         Opcode55::Loadnil => {
-            let end_reg = raw.a + raw.b;
+            let end_reg = raw.a.saturating_add(raw.b);
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Count {
-                value: (raw.b + 1) as usize,
+                value: raw.b as usize + 1,
                 is_variable: false,
             });
             writes.push(EffectTarget::RegisterRange {
@@ -371,14 +371,16 @@ fn lift_instruction_55(
             operands.push(TypedOperand::Register { index: raw.b });
             reads.push(EffectTarget::Register { index: raw.b });
             writes.push(EffectTarget::Register { index: raw.a });
-            writes.push(EffectTarget::Register { index: raw.a + 1 });
+            writes.push(EffectTarget::Register {
+                index: raw.a.saturating_add(1),
+            });
             metamethod_fallbacks.push("__index".to_string());
             explanation = format!(
                 "R({}) := R({})[K[{}]]; R({}) := R({}) (method lookup)",
                 raw.a,
                 raw.b,
                 raw.c,
-                raw.a + 1,
+                raw.a.saturating_add(1),
                 raw.b
             );
         }
