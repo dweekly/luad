@@ -483,15 +483,14 @@ Continuation cursors emitted by `luad` include a deterministic checksum of the i
 query, and offset. They detect accidental reuse with a different query or artifact;
 they are not authentication tokens. Treat emitted cursors as opaque.
 
+This fetches the first five matches, and then the next five if there are more:
+
 ```bash
-# Fetch first page of 5 items
 PAGE1=$(luad query sample.luac --limit 5 --format json)
 printf '%s\n' "$PAGE1" | jq '.data.matches[] | {id, summary}'
 
-# Extract continuation cursor
 CURSOR=$(printf '%s\n' "$PAGE1" | jq -r '.data.next_cursor')
 
-# If non-null, request next page using cursor
 if [ "$CURSOR" != "null" ]; then
   luad query sample.luac --limit 5 --cursor "$CURSOR" --format json | jq '.data.matches[]'
 fi
@@ -502,7 +501,8 @@ fi
 ## 12. Validating Live Output Against Schemas
 
 luad prints the JSON Schema of each output format. This checks real output with
-[check-jsonschema](https://github.com/python-jsonschema/check-jsonschema):
+[check-jsonschema](https://github.com/python-jsonschema/check-jsonschema). Start in an empty
+folder, because this writes several files and two folders there.
 
 ```bash
 luad schema chunk > chunk.schema.json
@@ -518,7 +518,7 @@ luad schema origins > origins.schema.json
 luad origins sample.luac --format json | check-jsonschema --schemafile origins.schema.json -
 
 luad schema export > export.schema.json
-mkdir records links  # start in an empty folder
+mkdir records links
 luad export sample.luac --format jsonl | split -a 4 -l 1 - records/
 find records -type f -exec check-jsonschema --schemafile export.schema.json {} +
 
