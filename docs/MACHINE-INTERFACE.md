@@ -621,8 +621,8 @@ a diagnostic, sets `is_truncated: true` where the format has it, and exits 5. Fo
   it: its kind is `unknown`.
 
 Once the analysis of any function stops, both cover every call in the file that has no target
-or an unknown argument, because functions share captured values and globals. They can therefore
-count calls that the limit did not affect.
+or an argument that is unknown or has an unknown alternative, because functions share captured
+values and globals. They can therefore count calls that the limit did not affect.
 
 A question that the limit cannot affect is not marked, such as `xrefs --to-string`, or a query
 for the limit itself, such as `call.reason == "analysis-limit"`. In `query -f json`,
@@ -758,9 +758,10 @@ that says how many functions are affected. `origins` and `export` exit 5, and th
 summary record and the `export` `file_end` record have `is_truncated: true`. The flag means
 that accesses may be missing. If the analysis stopped in the function itself, it is set when the
 function has a parameter and reads or writes any table by a constant key, even if that table did
-not come from the parameter. It is also set when a constant key is read or written in a table
-that is unknown because of a limit in an enclosing function, or because its own path is more
-than 24 keys long.
+not come from the parameter. It is also set when a constant key is read or written below a
+field of the parameter that a limit left unknown: its path is more than 24 keys long, or its key
+is a captured value that a limit hides. If a limit stopped the search for the variables that
+inner functions change, any table that a limit left unknown counts.
 
 One file also has a budget for the arguments it reports. A call past that budget still lists
 its arguments, each `unknown` with the reason `analysis-limit`. Past another 500,000 such
