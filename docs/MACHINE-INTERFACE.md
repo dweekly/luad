@@ -713,7 +713,9 @@ holder may have added a key this prototype never writes. Storing the table in a 
 upvalue counts as such a call. So does a write through a value loaded from elsewhere, which may
 be the table, and a write to the table under a key that is not a constant. A table with no
 field left to report carries no contents at all, and a field that holds a table which may have
-changed since is `unknown`. A call that cannot reach the table does not affect it. When bounded definitions reach a control-flow join, `alternatives`
+changed since is `unknown`. A call that cannot reach the table leaves its other fields as they
+were, but luad does not check whether it could reach a table inside one, so it forgets what those
+hold. When bounded definitions reach a control-flow join, `alternatives`
 emits a deduplicated, deterministically ordered list of candidate origin expressions
 with reaching evidence. Structurally equal options are deduplicated with their evidence
 unioned. An option may itself be `unknown` carrying its own reason: a join with one bounded
