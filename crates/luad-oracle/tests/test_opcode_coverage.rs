@@ -26,6 +26,7 @@ fn test_lua51_comprehensive_opcodes_operands_and_effects() {
             id: luad_core::id::StableId::instruction(dummy_proto.path.clone(), 0),
             pc: 0,
             raw_word,
+            standard_opcode: None,
             raw_hex: hex::encode(raw_word.to_le_bytes()),
             source: SourceLocation::new(0, &raw_word.to_le_bytes()),
         };
@@ -146,6 +147,7 @@ fn test_lua52_comprehensive_opcodes_operands_and_effects() {
             id: luad_core::id::StableId::instruction(dummy_proto.path.clone(), 0),
             pc: 0,
             raw_word,
+            standard_opcode: None,
             raw_hex: hex::encode(raw_word.to_le_bytes()),
             source: SourceLocation::new(0, &raw_word.to_le_bytes()),
         };
@@ -216,6 +218,7 @@ fn test_lua53_comprehensive_opcodes_operands_and_effects() {
             id: luad_core::id::StableId::instruction(dummy_proto.path.clone(), 0),
             pc: 0,
             raw_word,
+            standard_opcode: None,
             raw_hex: hex::encode(raw_word.to_le_bytes()),
             source: SourceLocation::new(0, &raw_word.to_le_bytes()),
         };
@@ -279,6 +282,7 @@ fn test_lua54_comprehensive_opcodes_operands_and_effects() {
             id: luad_core::id::StableId::instruction(dummy_proto.path.clone(), 0),
             pc: 0,
             raw_word,
+            standard_opcode: None,
             raw_hex: hex::encode(raw_word.to_le_bytes()),
             source: SourceLocation::new(0, &raw_word.to_le_bytes()),
         };
@@ -362,6 +366,7 @@ fn test_lua55_comprehensive_opcodes_operands_and_effects() {
             id: luad_core::id::StableId::instruction(dummy_proto.path.clone(), 0),
             pc: 0,
             raw_word,
+            standard_opcode: None,
             raw_hex: hex::encode(raw_word.to_le_bytes()),
             source: SourceLocation::new(0, &raw_word.to_le_bytes()),
         };

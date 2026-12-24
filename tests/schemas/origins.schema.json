@@ -1135,6 +1135,13 @@
           ]
         },
         {
+          "description": "Several known profiles share the header, and only this one passed validation.",
+          "type": "string",
+          "enum": [
+            "inferred"
+          ]
+        },
+        {
           "description": "Dialect / profile was explicitly selected via CLI option or API.",
           "type": "string",
           "enum": [

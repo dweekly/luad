@@ -306,7 +306,8 @@ fn build_lua51_chunk(
     buf.push(0);
     buf.push(2);
 
-    buf.extend_from_slice(&0i32.to_le_bytes());
+    buf.extend_from_slice(&1i32.to_le_bytes());
+    buf.extend_from_slice(&0x0080_001E_u32.to_le_bytes()); // RETURN R(0) 1
 
     buf.extend_from_slice(&(constants.len() as i32).to_le_bytes());
     for s in constants {

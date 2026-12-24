@@ -282,6 +282,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         suggested_action: "Check dialect version or decompilation flags for modified opcode mappings.",
     },
     StaticDiagnosticDescriptor {
+        code: "L51-PROFILE-001",
+        severity: Severity::Warning,
+        category: DiagnosticCategory::Structure,
+        semantics: "A chunk that is invalid as 'lua5.1-lnum32' is valid under a vendor profile with the same header and different opcode numbers.",
+        suggested_action: "If the file comes from that vendor's firmware, select the named profile with --dialect.",
+    },
+    StaticDiagnosticDescriptor {
         code: "L51-PROTO-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Parse,
@@ -322,6 +329,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         category: DiagnosticCategory::Instruction,
         semantics: "A statically bounded instruction register window reaches beyond the owning prototype's maxstacksize.",
         suggested_action: "Inspect the instruction counts and owning prototype stack bound.",
+    },
+    StaticDiagnosticDescriptor {
+        code: "L51-RETURN-001",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Instruction,
+        semantics: "Lua 5.1 function code does not end with a RETURN instruction, which the official loader requires.",
+        suggested_action: "Check for damaged code, or for vendor firmware that renumbers opcodes behind a standard header.",
     },
     StaticDiagnosticDescriptor {
         code: "L51-SETLIST-001",

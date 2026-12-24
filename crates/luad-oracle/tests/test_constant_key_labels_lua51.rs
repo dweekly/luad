@@ -1664,6 +1664,7 @@ fn flow_rows() -> Vec<Row> {
                     gettable(1, 0, 0),
                     iabc(OP_CALL, 1, 1, 1),
                     iasbx(OP_JMP, 0, -3),
+                    iabc(OP_RETURN, 0, 1, 0),
                 ],
                 vec![KeyConst::number_bits(0x7ff8_0000_0000_0000)],
             ),

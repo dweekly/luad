@@ -199,7 +199,18 @@ fn run_luad(command: &str, extra: &[&str], bytes: &[u8]) -> Value {
         .args(args)
         .output()
         .expect("run luad");
-    assert!(output.stderr.is_empty(), "machine stderr was not empty");
+    // An invalid chunk still prints its document, with one explanatory line on stderr.
+    let notice = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() || command == "validate" {
+        assert!(notice.is_empty(), "machine stderr was not empty: {notice}");
+    } else {
+        assert_eq!(output.status.code(), Some(1), "{notice}");
+        assert_eq!(notice.lines().count(), 1, "{notice}");
+        assert!(
+            notice.contains("chunk failed validation as 'lua5.1'"),
+            "{notice}"
+        );
+    }
     let document: Value = serde_json::from_slice(&output.stdout).expect("machine JSON");
     let errors: Vec<_> = schema_validator(command)
         .iter_errors(&document)

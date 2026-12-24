@@ -179,7 +179,7 @@ pub(crate) fn admit_trusted_module(chunk: &Chunk) -> TrustedOutcome {
     let mut constant_bytes = 0usize;
     for &pc in block_of.keys() {
         let instruction = &instructions[pc];
-        let raw = RawInstruction51::decode(instruction.raw_word);
+        let raw = RawInstruction51::from_word(&p.instructions[pc]);
         let a = raw.a as usize;
         let key = match raw.opcode {
             Some(Op::LoadK | Op::GetGlobal | Op::SetGlobal) => Some(raw.bx as usize),
@@ -286,7 +286,7 @@ pub(crate) fn admit_trusted_module(chunk: &Chunk) -> TrustedOutcome {
     if !exit_dominance.dominates_exits(declaration_block) {
         return refused(&mut std::iter::once(call_pc));
     }
-    let raw_load = RawInstruction51::decode(p.instructions[load_pc].raw_word);
+    let raw_load = RawInstruction51::from_word(&p.instructions[load_pc]);
     let Some(name) = constant(raw_load.bx as usize)
         .and_then(string_bytes)
         .and_then(|b| std::str::from_utf8(b).ok())

@@ -274,6 +274,7 @@ fn test_cfg_rejects_invalid_chunk_preconditions() {
         id: luad_core::id::StableId::instruction(chunk.main_proto.path.clone(), 99),
         pc: 99,
         raw_word: bad_jmp_word,
+        standard_opcode: None,
         raw_hex: hex::encode(bad_jmp_word.to_le_bytes()),
         source: SourceLocation::new(0, &bad_jmp_word.to_le_bytes()),
     });

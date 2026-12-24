@@ -205,6 +205,7 @@ fn load_proto_55(
             id: StableId::instruction(path.clone(), pc),
             pc,
             raw_word,
+            standard_opcode: None,
             raw_hex,
             source: SourceLocation::new(inst_pos, raw_bytes),
         });

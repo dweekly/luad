@@ -109,10 +109,7 @@ struct TreeIdentity {
 pub fn analyze_chunk_prototype_identities_v1(
     chunk: &Chunk,
 ) -> Result<ChunkPrototypeIdentityAnalysis, PrototypeIdentityError> {
-    if !matches!(
-        chunk.dialect.as_str(),
-        "lua5.1" | "lua5.1-stock32" | "lua5.1-lnum32"
-    ) {
+    if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
         return Err(PrototypeIdentityError::UnsupportedDialect(
             chunk.dialect.clone(),
         ));
@@ -134,10 +131,7 @@ pub fn analyze_chunk_prototype_identities_v1(
 pub fn analyze_chunk_prototype_identities(
     chunk: &Chunk,
 ) -> Result<ChunkPrototypeIdentityAnalysis, PrototypeIdentityError> {
-    if !matches!(
-        chunk.dialect.as_str(),
-        "lua5.1" | "lua5.1-stock32" | "lua5.1-lnum32"
-    ) {
+    if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
         return Err(PrototypeIdentityError::UnsupportedDialect(
             chunk.dialect.clone(),
         ));

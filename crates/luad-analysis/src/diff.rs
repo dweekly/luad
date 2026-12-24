@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use luad_core::id::ProtoPath;
-use luad_core::model::{Chunk, ConstantValue, LuaString, Prototype};
+use luad_core::model::{Chunk, ConstantValue, InstructionWord, LuaString, Prototype};
 use luad_dialect_lua51::roles::discover_roles_lua51;
 
 /// Difference in an instruction slot.
@@ -271,8 +271,10 @@ fn diff_prototype(
     // Role discovery is linear and borrows the constant/child tables. The general
     // lifter embeds constant values in operands, which is unnecessary amplification
     // for repeated uses of a large string in an untrusted input.
-    let old_roles = (semantic && is_lua51(old_dialect)).then(|| discover_roles_lua51(a));
-    let new_roles = (semantic && is_lua51(new_dialect)).then(|| discover_roles_lua51(b));
+    let old_roles = (semantic && luad_dialect_lua51::is_lua51_profile(old_dialect))
+        .then(|| discover_roles_lua51(a));
+    let new_roles = (semantic && luad_dialect_lua51::is_lua51_profile(new_dialect))
+        .then(|| discover_roles_lua51(b));
     for pc in 0..a.instructions.len().max(b.instructions.len()) {
         if old_dialect == new_dialect
             && a.instructions.get(pc).map(|i| i.raw_word)
@@ -295,7 +297,7 @@ fn diff_prototype(
                             return format!("{role:?} physical_word=0x{:08x}", i.raw_word);
                         }
                     }
-                    decoded_word(dialect, i.raw_word)
+                    decoded_word(dialect, i)
                 })
             };
         let old = describe(a, old_dialect, &old_roles);
@@ -309,15 +311,12 @@ fn diff_prototype(
     result
 }
 
-fn is_lua51(dialect: &str) -> bool {
-    matches!(dialect, "lua5.1" | "lua5.1-lnum32" | "lua5.1-stock32")
-}
-
-fn decoded_word(dialect: &str, word: u32) -> String {
+fn decoded_word(dialect: &str, instruction: &InstructionWord) -> String {
+    let word = instruction.raw_word;
     // Retain the physical word even for unused fields and unknown opcodes.
     macro_rules! decode {
-        ($ty:path) => {{
-            let raw = <$ty>::decode(word);
+        ($raw:expr) => {{
+            let raw = $raw;
             format!(
                 "{} opcode={} A={} B={} C={} Bx={} sBx={} physical_word=0x{word:08x}",
                 raw.opcode.map_or("UNKNOWN", |op| op.name()),
@@ -331,13 +330,13 @@ fn decoded_word(dialect: &str, word: u32) -> String {
         }};
     }
     match dialect {
-        "lua5.1" | "lua5.1-lnum32" | "lua5.1-stock32" => {
-            decode!(luad_dialect_lua51::opcodes::RawInstruction51)
+        profile if luad_dialect_lua51::is_lua51_profile(profile) => {
+            decode!(luad_dialect_lua51::RawInstruction51::from_word(instruction))
         }
-        "lua5.2" => decode!(luad_dialect_lua52::opcodes::RawInstruction52),
-        "lua5.3" => decode!(luad_dialect_lua53::opcodes::RawInstruction53),
-        "lua5.4" => decode!(luad_dialect_lua54::opcodes::RawInstruction54),
-        "lua5.5" => decode!(luad_dialect_lua55::opcodes::RawInstruction55),
+        "lua5.2" => decode!(luad_dialect_lua52::opcodes::RawInstruction52::decode(word)),
+        "lua5.3" => decode!(luad_dialect_lua53::opcodes::RawInstruction53::decode(word)),
+        "lua5.4" => decode!(luad_dialect_lua54::opcodes::RawInstruction54::decode(word)),
+        "lua5.5" => decode!(luad_dialect_lua55::opcodes::RawInstruction55::decode(word)),
         _ => format!("uninterpreted physical_word=0x{word:08x}"),
     }
 }

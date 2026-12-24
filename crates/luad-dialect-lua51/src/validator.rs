@@ -107,7 +107,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
             continue;
         }
 
-        let raw = RawInstruction51::decode(inst.raw_word);
+        let raw = RawInstruction51::from_word(inst);
 
         let Some(op) = raw.opcode else {
             let diag = Diagnostic::error(
@@ -374,8 +374,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 for j in 1..=nups {
                     let desc_pc = pc + j;
                     if desc_pc < num_insts {
-                        let desc_word = proto.instructions[desc_pc].raw_word;
-                        let desc_raw = RawInstruction51::decode(desc_word);
+                        let desc_raw = RawInstruction51::from_word(&proto.instructions[desc_pc]);
                         if desc_raw.opcode != Some(crate::opcodes::Opcode51::Move)
                             && desc_raw.opcode != Some(crate::opcodes::Opcode51::GetUpval)
                         {
@@ -426,6 +425,45 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
         }
     }
 
+    // 3. PUC Lua 5.1.5 `luaG_checkcode` rejects a function whose last word is not RETURN.
+    // The compiler always emits one, so its absence means damaged code or renumbered opcodes.
+    // A trailing SETLIST batch word or closure binding is data, whatever its low bits say.
+    let final_is_executable =
+        !proto.instructions.is_empty() && role_map.is_executable(proto.instructions.len() - 1);
+    let final_opcode = proto
+        .instructions
+        .last()
+        .filter(|_| final_is_executable)
+        .and_then(|inst| RawInstruction51::from_word(inst).opcode);
+    if final_opcode != Some(Opcode51::Return) {
+        if diags.len() >= MAX_DIAGNOSTICS {
+            *limit_reached = true;
+            return;
+        }
+        let (target, source, found) = match proto.instructions.last() {
+            Some(inst) => (
+                inst.id.clone(),
+                Some(inst.source.clone()),
+                match final_opcode {
+                    Some(op) => op.name(),
+                    None if final_is_executable => "an invalid opcode",
+                    None => "an operand word",
+                },
+            ),
+            // The prototype's own source repeats the bytes of every nested function, so
+            // attaching it here would multiply a hostile file's size.
+            None => (proto.id.clone(), None, "no instructions"),
+        };
+        let mut diag = Diagnostic::error(
+            "L51-RETURN-001",
+            DiagnosticCategory::Instruction,
+            target,
+            format!("Function code must end with RETURN, found {found}"),
+        );
+        diag.source = source;
+        diags.push(diag);
+    }
+
     for child in &proto.protos {
         if *limit_reached || diags.len() >= MAX_DIAGNOSTICS {
             *limit_reached = true;
@@ -469,13 +507,17 @@ mod tests {
 
     fn make_test_proto(instructions: Vec<u32>, nups: usize, num_protos: usize) -> Prototype {
         let path = ProtoPath::root();
+        // Every compiled function ends in RETURN, so the fixtures do too.
+        let terminator = RawInstruction51::encode_iabc(Opcode51::Return, 0, 1, 0);
         let inst_words = instructions
             .into_iter()
+            .chain(std::iter::once(terminator))
             .enumerate()
             .map(|(pc, raw_word)| InstructionWord {
                 id: StableId::instruction(path.clone(), pc),
                 pc,
                 raw_word,
+                standard_opcode: None,
                 raw_hex: hex::encode(raw_word.to_le_bytes()),
                 source: SourceLocation::new(pc * 4, &raw_word.to_le_bytes()),
             })

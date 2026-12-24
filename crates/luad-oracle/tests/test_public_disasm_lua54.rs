@@ -34,7 +34,7 @@ const LUA54_FIXTURES: [&str; 10] = [
 ];
 
 const PINNED_DISASM_SCHEMA_SHA256: &str =
-    "bdf6e7d74d14ddda6224bce2677cb1efd7ee5351dfa341d38e34a8164d22df48";
+    "8d8ff7488b06cc23278b69bff5ac7dd03042fed8825c8e18b94872816682dbf7";
 
 fn load_fixture(rel_path: &str) -> (Vec<u8>, Chunk, LuacDump) {
     let root = find_workspace_root();
@@ -553,6 +553,7 @@ fn test_loadkx_extraarg_companion_and_constant_resolution() {
                 id: luad_core::id::StableId::instruction(path.clone(), 0),
                 pc: 0,
                 raw_word: 4,
+                standard_opcode: None,
                 raw_hex: "0x00000004".to_string(),
                 source: SourceLocation::new(0, &[4, 0, 0, 0]),
             },
@@ -561,6 +562,7 @@ fn test_loadkx_extraarg_companion_and_constant_resolution() {
                 id: luad_core::id::StableId::instruction(path.clone(), 1),
                 pc: 1,
                 raw_word: 0x52 | (1 << 7),
+                standard_opcode: None,
                 raw_hex: "0x000000d2".to_string(),
                 source: SourceLocation::new(4, &[0xd2, 0, 0, 0]),
             },

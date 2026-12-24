@@ -32,8 +32,7 @@ pub struct CaptureMutationSummary {
 impl CaptureMutationSummary {
     /// Build a bounded capture-mutation summary for the entire prototype tree of a chunk.
     pub fn build(chunk: &Chunk, budget: usize) -> Self {
-        const LUA51_PROFILES: &[&str] = &["lua5.1", "lua5.1-lnum32", "lua5.1-stock32"];
-        if !LUA51_PROFILES.contains(&chunk.dialect.as_str()) {
+        if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
             return Self::default();
         }
 
@@ -120,7 +119,7 @@ fn map_prototype_upvalues(
         if !role_map.is_executable(pc) {
             continue;
         }
-        let raw = RawInstruction51::decode(instruction.raw_word);
+        let raw = RawInstruction51::from_word(instruction);
         if raw.opcode != Some(Opcode51::Closure) {
             continue;
         }
@@ -149,7 +148,7 @@ fn map_prototype_upvalues(
             let Some(descriptor) = proto.instructions.get(desc_pc) else {
                 continue;
             };
-            let desc_raw = RawInstruction51::decode(descriptor.raw_word);
+            let desc_raw = RawInstruction51::from_word(descriptor);
             let cells: BTreeSet<CanonicalCell> = match desc_raw.opcode {
                 Some(Opcode51::Move) => [(path.clone(), SharedCell::Local(desc_raw.b as u8))]
                     .into_iter()
