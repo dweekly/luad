@@ -203,6 +203,12 @@ fn test_cli_analysis_refused_with_exit_code_4_on_unqualified_dialects() {
         stderr_53.contains("ANA-PRECOND-001"),
         "stderr must contain ANA-PRECOND-001: {stderr_53}"
     );
+    // The file is fine, so the message must not say that it failed validation.
+    assert!(
+        stderr_53.contains("Lua version that this command doesn't support")
+            && !stderr_53.contains("failed validation"),
+        "{stderr_53}"
+    );
 
     // Xrefs command on Lua 5.5
     let fixture_55 = root.join("tests/fixtures/precompiled/lua55/hello.luac");

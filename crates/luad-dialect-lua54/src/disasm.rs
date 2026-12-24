@@ -13,6 +13,7 @@ use luad_core::provenance::{Confidence, SourceLocation};
 use luad_core::scalar::{render_byte_string, render_constant, BYTE_STRING_PREVIEW_BYTES};
 
 use crate::opcodes::{Opcode54, RawInstruction54};
+use crate::validator::required_companion;
 
 /// Produce structured, typed disassembly for a Lua 5.4 prototype and all child prototypes.
 #[must_use]
@@ -62,17 +63,7 @@ pub fn disassemble_instruction_at_lua54(
     line: usize,
 ) -> Option<DisassembledInstruction> {
     let word = proto.instructions.get(pc)?.raw_word;
-    let mut instruction = disassemble_word(proto, pc, word, line);
-    let next = proto.instructions.get(pc + 1);
-    if next.is_some_and(|next| {
-        matches!(
-            RawInstruction54::decode(next.raw_word).opcode,
-            Some(Opcode54::Mmbin | Opcode54::Mmbini | Opcode54::Mmbink | Opcode54::Extraarg)
-        )
-    }) {
-        instruction.companion_pc = Some(pc + 1);
-    }
-    Some(instruction)
+    Some(disassemble_word(proto, pc, word, line))
 }
 
 /// Disassemble a single Lua 5.4 instruction word within its owning prototype context.
@@ -163,7 +154,6 @@ fn disassemble_word(
     let opcode_num = raw.opcode_num;
     let mut operands = Vec::new();
     let mut jump_target = None;
-    let mut companion_pc = None;
     let mut metamethod = None;
     let mut comment = None;
     let mut role = "instruction".to_string();
@@ -208,7 +198,6 @@ fn disassemble_word(
         Opcode54::Loadkx => {
             operands.push(op_reg("A", raw.a));
             if pc + 1 < proto.instructions.len() {
-                companion_pc = Some(pc + 1);
                 let next_raw = RawInstruction54::decode(proto.instructions[pc + 1].raw_word);
                 if next_raw.opcode == Some(Opcode54::Extraarg) {
                     let ax = next_raw.ax as usize;
@@ -372,9 +361,6 @@ fn disassemble_word(
 
         Opcode54::Mmbin => {
             role = "companion".to_string();
-            if pc > 0 {
-                companion_pc = Some(pc - 1);
-            }
             operands.push(op_reg("A", raw.a));
             operands.push(op_reg("B", raw.b));
             operands.push(op_unsigned("C", raw.c as u64));
@@ -385,9 +371,6 @@ fn disassemble_word(
 
         Opcode54::Mmbini => {
             role = "companion".to_string();
-            if pc > 0 {
-                companion_pc = Some(pc - 1);
-            }
             operands.push(op_reg("A", raw.a));
             operands.push(op_signed("sB", raw.sb as i64));
             operands.push(op_unsigned("C", raw.c as u64));
@@ -400,9 +383,6 @@ fn disassemble_word(
 
         Opcode54::Mmbink => {
             role = "companion".to_string();
-            if pc > 0 {
-                companion_pc = Some(pc - 1);
-            }
             operands.push(op_reg("A", raw.a));
             let b_idx = raw.b as usize;
             let res = resolve_const(proto, b_idx, &inst_id, &source, &mut diagnostics);
@@ -587,9 +567,6 @@ fn disassemble_word(
 
         Opcode54::Extraarg => {
             role = "extra_argument".to_string();
-            if pc > 0 {
-                companion_pc = Some(pc - 1);
-            }
             operands.push(op_unsigned("Ax", raw.ax as u64));
         }
     }
@@ -599,6 +576,22 @@ fn disassemble_word(
         jump_target = None;
         comment = None;
     }
+
+    // The two words of a pair point at each other. Neither does when they don't match, as
+    // the VM would then run something else.
+    let word_at = |pc: usize| {
+        let word = proto.instructions.get(pc)?.raw_word;
+        Some(RawInstruction54::decode(word))
+    };
+    let previous_pc = pc.checked_sub(1);
+    let owner = previous_pc.and_then(word_at);
+    let companion_pc = if owner.is_some_and(|owner| required_companion(&owner) == Some(op)) {
+        previous_pc
+    } else {
+        required_companion(&raw)
+            .filter(|expected| word_at(pc + 1).is_some_and(|next| next.opcode == Some(*expected)))
+            .map(|_| pc + 1)
+    };
 
     DisassembledInstruction {
         id: inst_id,
@@ -695,7 +688,9 @@ fn op_upval(name: &str, idx: u8, proto: &Prototype) -> DisassembledOperand {
     };
     DisassembledOperand {
         name: name.to_string(),
-        kind: OperandKind::Register { index: idx },
+        kind: OperandKind::ImmediateUnsigned {
+            value: u64::from(idx),
+        },
         display: format!("{idx}"),
         resolved: proto
             .upvalues

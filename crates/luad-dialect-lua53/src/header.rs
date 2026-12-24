@@ -235,7 +235,9 @@ pub(crate) fn parse_header_with(
                     format!("Unsupported byte order: expected 0 (little-endian), found {order}"),
                 )
                 .with_source(SourceLocation::new(reader.position() - 1, &[order]))
-                .with_suggested_action("Big-endian chunks are not supported");
+                .with_suggested_action(
+                    "Big-endian chunks with a byte-order byte are not supported",
+                );
                 reader.record_diagnostic(diag.clone())?;
                 return Err(diag);
             }
@@ -267,23 +269,21 @@ fn parse_check_values(reader: &mut SafeReader, width: u8) -> Result<(i64, f64), 
     let width = usize::from(width);
 
     // LUAC_INT test value
+    reader.detect_big_endian(&LUAC_INT_53.to_be_bytes()[8 - width..]);
     let luac_int = if width == 4 {
-        i64::from(reader.read_i32_le()?)
+        i64::from(reader.read_i32()?)
     } else {
-        reader.read_i64_le()?
+        reader.read_i64()?
     };
     if luac_int != LUAC_INT_53 {
         let diag = Diagnostic::error(
             "L53-HEADER-010",
             DiagnosticCategory::Structure,
             StableId::Chunk,
-            format!("Endianness mismatch: expected 0x5678, found 0x{luac_int:x}"),
+            format!("Invalid LUAC_INT test integer: expected 0x5678, found 0x{luac_int:x}"),
         )
-        .with_source(SourceLocation::new(
-            reader.position() - width,
-            &luac_int.to_le_bytes()[..width],
-        ))
-        .with_suggested_action("Check chunk byte order; big-endian chunks are not supported");
+        .with_source(reader.last_read(width)?)
+        .with_suggested_action("Check the header for damage or a different integer type");
         reader.record_diagnostic(diag.clone())?;
         return Err(diag);
     }
@@ -292,9 +292,9 @@ fn parse_check_values(reader: &mut SafeReader, width: u8) -> Result<(i64, f64), 
     let num_position = reader.position();
     let num_bytes = &reader.remaining_bytes()[..width.min(reader.remaining())];
     let luac_num = if width == 4 {
-        f64::from(f32::from_bits(reader.read_u32_le()?))
+        f64::from(f32::from_bits(reader.read_u32()?))
     } else {
-        reader.read_f64_le()?
+        reader.read_f64()?
     };
     if luac_num != LUAC_NUM_53 {
         let source = SourceLocation::new(num_position, num_bytes);

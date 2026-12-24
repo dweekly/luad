@@ -943,6 +943,9 @@ fn meet_predecessors(
 
 /// Join many values as `meet_value` does one after another, but join equal ones first, so that
 /// their evidence is not copied once for each of them.
+///
+/// A conflict from a loop decides the result wherever it comes, although `meet_value` alone
+/// keeps the reason of a set that outgrew its alternatives before the conflict came.
 fn meet_many<'a>(values: impl Iterator<Item = &'a FlowValue>) -> FlowValue {
     /// Different values kept apart. A set of alternatives holds fewer, so with more than this
     /// the result is one unknown value.
@@ -956,7 +959,14 @@ fn meet_many<'a>(values: impl Iterator<Item = &'a FlowValue>) -> FlowValue {
     };
     let mut kinds: Vec<(&FlowValue, MergeTree<FlowValue>)> = Vec::new();
     let mut others = MergeTree::default();
-    for value in values.filter(|value| !matches!(value, FlowValue::Bottom)) {
+    let mut has_cutoff = false;
+    let mut has_conflict = false;
+    for value in values {
+        let FlowValue::Origin(origin) = value else {
+            continue;
+        };
+        has_cutoff = has_cutoff || first_cutoff(origin).is_some();
+        has_conflict = has_conflict || has_control_flow_conflict(origin);
         let known = kinds.iter().position(|(first, _)| same(first, value));
         let tree = match known {
             Some(index) => &mut kinds[index].1,
@@ -968,13 +978,24 @@ fn meet_many<'a>(values: impl Iterator<Item = &'a FlowValue>) -> FlowValue {
         };
         tree.push(value.clone(), meet_value);
     }
-    kinds
+    let joined = kinds
         .into_iter()
         .map(|(_, tree)| tree)
         .chain([others])
         .filter_map(|tree| tree.finish(meet_value))
         .reduce(|left, right| meet_value(&left, &right))
-        .unwrap_or(FlowValue::Bottom)
+        .unwrap_or(FlowValue::Bottom);
+    match joined {
+        FlowValue::Origin(joined)
+            if has_conflict && !has_cutoff && first_cutoff(&joined).is_some() =>
+        {
+            FlowValue::origin(unknown(
+                OriginUnknownReason::ControlFlowConflict,
+                joined.evidence.iter().cloned(),
+            ))
+        }
+        joined => joined,
+    }
 }
 
 fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
@@ -2150,7 +2171,13 @@ fn reconstruct_table_literal(
                                     }
                                     _ => value,
                                 });
-                                if let Some(val_expr) = stored {
+                                if let Some(mut val_expr) = stored {
+                                    // The value may hold this table, which this write changes.
+                                    let is_this = |value: &OriginExpression| {
+                                        is_table(value)
+                                            && value.evidence.contains(&newtable_inst.id)
+                                    };
+                                    forget_tables(&mut val_expr, &is_this, inst);
                                     let replaces = fields.contains_key(&key);
                                     incomplete |= replaces;
                                     if fields.len() >= MAX_TABLE_FIELDS && !replaces {
@@ -2243,6 +2270,13 @@ fn reconstruct_table_literal(
             for (key, _) in nested.drain(..) {
                 forget_nested_table(&mut fields, &key, inst);
             }
+        }
+
+        // A closure keeps what is in the variable when its scope ends.
+        if inst.mnemonic == "CLOSE" {
+            let kept = closure_writes.registers_captured_at(pc);
+            let first = register_operand(inst, 0).unwrap_or(0);
+            reachable_elsewhere |= aliases.range(first..).any(|&r| kept.contains(r));
         }
 
         // `SELF` also copies the table, to the register after the method it loads.

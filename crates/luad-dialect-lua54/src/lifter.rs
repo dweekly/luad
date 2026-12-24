@@ -38,6 +38,10 @@ pub fn lift_instruction_lua54(proto: &Prototype, pc: usize) -> Option<SemanticIn
     ))
 }
 
+/// Tried when an operand has no `__le`: `a <= b` becomes `not (b < a)`. This is the
+/// `LUA_COMPAT_LT_LE` build option, which Lua 5.4's own makefile turns on.
+const LE_COMPAT_EVENT: &str = "__lt";
+
 fn lift_instruction_54(
     proto: &Prototype,
     pc: usize,
@@ -704,16 +708,22 @@ fn lift_instruction_54(
             implicit_effects.push(ImplicitEffect::ConditionalSkip {
                 skip_target_pc: skip_pc,
             });
-            let op_sym = match op {
-                Opcode54::Eqi => "==",
-                Opcode54::Lti => "<",
-                Opcode54::Lei => "<=",
-                Opcode54::Gti => ">",
-                Opcode54::Gei => ">=",
-                _ => "??",
+            // `a > n` calls the same metamethod as `n < a`. EQI never calls one.
+            let (op_sym, event) = match op {
+                Opcode54::Lti => ("<", Some("__lt")),
+                Opcode54::Lei => ("<=", Some("__le")),
+                Opcode54::Gti => (">", Some("__lt")),
+                Opcode54::Gei => (">=", Some("__le")),
+                _ => ("==", None),
             };
+            metamethod_fallbacks.extend(event.map(str::to_string));
+            if event == Some("__le") {
+                metamethod_fallbacks.push(LE_COMPAT_EVENT.to_string());
+            }
+            // C records that the source wrote the number as a float; a metamethod receives it so.
+            let float_suffix = if raw.c != 0 { ".0" } else { "" };
             explanation = format!(
-                "if ((R({}) {} {}) != {}) then skip next instruction (jump to PC {skip_pc})",
+                "if ((R({}) {} {}{float_suffix}) != {}) then skip next instruction (jump to PC {skip_pc})",
                 raw.a,
                 op_sym,
                 raw.sb,
@@ -746,6 +756,9 @@ fn lift_instruction_54(
                         _ => ("<=", "__le"),
                     };
                     metamethod_fallbacks.push(event.to_string());
+                    if op == Opcode54::Le {
+                        metamethod_fallbacks.push(LE_COMPAT_EVENT.to_string());
+                    }
                     format!("(R({}) {symbol} R({}))", raw.a, raw.b)
                 }
             };
