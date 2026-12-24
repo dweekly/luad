@@ -761,10 +761,9 @@ fn transfer(
         } else {
             CalleeUnresolvedReason::MutableCapture
         };
-        for register in captures.closure_writes.registers_changed_by(inst.pc) {
-            if register < start {
-                set_register(state, register, FlowValue::Unknown(reason));
-            }
+        let changed = captures.closure_writes.registers_changed_by(inst.pc);
+        for register in changed.below(start).iter() {
+            set_register(state, register, FlowValue::Unknown(reason));
         }
     }
 

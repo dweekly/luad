@@ -1,4 +1,4 @@
-//! Which local variables a call may change through a closure that captured them.
+//! Which local variables a call may use or change through a closure that captured them.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -8,7 +8,7 @@ use crate::call_frame::invalidation_start;
 use crate::later_writes::IndexSet;
 use crate::ControlFlowGraph;
 
-/// For every call of one function, the registers that a closure existing by then may write.
+/// For every call of one function, the registers that a closure existing by then captured.
 ///
 /// A closure keeps the register it captured until a `CLOSE` of that register. Until then any
 /// call may run the closure, whatever the call names, because the closure may have been stored
@@ -16,6 +16,8 @@ use crate::ControlFlowGraph;
 #[derive(Default)]
 pub(crate) struct ClosureWrites {
     at_call: BTreeMap<usize, IndexSet>,
+    /// The registers that some closure writes.
+    written: IndexSet,
 }
 
 /// What is known of the variables one function shares with others.
@@ -53,9 +55,7 @@ impl ClosureWrites {
                 .skip(closure.pc + 1)
                 .take_while(|descriptor| is_capture_descriptor(descriptor))
                 .filter_map(|descriptor| match descriptor.reads.first() {
-                    Some(EffectTarget::Register { index }) if may_be_changed(*index) => {
-                        Some(IndexSet::range(*index, *index))
-                    }
+                    Some(EffectTarget::Register { index }) => Some(IndexSet::range(*index, *index)),
                     _ => None,
                 })
                 .fold(IndexSet::default(), IndexSet::union);
@@ -63,10 +63,18 @@ impl ClosureWrites {
                 captured.insert(closure.pc, set);
             }
         }
-        let mut at_call = BTreeMap::new();
         if captured.is_empty() {
-            return Self { at_call };
+            return Self::default();
         }
+        let mut at_call = BTreeMap::new();
+        let written = captured
+            .values()
+            .copied()
+            .fold(IndexSet::default(), IndexSet::union)
+            .iter()
+            .filter(|index| may_be_changed(*index))
+            .map(|index| IndexSet::range(index, index))
+            .fold(IndexSet::default(), IndexSet::union);
 
         let step = |set: IndexSet, pc: usize| {
             if let Some(added) = captured.get(&pc) {
@@ -113,14 +121,17 @@ impl ClosureWrites {
                 set = step(set, pc);
             }
         }
-        Self { at_call }
+        Self { at_call, written }
     }
 
     /// The registers whose value from before the call at `pc` may be gone after it.
-    pub(crate) fn registers_changed_by(&self, pc: usize) -> impl Iterator<Item = u8> + '_ {
-        self.at_call
-            .get(&pc)
-            .into_iter()
-            .flat_map(|set| (0..=u8::MAX).filter(|index| set.contains(*index)))
+    pub(crate) fn registers_changed_by(&self, pc: usize) -> IndexSet {
+        self.registers_captured_at(pc).intersection(self.written)
+    }
+
+    /// The registers that a closure existing at the call at `pc` can read, so that the call can
+    /// reach a table in one of them.
+    pub(crate) fn registers_captured_at(&self, pc: usize) -> IndexSet {
+        self.at_call.get(&pc).copied().unwrap_or_default()
     }
 }

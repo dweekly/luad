@@ -30,7 +30,26 @@ impl IndexSet {
             return Self::default();
         };
         let kept = Self::range(0, last);
-        Self([self.0[0] & kept.0[0], self.0[1] & kept.0[1]])
+        self.intersection(kept)
+    }
+
+    pub(crate) fn intersection(self, other: Self) -> Self {
+        Self([self.0[0] & other.0[0], self.0[1] & other.0[1]])
+    }
+
+    /// The indices in the set, lowest first.
+    pub(crate) fn iter(self) -> impl Iterator<Item = u8> {
+        let Self([mut low, mut high]) = self;
+        std::iter::from_fn(move || {
+            let (word, first) = if low != 0 {
+                (&mut low, 0)
+            } else {
+                (&mut high, 128)
+            };
+            let bit = word.trailing_zeros();
+            *word &= word.checked_sub(1)?;
+            Some(first + bit as u8)
+        })
     }
 
     pub(crate) fn union(self, other: Self) -> Self {

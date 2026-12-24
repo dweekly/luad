@@ -992,7 +992,8 @@ fn transfer(
         let mut changed = captures
             .closure_writes
             .registers_changed_by(instruction.pc)
-            .take_while(|register| *register < start)
+            .below(start)
+            .iter()
             .peekable();
         if changed.peek().is_some() {
             let forgotten = FlowValue::origin(unknown(reason, [instruction.id.clone()]));
@@ -1759,16 +1760,18 @@ fn forget_nested_table(
 }
 
 /// Describe the table in `arg_register` at `call_pc` by the fields its block stored in it.
-///
-/// `stored_values` holds what each earlier `SETTABLE` of the block stored from a register.
 fn reconstruct_table_literal(
-    block: &crate::BasicBlock,
+    walk: BlockWalk,
     instructions: &[SemanticInstruction],
     call_pc: usize,
     arg_register: u8,
-    stored_values: &BTreeMap<usize, FlowValue>,
     budget: &ArgumentBudget,
 ) -> Option<OriginExpression> {
+    let BlockWalk {
+        block,
+        stored_values,
+        closure_writes,
+    } = walk;
     let limit = || {
         Some(unknown(
             OriginUnknownReason::AnalysisLimit,
@@ -1789,6 +1792,12 @@ fn reconstruct_table_literal(
         let Some(inst) = instructions.get(pc) else {
             continue;
         };
+        if closure_writes
+            .registers_changed_by(pc)
+            .contains(current_reg)
+        {
+            return None;
+        }
         let writes_current_reg =
             crate::call_frame::may_clobber(inst, &EffectTarget::Register { index: current_reg })
                 || inst.writes.iter().any(|target| match target {
@@ -2020,6 +2029,9 @@ fn reconstruct_table_literal(
                 let first = start.saturating_sub(2);
                 reachable_elsewhere |= aliases.range(first..=start).next().is_some();
             }
+            // The table may have been put in a captured variable after the closure was made.
+            let captured = closure_writes.registers_captured_at(pc);
+            reachable_elsewhere |= aliases.iter().any(|&register| captured.contains(register));
             if reachable_elsewhere {
                 last_escape_pc = Some(pc);
             }
@@ -2088,6 +2100,13 @@ fn reconstruct_table_literal(
             aliases.retain(|register| *register < start);
             newer_tables.retain(|register, _| *register < start);
             possible_aliases.retain(|register| *register < start);
+            for register in closure_writes.registers_changed_by(pc).iter() {
+                aliases.remove(&register);
+                newer_tables.remove(&register);
+                if reachable_elsewhere {
+                    possible_aliases.insert(register);
+                }
+            }
             if reachable_elsewhere {
                 // What the call returned.
                 possible_aliases.extend(start..=u8::MAX);
@@ -2383,7 +2402,11 @@ fn collect_calls(
                     instruction,
                     instructions,
                     &state,
-                    Ok((block, &stored_values)),
+                    Ok(BlockWalk {
+                        block,
+                        stored_values: &stored_values,
+                        closure_writes: captures.closure_writes,
+                    }),
                     budget,
                 ));
             }
@@ -2470,14 +2493,23 @@ fn determinable_prefix_length(
     }
 }
 
-/// The arguments of one call. `context` is the block being walked with what it stored in
-/// tables so far, or the reason no argument of this call can be known.
+/// The block being walked, for describing the tables that its calls get.
+#[derive(Clone, Copy)]
+struct BlockWalk<'a> {
+    block: &'a crate::BasicBlock,
+    /// What each `SETTABLE` so far stored from a register.
+    stored_values: &'a BTreeMap<usize, FlowValue>,
+    closure_writes: &'a ClosureWrites,
+}
+
+/// The arguments of one call. `context` is the block being walked, or the reason no argument
+/// of this call can be known.
 fn call_fact(
     proto: &Prototype,
     instruction: &SemanticInstruction,
     instructions: &[SemanticInstruction],
     state: &[FlowValue],
-    context: Result<(&crate::BasicBlock, &BTreeMap<usize, FlowValue>), OriginUnknownReason>,
+    context: Result<BlockWalk, OriginUnknownReason>,
     budget: &ArgumentBudget,
 ) -> CallOriginFact {
     let base = register_operand(instruction, 0).unwrap_or(0);
@@ -2489,15 +2521,10 @@ fn call_fact(
             .and_then(|first| first.checked_add(argument_index as u8))
             .unwrap_or(u8::MAX);
         let origin = match context {
-            Ok((block, stored_values)) => reconstruct_table_literal(
-                block,
-                instructions,
-                instruction.pc,
-                register,
-                stored_values,
-                budget,
-            )
-            .unwrap_or_else(|| origin_from_flow(get_register(state, register))),
+            Ok(walk) => {
+                reconstruct_table_literal(walk, instructions, instruction.pc, register, budget)
+                    .unwrap_or_else(|| origin_from_flow(get_register(state, register)))
+            }
             Err(reason) => unknown(reason, [instruction.id.clone()]),
         };
         let origin = if budget.keep(&origin) {

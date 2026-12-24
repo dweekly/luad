@@ -2692,3 +2692,37 @@ fn a_table_that_nothing_else_can_change_keeps_its_fields() {
     assert_eq!(fields, [("y".to_string(), "literal")]);
     assert!(!complete);
 }
+
+#[test]
+fn a_table_in_a_captured_variable_may_change_in_any_call() {
+    // Each function is made before the table is put in the variable it captured.
+    for source in [
+        "local c local function f() c.x = 'new' end
+            c = {} c.x = 'old' f() sink(c)",
+        "local c local function f() c.x = 'new' end
+            local t = {} t.x = 'old' c = t f() sink(t)",
+        "local c local function f() return c end
+            local t = {} t.x = 'old' c = t local u = f() u.x = 'new' sink(t)",
+        "local c, d = 1, 2 local function f() c, d = d, c end
+            c = {x = 'old'} d = 3 f() sink(c)",
+    ] {
+        let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+        let analysis = analyze_chunk_origins(&chunk);
+        let CallArgumentWindow::Fixed { arguments } =
+            &analysis.prototypes[0].calls[1].argument_window
+        else {
+            panic!("fixed window: {source}");
+        };
+        assert_eq!(root_kind(&arguments[0].origin), "unknown", "{source}");
+    }
+    // A variable that the function does not capture is out of its reach.
+    let source = "local c = {} local function f() c.x = 'new' end
+        local t = {} t.x = 'kept' f() sink(t)";
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    let CallArgumentWindow::Fixed { arguments } = &analysis.prototypes[0].calls[1].argument_window
+    else {
+        panic!("fixed window");
+    };
+    assert_eq!(root_kind(&arguments[0].origin), "table-literal");
+}
