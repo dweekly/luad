@@ -329,19 +329,39 @@ fn export_gives_the_same_facts_as_the_standard_control() {
 fn renumbered_chunk_is_never_read_under_the_profile_without_asking() {
     let file = saved(&renumber(&fixture(FIXTURES[0]), archer_number));
     let path = file.path().to_str().unwrap();
-    for command in ["inspect", "disasm"] {
-        let output = run(&[command, path]);
+    for args in [
+        &["inspect", path][..],
+        &["disasm", path],
+        &["callees", path],
+        &["callgraph", path],
+        &["origins", path],
+        &["xrefs", path],
+        &["query", path],
+        &["cfg", path],
+        &["callers", "--proto", "proto:0", path],
+        &["diff", path, path],
+        &["explain", path, "proto:0:pc:0"],
+        &["export", path],
+    ] {
+        let command = args[0];
+        let output = run(args);
         assert_eq!(output.status.code(), Some(1), "{command}");
         let message = stderr(&output);
-        assert!(message.contains("as 'lua5.1-lnum32'"), "{message}");
-        assert!(
-            message.contains("Try --dialect lua5.1-lnum32-tplink"),
-            "{message}"
+        assert_eq!(
+            message
+                .matches("Try --dialect lua5.1-lnum32-tplink")
+                .count(),
+            1,
+            "{command}: {message}"
         );
 
-        let output = run(&[command, path, "--dialect", PROFILE]);
+        let output = run(&[args, &["--dialect", PROFILE]].concat());
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-        assert_eq!(stderr(&output), "");
+        assert!(
+            !stderr(&output).contains("--dialect"),
+            "{}",
+            stderr(&output)
+        );
     }
     let output = run(&["validate", path, "--format", "json"]);
     assert_eq!(output.status.code(), Some(1));

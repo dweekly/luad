@@ -23,8 +23,9 @@ luad disasm FILE --dialect lua5.1-lnum32-tplink
 When a file is invalid as `lua5.1-lnum32` but valid under this profile, `luad` still fails
 and names the profile to try (`L51-PROFILE-001`).
 
-Not every TP-Link product needs it. If a TP-Link file validates without `--dialect`, it
-uses standard numbers.
+Not every TP-Link product needs it. A TP-Link file that validates without `--dialect` can't
+be using this order, because the two orders give RETURN different numbers and every function
+must end in RETURN.
 
 ## Published authority
 
@@ -72,8 +73,8 @@ Numbers 0 to 37 as TP-Link's compiler writes them:
   encoded number to standard number.
 - Prototype identities match those of the same code compiled with standard numbers,
   because identities use mnemonics rather than stored words.
-- `diff` compares stored words, so an Archer file and a standard build of the same code
-  differ at every renumbered instruction. Compare prototype identities instead.
+- `diff --dialect` applies to both files, so it compares two Archer files. To compare an
+  Archer file with a standard build of the same code, compare prototype identities.
 
 ## Evidence and limits
 
@@ -81,10 +82,13 @@ Numbers 0 to 37 as TP-Link's compiler writes them:
 OpenWrt chunks with this order and requires the same facts as the unmodified chunks. No
 TP-Link file is included in this repository.
 
-Before the profile existed, the same order was checked on 757 compiled files from public
-Archer AX55 V1, AX50 V1, C7 V5 and A7 V5 firmware images. With opcodes mapped back to
-standard numbers, `luad` 0.4.2 and OpenWrt's `luac` agreed on every instruction and
-constant.
+On 2026-12-24 the profile was run on 757 compiled files from public Archer AX55 V1, AX50 V1,
+C7 V5 and A7 V5 firmware images. All 757 validate. `luad` agrees with OpenWrt's `luac` on
+710,635 instructions and 180,738 constants. Because that `luac` can't read this order, it
+was given copies mapped back to standard numbers, so the comparison covers `luad`'s decoding
+and not the order itself. The order comes from TP-Link's source, and a wrong one would be
+expected to fail validation on many of the files. Without `--dialect`, all 757 fail and name
+this profile.
 
 AX21 and AX1800 are confirmed from source only. Validation can't detect a file whose
 numbering differs only between opcodes that take the same operands, such as `ADD` and

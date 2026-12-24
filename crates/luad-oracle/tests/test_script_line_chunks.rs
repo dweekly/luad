@@ -120,10 +120,33 @@ fn every_reading_command_accepts_a_script_line() {
         &["validate", "--strict"],
         &["callees"],
         &["cfg"],
+        &["callgraph"],
+        &["origins"],
+        &["xrefs"],
     ] {
         let (expected, actual) = (run(args, &plain), run(args, &script));
         assert_eq!(actual.status.code(), Some(0), "{args:?}");
         assert_eq!(actual.stdout, expected.stdout, "{args:?}");
+    }
+    let path = |file: &NamedTempFile| file.path().to_str().unwrap().to_string();
+    for (before, after) in [
+        (&["query"][..], &[][..]),
+        (&["explain"], &["proto:0:pc:0"]),
+        (&["diff"], &[&path(&plain)]),
+        (&["callers", "--proto", "proto:0/0"], &[]),
+    ] {
+        let of = |file| {
+            let file = path(file);
+            let args: Vec<_> = before.iter().copied().chain([file.as_str()]).collect();
+            Command::new(luad_binary_path())
+                .args(args.into_iter().chain(after.iter().copied()))
+                .output()
+                .expect("run luad")
+        };
+        // These print the file's own identity, so compare only that both runs answer.
+        assert_eq!(of(&plain).status.code(), Some(0), "{before:?}");
+        assert_eq!(of(&script).status.code(), Some(0), "{before:?}");
+        assert!(!of(&script).stdout.is_empty(), "{before:?}");
     }
     let output = run(&["export"], &script);
     assert_eq!(output.status.code(), Some(0));

@@ -10,6 +10,7 @@ is promoted to a supported tier and no interface carries a compatibility promise
   [source TP-Link publishes](docs/TPLINK-ARCHER-PROFILE.md). The header is the same as for
   ordinary OpenWrt files, so luad never picks this profile itself. If a file is invalid
   as `lua5.1-lnum32` but valid under it, luad still fails and names the profile to try.
+- `diff` accepts `--dialect`, applied to both files.
 - Instruction words in chunk JSON have an optional `standard_opcode` field, present only
   under a profile that renumbers opcodes. Refresh saved chunk schemas. Rust code that
   builds `InstructionWord` must set the new field.
@@ -23,15 +24,19 @@ is promoted to a supported tier and no interface carries a compatibility promise
     validation errors.
   - `export` marks the file `failed` and emits no facts, unless you select only
     `prototype` and `constant` facts, or `upvalue` facts on Lua 5.2 and later. Lua 5.1
-    upvalue captures are derived from instructions, so they are withheld too.
+    upvalue captures and `--link-convention` records are derived from instructions, so
+    they are withheld too.
 - Lua 5.1 validation requires every function to end in RETURN, as the official loader does.
   The new code is `L51-RETURN-001`. This catches a swap of RETURN and CLOSE, which 0.4.2
   passed even under `--strict`. A swap of two opcodes with the same operands, such as ADD
   and SUB, still can't be detected.
 - An out-of-range Lua 5.1 upvalue index (`L51-UPVAL-001`) exits 1 as invalid input. It used
   to exit 5, the code for resource limits.
-- `inspect` reports instruction errors in its verdict for Lua 5.4, as it already did for
-  other versions.
+- `inspect` reports validation errors in its verdict for Lua 5.4, as it already did for
+  other versions. Some Lua 5.4 errors, such as a constant index outside the pool, are
+  found only by `disasm`, which now exits 1 for them.
+- `validate` and the analysis commands no longer count each Lua 5.1 validation error twice.
+  A file with 5,001 to 10,000 errors exits 1 as invalid, not 5 as a resource limit.
 - Compiled Lua that starts with a script line such as `#!/usr/bin/env lua` is now read.
   Two public Netgear Orbi images ship all their compiled Lua this way. Byte offsets and
   hashes still describe the whole file.

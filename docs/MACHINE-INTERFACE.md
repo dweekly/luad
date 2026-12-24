@@ -163,22 +163,25 @@ The following outcome rules apply at the process boundary:
 | Invalid predicate, selector, option, schema major, or command | 2 | Empty |
 | Input/output failure | 3 | Empty, except a framed batch export described below |
 | Unsupported, unrecognized, or ambiguous input format | 4 | Empty, except a framed batch export described below |
-| Resource ceiling reached | 5 | Empty, except a bounded export that reports truncation |
+| Resource ceiling reached | 5 | Empty, except a bounded export that reports truncation, and `inspect`, `disasm`, `explain` or `validate` when only validation hit its diagnostic limit |
 | Internal defect | 6 | No result may be trusted |
 
 A chunk fails validation when it has an error-severity diagnostic. `inspect`, `disasm` and
 `explain` still print what they decoded, because a damaged file is often worth looking at,
-but they exit 1, or 5 if a limit stopped validation. JSON `inspect` and `disasm` documents
-carry the errors in `diagnostics`, and text disassembly opens with a `; WARNING:` line. A
-common cause is vendor firmware that renumbers opcodes behind an ordinary header: the
-constants are right and the instructions are not. Validation can't detect every such
-change. Swapping two opcodes that take the same operands, such as ADD and SUB, leaves a
-valid chunk, so exit 0 doesn't prove that the opcode numbering is standard.
+but they exit 1, or 5 if a limit stopped validation. `disasm` also exits 1 for an error
+that only disassembly finds, such as a Lua 5.4 constant index outside the pool. JSON
+`inspect` and `disasm` documents carry the errors in `diagnostics`, and text disassembly
+opens with a `; WARNING:` line. A common cause is vendor firmware that renumbers opcodes
+behind an ordinary header: the constants are right and the instructions are not.
+Validation can't detect every such change. Swapping two opcodes that take the same
+operands, such as ADD and SUB, leaves a valid chunk, so exit 0 doesn't prove that the
+opcode numbering is standard.
 
 One such numbering has a profile: `--dialect lua5.1-lnum32-tplink` reads
 [TP-Link Archer files](TPLINK-ARCHER-PROFILE.md). It is never selected automatically. A
 file that is invalid as `lua5.1-lnum32` but valid under that profile still fails, with the
-warning `L51-PROFILE-001` naming the profile to try. Under that profile, `raw_word`,
+warning `L51-PROFILE-001` naming the profile to try. `export` also prints one count of such
+files on stderr. Under that profile, `raw_word`,
 `raw_hex` and `opcode_num` keep the stored values, instruction words in chunk JSON add
 `standard_opcode`, and `interpretation.profile_version_or_hash` identifies the mapping.
 
@@ -376,7 +379,8 @@ Expose analysis results with schemas and bounded query pagination. The query gra
 is intentionally narrow and rejects malformed expressions, unsupported operators,
 trailing tokens, nonexistent targets, and invalid cursors with a usage error.
 
-`diff OLD NEW` is an experimental, positional decoded-content comparison. A successful
+`diff OLD NEW` is an experimental, positional decoded-content comparison. `--dialect`
+applies to both files. A successful
 command exits 0 whether equal or changed; JSON `data.is_identical` is the result.
 Equality means no differences in the following compared fields under the selected
 options, never runtime or behavioral equivalence:
@@ -719,6 +723,8 @@ with zero fact counts. `prototype` and `constant` facts copy stored fields, so
 `--facts prototype,constant` still exports them; check the diagnostics before relying on
 the rest of the file. `upvalue` facts are also stored fields in Lua 5.2 and later. Lua 5.1
 stores no capture details, so luad derives them from instructions and withholds them.
+Link records also depend on instructions, so `--link-convention` fails an invalid input
+whatever facts are selected.
 
 `--facts FAMILY,...` selects a non-empty subset of those nine counted families. Names
 are exact and may appear only once; an unknown, duplicate, or empty name is a usage

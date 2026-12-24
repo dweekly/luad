@@ -427,9 +427,13 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
 
     // 3. PUC Lua 5.1.5 `luaG_checkcode` rejects a function whose last word is not RETURN.
     // The compiler always emits one, so its absence means damaged code or renumbered opcodes.
+    // A trailing SETLIST batch word or closure binding is data, whatever its low bits say.
+    let final_is_executable =
+        !proto.instructions.is_empty() && role_map.is_executable(proto.instructions.len() - 1);
     let final_opcode = proto
         .instructions
         .last()
+        .filter(|_| final_is_executable)
         .and_then(|inst| RawInstruction51::from_word(inst).opcode);
     if final_opcode != Some(Opcode51::Return) {
         if diags.len() >= MAX_DIAGNOSTICS {
@@ -439,20 +443,25 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
         let (target, source, found) = match proto.instructions.last() {
             Some(inst) => (
                 inst.id.clone(),
-                inst.source.clone(),
-                final_opcode.map_or("an invalid opcode", |op| op.name()),
+                Some(inst.source.clone()),
+                match final_opcode {
+                    Some(op) => op.name(),
+                    None if final_is_executable => "an invalid opcode",
+                    None => "an operand word",
+                },
             ),
-            None => (proto.id.clone(), proto.source.clone(), "no instructions"),
+            // The prototype's own source repeats the bytes of every nested function, so
+            // attaching it here would multiply a hostile file's size.
+            None => (proto.id.clone(), None, "no instructions"),
         };
-        diags.push(
-            Diagnostic::error(
-                "L51-RETURN-001",
-                DiagnosticCategory::Instruction,
-                target,
-                format!("Function code must end with RETURN, found {found}"),
-            )
-            .with_source(source),
+        let mut diag = Diagnostic::error(
+            "L51-RETURN-001",
+            DiagnosticCategory::Instruction,
+            target,
+            format!("Function code must end with RETURN, found {found}"),
         );
+        diag.source = source;
+        diags.push(diag);
     }
 
     for child in &proto.protos {

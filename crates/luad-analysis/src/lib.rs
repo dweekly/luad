@@ -56,6 +56,14 @@ pub use xrefs::{find_proto, validate_target, XrefEntry, XrefIndex, XrefRelation,
 pub fn validate_for_analysis(
     chunk: &luad_core::model::Chunk,
 ) -> Result<(), Vec<luad_core::diagnostic::Diagnostic>> {
+    // Validating an already failed chunk again would count its diagnostics twice against
+    // the diagnostic limit.
+    if matches!(
+        chunk.verdict,
+        luad_core::diagnostic::Verdict::Invalid | luad_core::diagnostic::Verdict::Incomplete
+    ) {
+        return Err(chunk.diagnostics.clone());
+    }
     let (verdict, mut diagnostics) = match chunk.dialect.as_str() {
         "lua5.5" => luad_dialect_lua55::validate_chunk_lua55(chunk),
         "lua5.4" => luad_dialect_lua54::validate_chunk_lua54(chunk),

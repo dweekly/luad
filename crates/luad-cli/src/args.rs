@@ -371,6 +371,10 @@ pub struct DiffArgs {
     /// Output format.
     #[arg(short, long, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
+
+    /// Explicit dialect override for both files (e.g. 'lua5.1-lnum32-tplink').
+    #[arg(short, long)]
+    pub dialect: Option<String>,
 }
 
 #[derive(Args, Debug)]

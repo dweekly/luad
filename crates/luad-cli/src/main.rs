@@ -390,6 +390,19 @@ fn error_diagnostic_count(diagnostics: &[Diagnostic]) -> usize {
         .count()
 }
 
+/// Names the opcode profile that would make a failed chunk valid, if one was found.
+fn print_profile_hint(diagnostics: &[Diagnostic]) {
+    if let Some(hint) = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "L51-PROFILE-001")
+    {
+        eprintln!("{}: {}", "hint".yellow().bold(), hint.message);
+        if let Some(action) = &hint.suggested_action {
+            eprintln!("{}: {action}", "hint".yellow().bold());
+        }
+    }
+}
+
 /// Exit status for a command that has printed its result, reporting a chunk that failed
 /// validation on stderr so that the printed decoding is not mistaken for a good one.
 fn finish_with_validity(file_path: &str, chunk: &Chunk) -> ExitCode {
@@ -402,16 +415,7 @@ fn finish_with_validity(file_path: &str, chunk: &Chunk) -> ExitCode {
         chunk.dialect,
         error_diagnostic_count(&chunk.diagnostics)
     );
-    if let Some(hint) = chunk
-        .diagnostics
-        .iter()
-        .find(|diagnostic| diagnostic.code == "L51-PROFILE-001")
-    {
-        eprintln!("{}: {}", "hint".yellow().bold(), hint.message);
-        if let Some(action) = &hint.suggested_action {
-            eprintln!("{}: {action}", "hint".yellow().bold());
-        }
-    }
+    print_profile_hint(&chunk.diagnostics);
     code
 }
 
@@ -913,6 +917,16 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
         }
     }
 
+    let errors = error_diagnostic_count(&disasm_proto.diagnostics);
+    if failed_validation_exit(&chunk).is_none() && errors > 0 {
+        eprintln!(
+            "{}: {}: disassembly as '{}' found {errors} errors; the output may be wrong",
+            "error".red().bold(),
+            args.file,
+            chunk.dialect
+        );
+        return Ok(ExitCode::InvalidInput);
+    }
     Ok(finish_with_validity(&args.file, &chunk))
 }
 
@@ -944,6 +958,11 @@ fn handle_validate(args: ValidateArgs, writer: &mut impl io::Write) -> io::Resul
         };
 
     let (verdict, diagnostics) = match chunk.dialect.as_str() {
+        // Parsing already validated this chunk. Repeating it would count each diagnostic
+        // twice against the diagnostic limit.
+        _ if matches!(chunk.verdict, Verdict::Invalid | Verdict::Incomplete) => {
+            (chunk.verdict, chunk.diagnostics.clone())
+        }
         "lua5.5" => luad_dialect_lua55::validate_chunk_lua55(&chunk),
         "lua5.4" => luad_dialect_lua54::validate_chunk_lua54(&chunk),
         "lua5.3" => luad_dialect_lua53::validate_chunk_lua53(&chunk),
@@ -1333,6 +1352,7 @@ fn handle_analysis_validation_failure(
             }
         }
     }
+    print_profile_hint(diags);
     if is_limit_exceeded {
         ExitCode::LimitExceeded
     } else if is_unsupported_format {
@@ -2430,14 +2450,15 @@ fn handle_diff(args: DiffArgs, writer: &mut impl io::Write) -> io::Result<ExitCo
     };
 
     let (old_chunk, identity, config, interp) =
-        match parse_chunk(&args.old_file, &old_bytes, false, None) {
+        match parse_chunk(&args.old_file, &old_bytes, false, args.dialect.as_deref()) {
             Ok(c) => c,
             Err(code) => return Ok(code),
         };
-    let (new_chunk, _, _, _) = match parse_chunk(&args.new_file, &new_bytes, false, None) {
-        Ok(c) => c,
-        Err(code) => return Ok(code),
-    };
+    let (new_chunk, _, _, _) =
+        match parse_chunk(&args.new_file, &new_bytes, false, args.dialect.as_deref()) {
+            Ok(c) => c,
+            Err(code) => return Ok(code),
+        };
 
     if let Err(diags) = validate_for_analysis(&old_chunk) {
         return Ok(handle_analysis_validation_failure("old chunk", &diags));
@@ -3004,6 +3025,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
     let mut succeeded_count = 0;
     let mut skipped_count = 0;
     let mut failed_count = 0;
+    let mut other_numbering: Option<(usize, String)> = None;
     let mut total_instructions = 0;
 
     writeln!(
@@ -3248,21 +3270,29 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
             continue;
         }
         if failed_validation_exit(&chunk).is_some()
-            && fact_selection.interprets_instructions(&chunk.dialect)
+            && (link_convention.is_some() || fact_selection.interprets_instructions(&chunk.dialect))
         {
             failed_count += 1;
             let message = format!(
-                "Chunk failed validation as '{}' ({} errors), so instruction-derived facts were not exported; run validate for details or export --facts {}",
+                "Chunk failed validation as '{}' ({} errors), so instruction-derived facts were not exported; run validate for details or export --facts {}{}",
                 chunk.dialect,
                 error_diagnostic_count(&chunk.diagnostics),
                 if luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
                     "prototype,constant"
                 } else {
                     "prototype,constant,upvalue"
+                },
+                if link_convention.is_some() {
+                    " without --link-convention"
+                } else {
+                    ""
                 }
             );
             let context = JsonlRecordContext::successful(identity.clone(), interp);
             for item in &chunk.diagnostics {
+                if let ("L51-PROFILE-001", Some(action)) = (&*item.code, &item.suggested_action) {
+                    other_numbering.get_or_insert_with(|| (0, action.clone())).0 += 1;
+                }
                 if classify_diagnostic(item) == ExitCode::LimitExceeded {
                     any_limit_exceeded = true;
                 }
@@ -3552,6 +3582,12 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
     )?;
 
     eprintln!("{succeeded_count} exported, {skipped_count} skipped, {failed_count} failed");
+    if let Some((count, action)) = other_numbering {
+        eprintln!(
+            "{}: {count} of the failed files are valid under another opcode numbering. {action}",
+            "hint".yellow().bold()
+        );
+    }
 
     if any_limit_exceeded {
         Ok(ExitCode::LimitExceeded)
