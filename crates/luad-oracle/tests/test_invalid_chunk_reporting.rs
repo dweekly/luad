@@ -6,9 +6,9 @@
 
 use std::process::{Command, Output};
 
-use luad_core::diagnostic::Severity;
+use luad_core::diagnostic::{Severity, Verdict};
 use luad_core::limits::{ParseMode, ResourceLimits};
-use luad_core::model::Prototype;
+use luad_core::model::{ConstantValue, LuaString, Prototype};
 use luad_core::reader::SafeReader;
 use luad_core::Dialect;
 use luad_oracle::luad_binary_path;
@@ -374,6 +374,318 @@ fn missing_final_return_is_the_only_defect_in_a_two_word_function() {
     );
 }
 
+/// `luad validate --strict` and `luad inspect` exit codes, and all stderr.
+fn outcome(bytes: &[u8]) -> (Option<i32>, Option<i32>, String) {
+    let file = saved(bytes);
+    let path = file.path().to_str().unwrap();
+    let validate = run(&["validate", path, "--strict"]);
+    let inspect = run(&["inspect", path]);
+    (
+        validate.status.code(),
+        inspect.status.code(),
+        text(&inspect.stderr),
+    )
+}
+
+/// The same word with the opcode number an Archer compiler writes.
+fn archer(word: u32) -> u32 {
+    let encoded = luad_dialect_lua51::TPLINK_STANDARD_OPCODES
+        .iter()
+        .position(|standard| u32::from(*standard) == word & 0x3f)
+        .unwrap();
+    (word & !0x3f) | encoded as u32
+}
+
+/// `function`, with `constants` as its stored constant list.
+fn function_with_constants(words: &[u32], count: u32, constants: &[u8]) -> Vec<u8> {
+    let mut bytes = function(words, &[]);
+    let at = bytes.len() - 20;
+    bytes[at..at + 4].copy_from_slice(&count.to_le_bytes());
+    bytes.splice(at + 4..at + 4, constants.iter().copied());
+    bytes
+}
+
+const END: u32 = (1 << 23) | OP_RETURN;
+/// Where a chunk from `lnum32_chunk` stores its main function's stack size.
+const STACK_SIZE: usize = 12 + 12 + 3;
+
+fn decode(bytes: &[u8], archer: bool) -> luad_core::model::Chunk {
+    let profile = if archer {
+        luad_dialect_lua51::Lua51Profile::Lnum32Tplink
+    } else {
+        luad_dialect_lua51::Lua51Profile::Lnum32
+    };
+    luad_dialect_lua51::Lua51Dialect { profile }
+        .decode_chunk(&mut SafeReader::new(bytes))
+        .expect("decode")
+}
+
+fn error_codes(bytes: &[u8], archer: bool) -> Vec<String> {
+    decode(bytes, archer)
+        .diagnostics
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.code.to_string())
+        .collect()
+}
+
+#[test]
+fn a_skip_past_the_end_is_invalid_in_both_numberings() {
+    let skip = 2 | (1 << 14); // LOADBOOL R0 false, skip next
+    let jump = 22 | (131_071 << 14); // JMP to the next word
+    for number in [std::convert::identity, archer] {
+        let words = |words: &[u32]| {
+            let words: Vec<u32> = words.iter().map(|word| number(*word)).collect();
+            lnum32_chunk(function(&words, &[]))
+        };
+        let (validate, inspect, message) = outcome(&words(&[skip, END]));
+        assert_eq!((validate, inspect), (Some(1), Some(1)), "{message}");
+        assert!(!message.contains("read as"), "{message}");
+        let (validate, _, message) = outcome(&words(&[skip, END, END]));
+        assert_eq!(validate, Some(0), "{message}");
+        // EQ, LT, LE, TEST, TESTSET, TFORLOOP with one result
+        for conditional in [23, 24, 25, 26, 27, 33 | (1 << 14)] {
+            let codes = |list: &[u32]| {
+                let mut bytes = words(list);
+                bytes[STACK_SIZE] = 4; // the TFORLOOP uses R0 to R3
+                error_codes(&bytes, number(END) != END)
+            };
+            assert_eq!(
+                codes(&[conditional, END]),
+                ["L51-JMP-001", "L51-JMP-003"],
+                "{conditional}"
+            );
+            let copy = 0; // MOVE R0 R0
+            assert_eq!(
+                codes(&[conditional, copy, END]),
+                ["L51-JMP-003"],
+                "{conditional}"
+            );
+            assert!(codes(&[conditional, jump, END]).is_empty(), "{conditional}");
+        }
+        let (validate, inspect, message) = outcome(&words(&[26, 0, END]));
+        assert_eq!((validate, inspect), (Some(1), Some(1)), "{message}");
+        let test = outcome(&words(&[26, jump, END]));
+        assert_eq!(test.0, Some(0), "{}", test.2);
+    }
+    assert_eq!(
+        errors(&lnum32_chunk(function(&[skip, END], &[]))),
+        [("L51-JMP-001".to_string(), Some(FIRST_WORD))]
+    );
+}
+
+#[test]
+fn unread_header_values_are_refused() {
+    for end in [END, archer(END)] {
+        let good = lnum32_chunk(function(&[end], &[]));
+        assert_eq!(outcome(&good).0, Some(0));
+        for (offset, value) in [(7, 8), (5, 0xff), (5, 1)] {
+            let mut bytes = good.clone();
+            bytes[offset] = value;
+            let (validate, inspect, message) = outcome(&bytes);
+            assert_eq!((validate, inspect), (Some(4), Some(4)), "{message}");
+            assert!(message.contains(&format!("offset {offset}")), "{message}");
+        }
+    }
+}
+
+#[test]
+fn malformed_constants_are_reported() {
+    let codes = |constant: &[u8]| {
+        let load = 1; // LOADK R0 K0
+        let bytes = lnum32_chunk(function_with_constants(&[load, END], 1, constant));
+        let dialect = luad_dialect_lua51::Lua51Dialect {
+            profile: luad_dialect_lua51::Lua51Profile::Lnum32,
+        };
+        match dialect.decode_chunk(&mut SafeReader::new(&bytes)) {
+            Ok(chunk) => chunk
+                .diagnostics
+                .iter()
+                .map(|d| (d.code.to_string(), d.severity))
+                .collect(),
+            Err(error) => vec![(error.code.to_string(), error.severity)],
+        }
+    };
+    let found = |code: &str, severity| vec![(code.to_string(), severity)];
+    assert_eq!(codes(b"\x04\x02\0\0\0A\0"), []);
+    assert_eq!(codes(b"\x01\x01"), []);
+    assert_eq!(
+        codes(b"\x04\0\0\0\0"),
+        found("L51-CONST-007", Severity::Error)
+    );
+    // Lua loads these two, so luad reads them the same way and warns.
+    assert_eq!(
+        codes(b"\x04\x02\0\0\0AB"),
+        found("L51-STR-002", Severity::Warning)
+    );
+    assert_eq!(
+        codes(b"\x01\x02"),
+        found("L51-CONST-009", Severity::Warning)
+    );
+    for number in [std::convert::identity, archer] {
+        let chunk = |constant: &[u8]| {
+            lnum32_chunk(function_with_constants(
+                &[number(1), number(END)],
+                1,
+                constant,
+            ))
+        };
+        let boolean = ConstantValue::Boolean(true);
+        let string = ConstantValue::ShortString(LuaString {
+            raw_bytes: b"A".to_vec(),
+            display: "A".to_string(),
+            is_utf8: true,
+        });
+        for (odd, value) in [(&b"\x01\x02"[..], boolean), (b"\x04\x02\0\0\0AB", string)] {
+            let main = decode(&chunk(odd), number(END) != END).main_proto;
+            assert_eq!(main.constants[0].value, value);
+            assert_eq!(main.constants[0].source.raw_hex, hex::encode(odd));
+            let file = saved(&chunk(odd));
+            let (output, records) = export(&[file.path().to_str().unwrap()]);
+            assert_eq!(output.status.code(), Some(0));
+            let rows = of_type(&records, "constant");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["data"]["value"], serde_json::json!(value));
+            assert_eq!(rows[0]["data"]["source"]["raw_hex"], hex::encode(odd));
+            let (strict, inspect, message) = outcome(&chunk(odd));
+            assert_eq!((strict, inspect), (Some(1), Some(0)), "{message}");
+        }
+    }
+}
+
+#[test]
+fn a_line_table_of_another_length_is_invalid_and_never_read_as_deltas() {
+    let with_lines = |count: usize| {
+        let mut bytes = function(&[0, 0, END], &[]);
+        let at = bytes.len() - 12;
+        bytes[at..at + 4].copy_from_slice(&(count as u32).to_le_bytes());
+        bytes.splice(
+            at + 4..at + 4,
+            std::iter::repeat_n([0x80, 0x80, 0x80, 0], count).flatten(),
+        );
+        lnum32_chunk(bytes)
+    };
+    for count in [0, 3] {
+        assert!(error_codes(&with_lines(count), false).is_empty(), "{count}");
+    }
+    for count in [1, 2, 4] {
+        let bytes = with_lines(count);
+        assert_eq!(error_codes(&bytes, false), ["L51-LINE-001"], "{count}");
+        assert_eq!(outcome(&bytes).0, Some(1), "{count}");
+        let main = decode(&bytes, false).main_proto;
+        let listing = luad_dialect_lua51::disassemble_proto_lua51(&main);
+        let lines: Vec<_> = listing.instructions.iter().map(|i| i.line).collect();
+        let expected: Vec<_> = (0..3).map(|pc| (pc < count).then_some(0x80_8080)).collect();
+        assert_eq!(lines, expected, "{count}");
+    }
+}
+
+#[test]
+fn a_full_diagnostic_list_keeps_its_only_error() {
+    // Valid Archer code with 9,999 odd booleans: as standard Lua it lacks a RETURN.
+    let odd = b"\x01\x02".repeat(9_999);
+    let bytes = lnum32_chunk(function_with_constants(&[archer(END)], 9_999, &odd));
+    let chunk = decode(&bytes, false);
+    assert_eq!(chunk.verdict, Verdict::Invalid);
+    assert_eq!(chunk.diagnostics.len(), 10_000);
+    assert_eq!(error_codes(&bytes, false), ["L51-RETURN-001"]);
+    assert_eq!(chunk.diagnostics[0].code, "L51-PROFILE-001");
+    let hint = &chunk.diagnostics[0].message;
+    assert!(hint.contains("One other diagnostic was left out"), "{hint}");
+}
+
+#[test]
+fn a_validation_that_ran_out_of_room_says_nothing_about_numbering() {
+    let good = saved(&lnum32_chunk(function(&[END], &[])));
+    let odd = b"\x01\x02".repeat(10_000);
+    let full = saved(&lnum32_chunk(function_with_constants(&[END], 10_000, &odd)));
+    let paths = [&good, &full].map(|file| file.path().to_str().unwrap());
+    let (output, _) = export(&paths);
+    assert_eq!(output.status.code(), Some(5));
+    let message = text(&output.stderr);
+    assert!(!message.contains("no known opcode numbering"), "{message}");
+    assert!(
+        message.contains("(it stopped at its diagnostic limit)"),
+        "{message}"
+    );
+}
+
+#[test]
+fn an_unfinished_check_of_the_other_numbering_is_not_a_failed_one() {
+    // As Archer code, 9,999 odd booleans and a stack warning fill the list too early.
+    let odd = b"\x01\x02".repeat(9_999);
+    let mut child = function_with_constants(&[archer(END)], 9_999, &odd);
+    child[15] = 251;
+    let bytes = lnum32_chunk(function(&[archer(END)], &[child]));
+    let chunk = decode(&bytes, false);
+    assert_eq!(chunk.verdict, Verdict::Invalid);
+    assert_eq!(chunk.diagnostics[0].code, "L51-PROFILE-001");
+    assert_eq!(chunk.diagnostics[0].suggested_action, None);
+    let hint = &chunk.diagnostics[0].message;
+    assert!(hint.contains("stopped at the diagnostic limit"), "{hint}");
+    let good = saved(&lnum32_chunk(function(&[END], &[])));
+    let full = saved(&bytes);
+    let (output, _) = export(&[&good, &full].map(|file| file.path().to_str().unwrap()));
+    let message = text(&output.stderr);
+    assert!(!message.contains("no known opcode numbering"), "{message}");
+    assert!(!message.contains("--dialect"), "{message}");
+
+    // It still counts as a file with this header.
+    let bad = saved(&lnum32_chunk(function(&[63], &[])));
+    let paths = [&good, &bad, &full].map(|file| file.path().to_str().unwrap());
+    let message = text(&export(&paths).0.stderr);
+    assert!(message.contains("1 of 3 files"), "{message}");
+}
+
+#[test]
+fn a_terminator_at_the_last_offset_does_not_overflow() {
+    let mut bytes = lnum32_chunk(function(&[END], &[]));
+    bytes[STACK_SIZE - 3] = 1; // one upvalue, named "x"
+    let at = bytes.len() - 4;
+    bytes.truncate(at);
+    bytes.extend(b"\x01\0\0\0\x02\0\0\0x\0");
+    let mut reader = SafeReader::with_options(
+        &bytes,
+        usize::MAX - (bytes.len() - 1),
+        ResourceLimits::default(),
+        ParseMode::Strict,
+    );
+    let dialect = luad_dialect_lua51::Lua51Dialect {
+        profile: luad_dialect_lua51::Lua51Profile::Lnum32,
+    };
+    dialect.decode_chunk(&mut reader).expect("decode");
+}
+
+#[test]
+fn a_huge_string_length_is_an_error_without_a_string_limit() {
+    let mut bytes = Vec::from(&b"\x1bLua\x51\x00\x01\x04\x08\x04\x08\x00"[..]);
+    bytes.extend([0xff; 8]);
+    let limits = ResourceLimits {
+        max_string_bytes: usize::MAX,
+        ..Default::default()
+    };
+    let mut reader = SafeReader::with_options(&bytes, 0, limits, ParseMode::Strict);
+    let error = luad_dialect_lua51::decode_chunk_lua51(&mut reader).unwrap_err();
+    assert_eq!(error.code, "CORE-OVERFLOW-001");
+}
+
+#[test]
+fn a_global_must_be_named_by_a_string() {
+    for opcode in [5, 7] {
+        // GETGLOBAL, SETGLOBAL
+        for number in [std::convert::identity, archer] {
+            let chunk = |constant: &[u8]| {
+                let words = [number(opcode), number(END)];
+                lnum32_chunk(function_with_constants(&words, 1, constant))
+            };
+            let named = outcome(&chunk(b"\x04\x02\0\0\0f\0"));
+            assert_eq!(named.0, Some(0), "{}", named.2);
+            let number = outcome(&chunk(b"\x09\x2a\0\0\0"));
+            assert_eq!((number.0, number.1), (Some(1), Some(1)), "{}", number.2);
+        }
+    }
+}
+
 #[test]
 fn trailing_setlist_operand_is_not_a_final_return() {
     const SETLIST_FROM_NEXT_WORD: u32 = (1 << 23) | 34; // A = 0, B = 1, C = 0
@@ -414,6 +726,31 @@ fn nested_empty_functions_do_not_multiply_the_output() {
     // Each nested function's bytes used to be repeated by every function around it.
     let repeated = hex::encode(&bytes[bytes.len() / 2..bytes.len() / 2 + 64]);
     assert!(!text(&output.stdout).contains(&repeated));
+}
+
+#[test]
+fn nested_line_and_stack_diagnostics_do_not_multiply_the_output() {
+    let depth = 16;
+    let layer = |children: &[Vec<u8>]| {
+        let mut bytes = function(&[END], children);
+        bytes[15] = 251; // L51-STACK-001
+        let at = bytes.len() - 12;
+        bytes[at] = 2; // two lines for one instruction, L51-LINE-001
+        bytes.splice(at + 4..at + 4, [1, 0, 0, 0, 1, 0, 0, 0]);
+        bytes
+    };
+    let mut nested = layer(&[]);
+    for _ in 1..depth {
+        nested = layer(&[nested]);
+    }
+    let chunk = decode(&lnum32_chunk(nested), false);
+    for code in ["L51-LINE-001", "L51-STACK-001"] {
+        let found = chunk.diagnostics.iter().filter(|d| d.code == code);
+        assert_eq!(found.count(), depth, "{code}");
+    }
+    for diagnostic in &chunk.diagnostics {
+        assert!(diagnostic.source.as_ref().unwrap().byte_length <= 4);
+    }
 }
 
 #[test]

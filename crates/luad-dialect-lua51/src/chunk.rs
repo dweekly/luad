@@ -2,7 +2,7 @@
 
 use sha2::{Digest, Sha256};
 
-use luad_core::diagnostic::{Diagnostic, DiagnosticCategory, Verdict};
+use luad_core::diagnostic::{Diagnostic, DiagnosticCategory, Severity, Verdict};
 use luad_core::id::{ProtoPath, StableId};
 use luad_core::model::{
     AbsLineInfo, Chunk, Constant, ConstantValue, InstructionWord, LocalVar, LuaString, Prototype,
@@ -12,7 +12,7 @@ use luad_core::provenance::SourceLocation;
 use luad_core::reader::SafeReader;
 
 use crate::header::{parse_header_lua51, ChunkLayout, Lua51Profile};
-use crate::validator::validate_chunk_lua51;
+use crate::validator::{validate_chunk_lua51, MAX_DIAGNOSTICS};
 
 /// Decode an entire Lua 5.1 binary chunk using default stock profile.
 pub fn decode_chunk_lua51(reader: &mut SafeReader) -> Result<Chunk, Diagnostic> {
@@ -92,7 +92,13 @@ pub fn decode_chunk_lua51_with_profile(
             luad_core::limits::ParseMode::Strict => "strict".to_string(),
             luad_core::limits::ParseMode::Permissive => "permissive".to_string(),
         },
-        selection_mode: luad_core::dialect::SelectionMode::Detected,
+        // The header never identifies the TP-Link profile, so a caller must have named it.
+        // For the others the caller knows whether it detected the profile or was given it.
+        selection_mode: if profile == Lua51Profile::Lnum32Tplink {
+            luad_core::dialect::SelectionMode::Explicit
+        } else {
+            luad_core::dialect::SelectionMode::Detected
+        },
         detection_evidence: format!(
             "Lua 5.1 signature matched (version 0x51, format {}, profile {})",
             header.format, dialect_name
@@ -113,15 +119,16 @@ pub fn decode_chunk_lua51_with_profile(
 
     let (v, d) = validate_chunk_lua51(&chunk);
     chunk.verdict = v;
-    chunk.diagnostics = d;
+    let parse_warnings = std::mem::replace(&mut chunk.diagnostics, d);
     if profile == Lua51Profile::Lnum32 && chunk.verdict == Verdict::Invalid {
-        suggest_renumbered_profile(&mut chunk);
+        suggest_renumbered_profile(&mut chunk, parse_warnings);
     }
 
     Ok(chunk)
 }
 
-/// Point to the TP-Link profile when a chunk that is invalid as LNUM32 is valid under it.
+/// Point to the TP-Link profile when a chunk that is invalid as LNUM32 is valid under it, or
+/// say that the check could not finish.
 ///
 /// This decoder was asked for LNUM32, so the chunk keeps that reading and its failed verdict.
 /// A caller that wasn't given a profile can decode again with the suggested one.
@@ -129,26 +136,52 @@ pub fn decode_chunk_lua51_with_profile(
 /// At most one profile can fit. Every function must end in RETURN, and the profiles that
 /// share this header give RETURN different numbers. A profile that reuses a RETURN number
 /// would need an ambiguous outcome here.
-fn suggest_renumbered_profile(chunk: &mut Chunk) {
+fn suggest_renumbered_profile(chunk: &mut Chunk, parse_warnings: Vec<Diagnostic>) {
     let candidate = Lua51Profile::Lnum32Tplink;
-    let diagnostics = std::mem::take(&mut chunk.diagnostics);
+    let diagnostics = std::mem::replace(&mut chunk.diagnostics, parse_warnings);
     renumber_opcodes(&mut chunk.main_proto, candidate);
     let (verdict, _) = validate_chunk_lua51(chunk);
     renumber_opcodes(&mut chunk.main_proto, Lua51Profile::Lnum32);
     chunk.diagnostics = diagnostics;
-    if verdict != Verdict::ValidForParser {
-        return;
-    }
-    let hint = Diagnostic::warning(
-        "L51-PROFILE-001",
-        DiagnosticCategory::Structure,
-        StableId::Chunk,
-        format!(
+    let fits = verdict == Verdict::ValidForParser;
+    let mut message = match verdict {
+        Verdict::ValidForParser => format!(
             "This chunk is invalid as 'lua5.1-lnum32' but valid as '{}', which has the same header",
             candidate.name()
         ),
-    )
-    .with_suggested_action(format!("Try --dialect {}", candidate.name()));
+        Verdict::Incomplete => format!(
+            "This chunk is invalid as 'lua5.1-lnum32'. '{}' has the same header, but checking it stopped at the diagnostic limit",
+            candidate.name()
+        ),
+        _ => return,
+    };
+    // Make room, so that the hint can't push the list past the diagnostic limit. Drop a
+    // warning if there is one, and always keep the record that validation stopped early.
+    if chunk.diagnostics.len() >= MAX_DIAGNOSTICS {
+        let warning = chunk
+            .diagnostics
+            .iter()
+            .rposition(|diagnostic| diagnostic.severity != Severity::Error);
+        let position = warning.or_else(|| {
+            chunk
+                .diagnostics
+                .iter()
+                .rposition(|diagnostic| diagnostic.code != "CORE-LIMIT-003")
+        });
+        if let Some(position) = position {
+            chunk.diagnostics.remove(position);
+            message.push_str(". One other diagnostic was left out to stay within the limit");
+        }
+    }
+    let mut hint = Diagnostic::warning(
+        "L51-PROFILE-001",
+        DiagnosticCategory::Structure,
+        StableId::Chunk,
+        message,
+    );
+    if fits {
+        hint = hint.with_suggested_action(format!("Try --dialect {}", candidate.name()));
+    }
     chunk.diagnostics.insert(0, hint);
 }
 
@@ -182,11 +215,26 @@ fn load_string_51(
         let content_len = size.saturating_sub(1);
         reader.check_string_limit(content_len as u64, |target, message| {
             Diagnostic::error("L51-STR-001", DiagnosticCategory::Parse, target, message)
-                .with_source(size_loc)
+                .with_source(size_loc.clone())
         })?;
         let bytes_with_null = reader.read_exact(size)?;
-        let content = &bytes_with_null[..content_len];
-        Ok(Some(LuaString::from_bytes(content)))
+        let string = LuaString::from_bytes(&bytes_with_null[..content_len]);
+        let terminator = bytes_with_null[content_len];
+        if terminator != 0 {
+            // The official loader drops the last byte without checking it.
+            let diag = Diagnostic::warning(
+                "L51-STR-002",
+                DiagnosticCategory::Parse,
+                StableId::Chunk,
+                format!("String at offset {size_pos} ends with byte 0x{terminator:02x}, not zero; Lua drops that byte"),
+            )
+            .with_source(SourceLocation::new(
+                size_loc.byte_offset + size_loc.byte_length + content_len,
+                &[terminator],
+            ));
+            reader.record_diagnostic(diag)?;
+        }
+        Ok(Some(string))
     }
 }
 
@@ -274,6 +322,17 @@ fn load_proto_51(
             0 => ConstantValue::Nil,
             1 => {
                 let b = reader.read_u8()?;
+                if b > 1 {
+                    // The official loader reads any nonzero byte as true.
+                    let diag = Diagnostic::warning(
+                        "L51-CONST-009",
+                        DiagnosticCategory::Parse,
+                        StableId::constant(path.clone(), idx),
+                        format!("Boolean constant is stored as {b}, which no Lua compiler writes; Lua reads it as true"),
+                    )
+                    .with_source(SourceLocation::new(const_pos, &[tag, b]));
+                    reader.record_diagnostic(diag)?;
+                }
                 ConstantValue::Boolean(b != 0)
             }
             // LUA_TNUMBER carries one `lua_Number` of the declared width. The stock
@@ -319,10 +378,19 @@ fn load_proto_51(
                 }
             }
             4 => {
-                let s_opt = load_string_51(reader, layout.sizeof_sizet)?;
-                s_opt
-                    .map(ConstantValue::ShortString)
-                    .unwrap_or(ConstantValue::Nil)
+                let Some(string) = load_string_51(reader, layout.sizeof_sizet)? else {
+                    let raw_bytes = reader.slice_from_cursor(const_cursor)?;
+                    let diag = Diagnostic::error(
+                        "L51-CONST-007",
+                        DiagnosticCategory::Parse,
+                        StableId::constant(path.clone(), idx),
+                        "String constant has no string: its stored length is 0",
+                    )
+                    .with_source(SourceLocation::new(const_pos, raw_bytes));
+                    reader.record_diagnostic(diag.clone())?;
+                    return Err(diag);
+                };
+                ConstantValue::ShortString(string)
             }
             // OpenWrt/eLua LNUM patch adds LUA_TINT = 9: a 4-byte little-endian signed integer
             // constant. Explicitly gated behind the LNUM32 profiles.

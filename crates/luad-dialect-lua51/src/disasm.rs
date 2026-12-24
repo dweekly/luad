@@ -141,14 +141,13 @@ pub fn disassemble_instruction_lua51(
         .map(|i| i.source.clone())
         .unwrap_or_else(|| SourceLocation::new(0, &raw_word.to_le_bytes()));
 
-    let line = {
-        let l = proto.get_line_for_pc(pc);
-        if l > 0 {
-            Some(l)
-        } else {
-            None
-        }
-    };
+    // Lua 5.1 stores one line for each instruction. `get_line_for_pc` would read a table of
+    // another length as Lua 5.4 line deltas, which is wrong and slow.
+    let line = proto
+        .abs_line_info
+        .get(pc)
+        .map(|entry| entry.line)
+        .filter(|line| *line > 0);
 
     let encoded_operands = EncodedOperands {
         a: raw.a,

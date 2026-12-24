@@ -194,7 +194,19 @@ with an unknown numbering can fit a known profile by chance, most likely when it
 different opcodes. If exit 0 must not depend on inference, check `selection_mode` or pass
 `--dialect`. `export` chooses for each file separately. It warns on stderr
 when some files with an LNUM32 header fit no known profile and others do, because files from
-the same firmware that do fit may then be misread.
+the same firmware that do fit may then be misread. That warning needs automatic selection,
+so it never appears with `--dialect`.
+
+Not every output says that a profile was inferred. `explain` and `callers` text output, and
+all `explain` JSON, leave out the interpretation, and `diff` JSON gives only the first file's.
+Those commands print the stderr note for each file named directly. `query --input-list` and
+the extra files of `callers` print no note: read `selection_mode` in their JSON records. To
+rule inference out in any of these commands, pass `--dialect`.
+
+A Lua 5.1 file is refused with exit 4 unless its header has format byte 0 and a 4-byte `int`,
+the only values the decoder reads. A boolean stored as something other than 0 or 1
+(`L51-CONST-009`) and a string that doesn't end in a zero byte (`L51-STR-002`) are warnings,
+because Lua loads both; luad reports the values Lua would use.
 
 Under `lua5.1-lnum32-tplink`, `raw_word`, `raw_hex` and `opcode_num` keep the stored values,
 instruction words in chunk JSON add `standard_opcode`, and
@@ -649,7 +661,7 @@ operation such as `CONCAT A A C` cannot recurse into its own result. JSON uses t
 
 ## Required layout and diagnostic records
 
-Evidence-backed machine output must expose the selected dialect/profile and validated layout, including byte order, declared widths, number-integrality, and how the profile was selected. Vendor constant tags such as LNUM tag 9 must not be reported as stock Lua 5.1 support.
+Evidence-backed machine output must expose the selected dialect/profile and validated layout, including byte order, declared widths, number-integrality, and how the profile was selected, apart from the `explain` and `diff` output described under `selection_mode` above. Vendor constant tags such as LNUM tag 9 must not be reported as stock Lua 5.1 support.
 
 Lua 5.4 declares widths for instructions, Lua integers and Lua numbers. Its
 layout string includes those three widths and the validated endianness. The

@@ -3,24 +3,13 @@
 All notable changes are documented here. `luad` is a 0.x experimental tool: no dialect
 is promoted to a supported tier and no interface carries a compatibility promise yet.
 
-## Unreleased
+## 0.5.0 — 2026-12-24
 
-- Read compiled Lua from TP-Link Archer firmware that renumbers 37 of the 38 opcodes. The
-  order comes from [source TP-Link publishes](docs/TPLINK-ARCHER-PROFILE.md). The header is
-  the same as for ordinary OpenWrt files, so luad reads a file as `lua5.1-lnum32-tplink`
-  only when it is invalid as `lua5.1-lnum32` and valid in this order. The output then has
-  the new `selection_mode` value `inferred`. `--dialect` always overrides the choice.
-- `export` warns when some files with a Lua 5.1 LNUM32 header fit no known numbering, because
-  others from the same firmware may then fit one by chance and be misread.
-- `diff` accepts `--dialect`, applied to both files.
-- Instruction words in chunk JSON have an optional `standard_opcode` field, present only
-  under a profile that renumbers opcodes. Refresh saved schemas for this field and for
-  `inferred`. Rust code that builds `InstructionWord` must set the new field.
 - Commands no longer report success for a file they could not read correctly. Some vendor
   firmware renumbers Lua opcodes behind an ordinary header. On 757 such files from four
   public TP-Link Archer images, 0.4.2 `disasm` and `inspect` exited 0 with wrong
-  instructions, and `export` marked every file `succeeded`. For a chunk that fails
-  validation:
+  instructions, and `export` marked every file `succeeded`, though it exited 5 on 751 of
+  them. Releases back to 0.1.0 misread such files too. For a chunk that fails validation:
   - `inspect`, `disasm` and `explain` still print their output, but exit 1 and say why on
     stderr. Text disassembly starts with a warning, and JSON disassembly includes the
     validation errors.
@@ -28,10 +17,38 @@ is promoted to a supported tier and no interface carries a compatibility promise
     `prototype` and `constant` facts, or `upvalue` facts on Lua 5.2 and later. Lua 5.1
     upvalue captures and `--link-convention` records are derived from instructions, so
     they are withheld too.
+- Read compiled Lua from TP-Link Archer firmware that renumbers 37 of the 38 opcodes. The
+  order comes from [source TP-Link publishes](docs/TPLINK-ARCHER-PROFILE.md). The header is
+  the same as for ordinary OpenWrt files, so luad reads a file as `lua5.1-lnum32-tplink`
+  only when it is invalid as `lua5.1-lnum32` and valid in this order. The output then has
+  the new `selection_mode` value `inferred`. `--dialect` always overrides the choice.
+- Compiled Lua that starts with a script line such as `#!/usr/bin/env lua` is now read.
+  Two public Netgear Orbi images ship all their compiled Lua this way. Byte offsets and
+  hashes still describe the whole file.
+- `export` warns when some files with a Lua 5.1 LNUM32 header fit no known numbering, because
+  others from the same firmware may then fit one by chance and be misread.
+- `diff` accepts `--dialect`, applied to both files.
+- Instruction words in chunk JSON have an optional `standard_opcode` field, present only
+  under a profile that renumbers opcodes. Refresh saved schemas for this field and for
+  `inferred`. Rust code that builds `InstructionWord` must set the new field.
 - Lua 5.1 validation requires every function to end in RETURN, as the official loader does.
   The new code is `L51-RETURN-001`. This catches a swap of RETURN and CLOSE, which 0.4.2
   passed even under `--strict`. A swap of two opcodes with the same operands, such as ADD
   and SUB, still can't be detected.
+- More damaged Lua 5.1 files are now refused. Validation rejects a conditional skip past the
+  end of a function (`L51-JMP-001`) and a global whose name isn't a string (`L51-CONST-008`).
+  It also rejects a comparison, test or `TFORLOOP` that isn't followed by its jump
+  (`L51-JMP-003`), and a line table whose length doesn't match the function (`L51-LINE-001`);
+  the official loader refuses both. A string constant stored without a string fails to parse
+  (`L51-CONST-007`); it used to be reported as nil. A header with a nonzero format byte or an
+  8-byte `int` exits 4, because luad can't read those layouts.
+- The large-stack warning for Lua 5.1, 5.2, 5.3 and 5.5 gives the function's offset and no longer
+  its bytes. With many nested functions, those made the output far larger than the file.
+- Two new warnings mark values Lua accepts but its compiler never writes: a boolean stored as
+  something other than 0 or 1 (`L51-CONST-009`), and a string that doesn't end in a zero byte
+  (`L51-STR-002`). `validate --strict` fails on them.
+- Text `disasm` of a large Lua 5.1 function takes time proportional to its size. The time used
+  to grow with the square of the instruction count, and faster with a damaged line table.
 - An out-of-range Lua 5.1 upvalue index (`L51-UPVAL-001`) exits 1 as invalid input. It used
   to exit 5, the code for resource limits.
 - `inspect` reports validation errors in its verdict for Lua 5.4, as it already did for
@@ -39,9 +56,6 @@ is promoted to a supported tier and no interface carries a compatibility promise
   found only by `disasm`, which now exits 1 for them.
 - `validate` and the analysis commands no longer count each Lua 5.1 validation error twice.
   A file with 5,001 to 10,000 errors exits 1 as invalid, not 5 as a resource limit.
-- Compiled Lua that starts with a script line such as `#!/usr/bin/env lua` is now read.
-  Two public Netgear Orbi images ship all their compiled Lua this way. Byte offsets and
-  hashes still describe the whole file.
 
 ## 0.4.2 — 2026-11-22
 

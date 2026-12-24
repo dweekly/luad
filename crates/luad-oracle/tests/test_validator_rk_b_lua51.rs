@@ -142,6 +142,11 @@ fn disasm_bytes(bytes: &[u8]) -> Json {
 fn derive(base: &[u8], offset: usize, word: u32) -> Vec<u8> {
     let mut bytes = base.to_vec();
     bytes[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    if (23..=25).contains(&(word & 0x3f)) {
+        // EQ, LT and LE must be followed by the JMP they take: here, one to the next word.
+        let jump = 22 | (131_071_u32 << 14);
+        bytes[offset + 4..offset + 8].copy_from_slice(&jump.to_le_bytes());
+    }
     bytes
 }
 

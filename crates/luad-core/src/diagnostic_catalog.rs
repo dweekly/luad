@@ -226,6 +226,27 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         suggested_action: "Inspect the tag byte and verify the producer format.",
     },
     StaticDiagnosticDescriptor {
+        code: "L51-CONST-007",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Parse,
+        semantics: "A Lua 5.1 string constant is stored with length 0, which is no string at all.",
+        suggested_action: "Check for damage at this offset; Lua itself would not load this constant safely.",
+    },
+    StaticDiagnosticDescriptor {
+        code: "L51-CONST-008",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Instruction,
+        semantics: "Lua 5.1 GETGLOBAL or SETGLOBAL names its global with a constant that is not a string.",
+        suggested_action: "Check for damaged code, or for renumbered opcodes.",
+    },
+    StaticDiagnosticDescriptor {
+        code: "L51-CONST-009",
+        severity: Severity::Warning,
+        category: DiagnosticCategory::Parse,
+        semantics: "A Lua 5.1 boolean constant is stored as a byte other than 0 or 1. Lua reads it as true.",
+        suggested_action: "Treat the file as altered or produced by an unusual compiler.",
+    },
+    StaticDiagnosticDescriptor {
         code: "L51-DISASM-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
@@ -257,14 +278,14 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L51-HEADER-003",
         severity: Severity::Error,
         category: DiagnosticCategory::Parse,
-        semantics: "Lua 5.1 chunk layout parameters (type sizes, endianness, integral flag) failed validation.",
+        semantics: "Lua 5.1 chunk layout parameters (format byte, type sizes, endianness, integral flag) failed validation.",
         suggested_action: "Check integer sizes, float format, endianness byte, and dialect profile options.",
     },
     StaticDiagnosticDescriptor {
         code: "L51-JMP-001",
         severity: Severity::Error,
         category: DiagnosticCategory::ControlFlow,
-        semantics: "Lua 5.1 jump instruction destination PC is outside the prototype instruction vector.",
+        semantics: "Lua 5.1 jump or conditional skip destination PC is outside the prototype instruction vector.",
         suggested_action: "Verify jump offset sBx and ensure target PC falls within the valid instruction range.",
     },
     StaticDiagnosticDescriptor {
@@ -273,6 +294,20 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         category: DiagnosticCategory::ControlFlow,
         semantics: "Control flow transfers to a non-executable companion word.",
         suggested_action: "Ensure jump and branch destinations target valid executable instructions, not companion words.",
+    },
+    StaticDiagnosticDescriptor {
+        code: "L51-JMP-003",
+        severity: Severity::Error,
+        category: DiagnosticCategory::ControlFlow,
+        semantics: "A Lua 5.1 comparison, test or TFORLOOP is not followed by the JMP it takes its target from.",
+        suggested_action: "Treat the chunk as damaged, or check whether it uses a different opcode numbering.",
+    },
+    StaticDiagnosticDescriptor {
+        code: "L51-LINE-001",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Structure,
+        semantics: "A Lua 5.1 line table is present but does not have one entry for each instruction.",
+        suggested_action: "Treat the chunk as damaged. The official loader refuses it.",
     },
     StaticDiagnosticDescriptor {
         code: "L51-OP-001",
@@ -285,7 +320,7 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L51-PROFILE-001",
         severity: Severity::Warning,
         category: DiagnosticCategory::Structure,
-        semantics: "A chunk that is invalid as 'lua5.1-lnum32' is valid under a vendor profile with the same header and different opcode numbers.",
+        semantics: "A chunk that is invalid as 'lua5.1-lnum32' is valid under a vendor profile with the same header and different opcode numbers, or checking that profile stopped at the diagnostic limit.",
         suggested_action: "If the file comes from that vendor's firmware, select the named profile with --dialect.",
     },
     StaticDiagnosticDescriptor {
@@ -357,6 +392,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         category: DiagnosticCategory::Parse,
         semantics: "Lua 5.1 string content length exceeds the configured maximum string byte limit.",
         suggested_action: "Check string length field in chunk or increase reader max string bytes limit.",
+    },
+    StaticDiagnosticDescriptor {
+        code: "L51-STR-002",
+        severity: Severity::Warning,
+        category: DiagnosticCategory::Parse,
+        semantics: "A stored Lua 5.1 string does not end with a zero byte. Lua drops the last byte without checking it.",
+        suggested_action: "Treat the file as altered or produced by an unusual compiler.",
     },
     StaticDiagnosticDescriptor {
         code: "L51-UPVAL-001",

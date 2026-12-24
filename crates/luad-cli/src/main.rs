@@ -391,6 +391,29 @@ fn error_diagnostic_count(diagnostics: &[Diagnostic]) -> usize {
         .count()
 }
 
+/// Most diagnostics a chunk keeps. A full list may have dropped some.
+const DIAGNOSTIC_LIMIT: usize = 10_000;
+
+/// The errors validation found, such as "3 errors", worded as a minimum if the list is full or was cut.
+fn error_count_text(diagnostics: &[Diagnostic]) -> String {
+    let errors = diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error && d.code != "CORE-LIMIT-003")
+        .count();
+    let minimum = if diagnostics.len() >= DIAGNOSTIC_LIMIT
+        || diagnostics.iter().any(|d| d.code == "CORE-LIMIT-003")
+    {
+        "at least "
+    } else {
+        ""
+    };
+    match errors {
+        0 => "it stopped at its diagnostic limit".to_string(),
+        1 => format!("{minimum}1 error"),
+        _ => format!("{minimum}{errors} errors"),
+    }
+}
+
 /// Names the opcode profile that would make a failed chunk valid, if one was found.
 fn print_profile_hint(diagnostics: &[Diagnostic]) {
     if let Some(hint) = diagnostics
@@ -411,10 +434,10 @@ fn finish_with_validity(file_path: &str, chunk: &Chunk) -> ExitCode {
         return ExitCode::Success;
     };
     eprintln!(
-        "{}: {file_path}: chunk failed validation as '{}' ({} errors); the output may be wrong. Run 'luad validate' for details",
+        "{}: {file_path}: chunk failed validation as '{}' ({}); the output may be wrong. Run 'luad validate' for details",
         "error".red().bold(),
         chunk.dialect,
-        error_diagnostic_count(&chunk.diagnostics)
+        error_count_text(&chunk.diagnostics)
     );
     print_profile_hint(&chunk.diagnostics);
     code
@@ -423,10 +446,10 @@ fn finish_with_validity(file_path: &str, chunk: &Chunk) -> ExitCode {
 /// Decode a chunk again when it is invalid under the profile its header suggests and valid
 /// under another known profile with the same header.
 fn decode_with_fitting_profile(chunk: &Chunk, reader: &mut SafeReader) -> Option<Chunk> {
-    chunk
-        .diagnostics
-        .iter()
-        .find(|diagnostic| diagnostic.code == "L51-PROFILE-001")?;
+    // The hint names an action only if the other profile's check finished and passed.
+    chunk.diagnostics.iter().find(|diagnostic| {
+        diagnostic.code == "L51-PROFILE-001" && diagnostic.suggested_action.is_some()
+    })?;
     let candidate = luad_dialect_lua51::Lua51Dialect {
         profile: luad_dialect_lua51::Lua51Profile::Lnum32Tplink,
     };
@@ -436,9 +459,9 @@ fn decode_with_fitting_profile(chunk: &Chunk, reader: &mut SafeReader) -> Option
     }
     if let Some(interpretation) = &mut fitting.interpretation {
         interpretation.detection_evidence.push_str(&format!(
-            "; '{}' has the same header but fails validation with {} errors",
+            "; '{}' has the same header but fails validation with {}",
             chunk.dialect,
-            error_diagnostic_count(&chunk.diagnostics)
+            error_count_text(&chunk.diagnostics)
         ));
     }
     Some(fitting)
@@ -855,9 +878,9 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
     {
         writeln!(
             writer,
-            "; WARNING: this chunk failed validation as '{}' ({} errors), so this listing may be wrong. Run 'luad validate' for details.",
+            "; WARNING: this chunk failed validation as '{}' ({}), so this listing may be wrong. Run 'luad validate' for details.",
             chunk.dialect,
-            error_diagnostic_count(&chunk.diagnostics)
+            error_count_text(&chunk.diagnostics)
         )?;
     }
 
@@ -3067,7 +3090,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
     let mut failed_count = 0;
     let mut other_numbering: Option<(usize, String)> = None;
     let mut inferred: BTreeMap<String, usize> = BTreeMap::new();
-    let (mut lnum32_fit, mut lnum32_unfit) = (0_usize, 0_usize);
+    let (mut lnum32_fit, mut lnum32_unfit, mut lnum32_undecided) = (0_usize, 0_usize, 0_usize);
     let mut total_instructions = 0;
 
     writeln!(
@@ -3265,11 +3288,18 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
         if interp.selection_mode == SelectionMode::Inferred {
             *inferred.entry(chunk.dialect.clone()).or_default() += 1;
         }
-        if chunk.dialect.starts_with("lua5.1-lnum32") {
-            if failed_validation_exit(&chunk).is_some() {
-                lnum32_unfit += 1;
-            } else {
-                lnum32_fit += 1;
+        // Under --dialect, a failure says nothing about the numberings that weren't tried.
+        if args.dialect.is_none() && chunk.dialect.starts_with("lua5.1-lnum32") {
+            let undecided = chunk
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "L51-PROFILE-001");
+            match chunk.verdict {
+                // Checking one of the numberings stopped at its limit, so it may still fit.
+                Verdict::Incomplete => lnum32_undecided += 1,
+                Verdict::Invalid if undecided => lnum32_undecided += 1,
+                Verdict::Invalid => lnum32_unfit += 1,
+                _ => lnum32_fit += 1,
             }
         }
 
@@ -3327,9 +3357,9 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
         {
             failed_count += 1;
             let message = format!(
-                "Chunk failed validation as '{}' ({} errors), so instruction-derived facts were not exported; run validate for details or export --facts {}{}",
+                "Chunk failed validation as '{}' ({}), so instruction-derived facts were not exported; run validate for details or export --facts {}{}",
                 chunk.dialect,
-                error_diagnostic_count(&chunk.diagnostics),
+                error_count_text(&chunk.diagnostics),
                 if luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
                     "prototype,constant"
                 } else {
@@ -3634,7 +3664,6 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
         .unwrap_or_default()
     )?;
 
-    eprintln!("{succeeded_count} exported, {skipped_count} skipped, {failed_count} failed");
     for (profile, count) in inferred {
         eprintln!(
             "{}: {count} files read as '{profile}', the only known profile with their header that fits",
@@ -3645,7 +3674,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
         eprintln!(
             "{}: {lnum32_unfit} of {} files with a Lua 5.1 LNUM32 header fit no known opcode numbering. If they use an unknown one, other files from the same firmware may be misread",
             "warning".yellow().bold(),
-            lnum32_fit + lnum32_unfit
+            lnum32_fit + lnum32_unfit + lnum32_undecided
         );
     }
     if let Some((count, action)) = other_numbering {
@@ -3654,6 +3683,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
             "hint".yellow().bold()
         );
     }
+    eprintln!("{succeeded_count} exported, {skipped_count} skipped, {failed_count} failed");
 
     if any_limit_exceeded {
         Ok(ExitCode::LimitExceeded)
