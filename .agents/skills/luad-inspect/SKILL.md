@@ -1,20 +1,41 @@
 ---
 name: luad-inspect
-description: Use the luad CLI to trace a string in a compiled PUC Lua artifact to instruction uses and observed Lua 5.1 callers, including stripped chunks.
+description: Use the luad CLI on compiled Lua files (.luac, router firmware modules) to find which functions they call and with what arguments, check decompiled source for lost calls, convert router formats so decompilers can open them, and trace a string to the instructions that use it.
 ---
 
-Start with `luad --version` and `luad inspect FILE -f json | jq '{input_identity, interpretation}'`. Retain the artifact hash, profile and declared layout alongside any IDs. For public source experiments use an explicit compiler, e.g. a stock Lua 5.1.5 `luac -s -o module.luac module.lua`. Identify these as locally compiled inputs. Run `luad validate FILE` before trusting instructions from firmware: on 0.4.2 and earlier, `inspect`, `disasm` and `export` exit 0 even when validation fails. Compiling requires no module execution.
+Every command here works in luad 0.6.0; check `luad --version`. `luad` reads bytecode and never runs it. Calls and arguments are for Lua 5.1 only. Other versions exit 4.
 
-**Find the instruction.** Check `luad xrefs --help` for `--to-string`. When available, `luad xrefs FILE --to-string 'Usage: ' -f json` finds indexed references to exact UTF-8 bytes in every prototype. Pass literal characters in argv, including a real newline if needed. A fragment uses `luad query FILE --where 'string contains "Usage"' -f json`. Follow each matched constant ID with `luad xrefs FILE --to ID -f json`. Read `is_truncated` and follow the returned cursor before treating a query page as complete.
+Start with `luad validate FILE` and `luad inspect FILE -f json | jq '{input_identity, interpretation}'`. Keep the hash and profile next to any result you report. Don't trust instructions from a file that fails validation.
 
-On packaged 0.4.1, quoted query comparisons can mistake escaped display text for the bytes. For control characters, backslashes or binary strings, use `luad export FILE --facts constant` and select the exact byte array, e.g. with jq:
+**Find what a file runs.** Programs start commands in more ways than `os.execute`: `io.popen`, LuCI's `sys.call` and `sys.exec`, or a module of their own.
+
 ```sh
-jq -c 'select(.record_type == "constant" and .data.value.value.raw_bytes? == [10]) | .data.id'
+luad callees FILE | grep -E 'exec|popen|call'
+luad origins FILE | grep -A 3 'proto:0/1:pc:13 '
+luad callers FILE --proto 0/1
 ```
-When `query` or `xrefs` exits 4 because semantic analysis is unavailable, the same constant export can still answer a pool-membership question. For absence, check that each intended file succeeded, `is_truncated` is false, emitted and available fact counts agree, and the final totals cover the inputs. Report the constant ID and encoded record offset. An instruction use needs separate evidence, such as a matching official `luac -p -l -l` listing. For profiles with xrefs, follow the pool ID with `xrefs --to`.
 
-On 0.4.1, combining `--from` and `--to` silently ignores the source filter. Check the returned edge's source yourself.
+`callees` names the function called at each place. `origins` describes the arguments of the call at that place, one per line. When an argument is `parameter[N]`, `callers` lists who calls that function and with what. `proto:0/1:pc:13` is instruction 13, counting from 0, of the main code's second function.
 
-**Follow a use.** `proto:0/2:k:1` names pool slot 1 of prototype path `0/2`. A read identifies a physical PC in that artifact. Use the instruction ID with `luad explain FILE proto:0/2:pc:9`. For one-hop incoming calls, use `luad callers FILE --proto 0/2 -f json`. Include other artifacts only when they belong to the question's corpus. Read `param#0["options"]` as the options field of the caller's first parameter. For a generic `field` summary, inspect the argument JSON for the full base and key. Packaged 0.4.1 uses the generic summary for every field.
+`unresolved:REASON` for a function and `unknown:REASON` for an argument mean that luad can't tell. Report how many calls of that kind there are. Any of them could be the call you are looking for, so never say that a file makes no such call while some are unresolved. An empty `callers` list isn't proof that nothing calls the function: read `.data.files[].counts.unattributed` with `-f json`. The call that a `for x in iterator do` loop makes to its iterator isn't listed.
 
-Report observed callers with the corpus, per-file `.data.files[].counts.unattributed`, degradation and any assumptions. A complete inventory can contain unattributed sites. A closure passed to a native callback API can have zero observed Lua callers. A constant read proves an instruction references a value. To name a source function in a stripped build, cite an independent source mapping or describe it by artifact and prototype path.
+**Check decompiled source.** Decompilers can drop a call and still produce source that compiles:
+
+```sh
+calls() { luad callees "$1" | sed -E 's/^[^)]* R\([0-9]+\) //; s/ \[[^[]*$//' | sort; }
+luac5.1 -s -o rebuilt.luac decompiled.lua &&
+  diff <(calls original.luac) <(calls rebuilt.luac) | grep '^<'
+```
+
+This needs `bash` or `zsh`. Each line is a call in the original that has no match. Look at it before you call it lost, because the same call written another way can show up too. No output doesn't prove that nothing was lost. Recipe 14 in `docs/examples/RECIPES.md` of the luad repository lists what the check misses.
+
+**Open a file that a decompiler refuses.** `luad convert FILE -o COPY` writes a standard Lua 5.1 copy. Given a folder, it converts every compiled Lua 5.1 file in it.
+
+**Trace a string.** `luad xrefs FILE --to-string 'Usage: ' -f json` finds the instructions that use exactly those bytes. Pass special characters as they are, such as a real newline. For part of a string, run `luad query FILE --where 'string contains "Usage"' -f json`, then `luad xrefs FILE --to ID -f json` for each constant it finds. If `is_truncated` is true, get the next page before you count anything. `luad explain FILE proto:0/2:pc:9` explains one instruction. For bytes that aren't text, search the constants themselves:
+
+```sh
+luad export FILE --facts constant |
+  jq -c 'select(.record_type == "constant" and .data.value.value.raw_bytes? == [255, 10]) | .data.id'
+```
+
+**Report what you can prove.** A string in a file doesn't show that it is used, and an instruction in a file doesn't show that it runs. In a file without debug data, name functions by file and path, such as `proto:0/2`, unless you have the source to match them with.
