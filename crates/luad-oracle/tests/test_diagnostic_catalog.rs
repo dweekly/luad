@@ -373,7 +373,7 @@ const INVALID_OPCODE_SEMANTICS: &str =
 const INVALID_OPCODE_ACTION: &str =
     "Confirm the selected dialect and inspect the raw word for corruption or vendor changes.";
 const SOURCE_SEMANTICS: &str =
-    "The input is plain Lua source rather than compiled bytecode accepted by this command.";
+    "The input looks like plain text, such as Lua source, rather than compiled bytecode accepted by this command.";
 const SOURCE_ACTION: &str = "Compile trusted source explicitly or provide a compiled Lua chunk.";
 
 fn workspace() -> PathBuf {
