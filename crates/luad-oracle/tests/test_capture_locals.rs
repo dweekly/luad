@@ -105,7 +105,7 @@ fn only_capture(source: &str, change: fn(&mut Prototype)) -> [Vec<usize>; 2] {
 
 #[test]
 fn a_function_with_nothing_after_it_captures_itself() {
-    // The debug data gives `f` an empty scope.
+    // The debug data can give `f` an empty scope.
     for source in [
         "do local function f() return f end end",
         "local function f() return f() end",
@@ -116,6 +116,13 @@ fn a_function_with_nothing_after_it_captures_itself() {
 
 #[test]
 fn a_variable_missing_from_the_debug_data_has_no_link() {
+    // Nor may the reversed scope of `a` take the place of `f`.
+    let source = "do local a = 1 end local function f() return f end return f";
+    let damaged = only_capture(source, |main| {
+        let start = main.loc_vars[1].startpc;
+        main.loc_vars[0].startpc = start;
+    });
+    assert_eq!(damaged, [[1], [1]]);
     let source = "local a, b = 1, 2; local f = function() return b end; return f";
     assert_eq!(only_capture(source, |_| {}), [[1], [1]]);
     // `f` must not take the place of `b` when the scope of `a` is damaged.

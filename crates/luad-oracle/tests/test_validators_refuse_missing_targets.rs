@@ -282,7 +282,7 @@ fn compiled_functions_with_a_full_frame_are_valid() {
         names.join(", ")
     };
     let sources = [
-        // From Lua 5.2, a jump out of a block closes its variables at the label.
+        // Lua 5.4 closes the block's variables at the label. The others do it before that.
         (
             "5.2",
             "do local a; g(function() return a end) goto L end local x, y, z, w, v ::L::".into(),
@@ -295,7 +295,7 @@ fn compiled_functions_with_a_full_frame_are_valid() {
         ("5.1", "return function(a, b, c, ...) end".into()),
         ("5.1", "local a, b, c return".into()),
         ("5.1", "for a in f do end".into()),
-        // Lua 5.1 and 5.2 stop at 250 registers.
+        // Lua 5.1 and 5.2 allow fewer registers than later versions.
         ("5.1", format!("local {}; f({})", names(200), names(45))),
         ("5.3", format!("local {}; f({})", names(200), names(52))),
     ];

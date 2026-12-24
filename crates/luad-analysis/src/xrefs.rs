@@ -77,9 +77,9 @@ struct NewClosure {
 /// The active local variables of a function, for program counters asked in rising order.
 struct ActiveLocals<'a> {
     proto: &'a Prototype,
-    /// Every variable, by the first PC inside its scope.
+    /// Variables by the first PC inside their scope.
     starts: Vec<(usize, usize)>,
-    /// Every variable, by the first PC past its scope.
+    /// Variables by the first PC past their scope.
     ends: Vec<(usize, usize)>,
     started: usize,
     ended: usize,
@@ -88,7 +88,9 @@ struct ActiveLocals<'a> {
 
 impl<'a> ActiveLocals<'a> {
     fn new(proto: &'a Prototype) -> Self {
+        // Damaged debug data can end a scope before its start.
         let variables = proto.loc_vars.iter().enumerate();
+        let variables = variables.filter(|(_, variable)| variable.startpc <= variable.endpc);
         let (mut starts, mut ends): (Vec<_>, Vec<_>) = variables
             .map(|(index, variable)| ((variable.startpc, index), (variable.endpc, index)))
             .unzip();
@@ -130,7 +132,7 @@ impl<'a> ActiveLocals<'a> {
             return Some(local(*index));
         }
         // `local function f` captures `f` for its own calls, but the debug data starts `f` only
-        // after the closure is made. Its scope is empty if nothing follows in its block.
+        // after the closure is made. Its scope can be empty if nothing follows in its block.
         if closure.register != Some(register) || position != self.active.len() {
             return None;
         }
