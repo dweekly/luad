@@ -168,7 +168,7 @@ fn changed<T: PartialEq + ?Sized>(out: &mut Vec<String>, field: &str, a: &T, b: 
 }
 
 fn bytes(s: &Option<LuaString>) -> Option<&[u8]> {
-    s.as_ref().map(|s| s.raw_bytes.as_slice())
+    s.as_ref().map(|s| &*s.raw_bytes)
 }
 
 fn diff_prototype(

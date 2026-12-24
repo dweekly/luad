@@ -24,8 +24,8 @@ pub fn decode_chunk_lua51_with_profile(
     reader: &mut SafeReader,
     profile: Lua51Profile,
 ) -> Result<Chunk, Diagnostic> {
-    let raw_input = reader.raw_data().to_vec();
-    let sha256 = hex::encode(Sha256::digest(&raw_input));
+    let raw_input = reader.raw_data();
+    let sha256 = hex::encode(Sha256::digest(raw_input));
     let byte_length = raw_input.len();
 
     let (header, layout) = parse_header_lua51(reader, profile)?;
@@ -280,18 +280,17 @@ fn load_proto_51(
     reader.charge_instructions(sizecode, path, sizecode_loc.clone())?;
     let mut instructions = Vec::with_capacity(reader.safe_capacity(sizecode, 4));
     for pc in 0..sizecode {
-        let inst_pos = reader.position();
         let inst_cursor = reader.cursor_offset();
         let raw_word = reader.read_u32_le()?;
         let raw_hex = hex::encode(raw_word.to_le_bytes());
-        let raw_bytes = reader.slice_from_cursor(inst_cursor)?;
+        let source = reader.source_since(inst_cursor)?;
         instructions.push(InstructionWord {
             id: StableId::instruction(path.clone(), pc),
             pc,
             raw_word,
             standard_opcode: layout.profile.standard_opcode((raw_word & 0x3f) as u8),
             raw_hex,
-            source: SourceLocation::new(inst_pos, raw_bytes),
+            source,
         });
     }
 
@@ -379,14 +378,14 @@ fn load_proto_51(
             }
             4 => {
                 let Some(string) = load_string_51(reader, layout.sizeof_sizet)? else {
-                    let raw_bytes = reader.slice_from_cursor(const_cursor)?;
+                    let source = reader.source_since(const_cursor)?;
                     let diag = Diagnostic::error(
                         "L51-CONST-007",
                         DiagnosticCategory::Parse,
                         StableId::constant(path.clone(), idx),
                         "String constant has no string: its stored length is 0",
                     )
-                    .with_source(SourceLocation::new(const_pos, raw_bytes));
+                    .with_source(source);
                     reader.record_diagnostic(diag.clone())?;
                     return Err(diag);
                 };
@@ -426,12 +425,12 @@ fn load_proto_51(
             }
         };
 
-        let raw_bytes = reader.slice_from_cursor(const_cursor)?;
+        let source = reader.source_since(const_cursor)?;
         constants.push(Constant {
             id: StableId::constant(path.clone(), idx),
             index: idx,
             value: val,
-            source: SourceLocation::new(const_pos, raw_bytes),
+            source,
         });
     }
 
@@ -466,29 +465,23 @@ fn load_proto_51(
     let mut line_info = Vec::with_capacity(reader.safe_capacity(sizelineinfo, 4) * 4);
     let mut abs_line_info = Vec::with_capacity(reader.safe_capacity(sizelineinfo, 4));
     for pc in 0..sizelineinfo {
-        let line_pos = reader.position();
         let line_cursor = reader.cursor_offset();
         let line = reader.read_i32_le()? as usize;
         line_info.extend_from_slice(&(line as u32).to_le_bytes());
-        let raw_bytes = reader.slice_from_cursor(line_cursor)?;
-        abs_line_info.push(AbsLineInfo {
-            pc,
-            line,
-            source: SourceLocation::new(line_pos, raw_bytes),
-        });
+        let source = reader.source_since(line_cursor)?;
+        abs_line_info.push(AbsLineInfo { pc, line, source });
     }
 
     // 7. Local variables
     let sizelocvars = reader.read_i32_le()? as usize;
     let mut loc_vars = Vec::with_capacity(reader.safe_capacity(sizelocvars, 8));
     for idx in 0..sizelocvars {
-        let loc_pos = reader.position();
         let loc_cursor = reader.cursor_offset();
         let varname = load_string_51(reader, layout.sizeof_sizet)?
             .unwrap_or_else(|| LuaString::from_bytes(b"?"));
         let startpc = reader.read_i32_le()? as usize;
         let endpc = reader.read_i32_le()? as usize;
-        let raw_bytes = reader.slice_from_cursor(loc_cursor)?;
+        let source = reader.source_since(loc_cursor)?;
 
         loc_vars.push(LocalVar {
             id: StableId::local(path.clone(), idx),
@@ -496,7 +489,7 @@ fn load_proto_51(
             name: varname,
             startpc,
             endpc,
-            source: SourceLocation::new(loc_pos, raw_bytes),
+            source,
         });
     }
 
@@ -568,7 +561,7 @@ fn load_proto_51(
         }
     }
 
-    let proto_bytes = reader.slice_from_cursor(start_cursor)?;
+    let source = reader.source_since(start_cursor)?;
 
     Ok(Prototype {
         id: StableId::proto(path.clone()),
@@ -587,6 +580,6 @@ fn load_proto_51(
         abs_line_info,
         loc_vars,
         upvalue_names,
-        source: SourceLocation::new(start_pos, proto_bytes),
+        source,
     })
 }

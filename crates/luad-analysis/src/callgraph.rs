@@ -1,15 +1,16 @@
 //! Evidence-linked Lua 5.1 caller-to-prototype relations.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use luad_core::{ProtoPath, StableId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::callees::{
-    analyze_chunk_global_lookups, analyze_chunk_global_stores, GlobalStoreFact, GlobalStoreValue,
+    analyze_chunk_callees_and_globals, GlobalFacts, GlobalStoreFact, GlobalStoreValue,
 };
-use crate::{analyze_chunk_callees, CalleeResolution, CalleeUnresolvedReason, SymbolicPathBasis};
+use crate::{CalleeResolution, CalleeUnresolvedReason, ChunkCalleeAnalysis, SymbolicPathBasis};
 
 /// Closed evidence bases for a resolved caller-to-prototype relation.
 #[derive(
@@ -111,9 +112,29 @@ pub struct ChunkCallRelationAnalysis {
 /// Analyze every physical Lua 5.1 call against exact closure and unique global-store facts.
 #[must_use]
 pub fn analyze_chunk_call_relations(chunk: &luad_core::model::Chunk) -> ChunkCallRelationAnalysis {
-    let stores = index_global_stores(analyze_chunk_global_stores(chunk));
-    let lookups = analyze_chunk_global_lookups(chunk);
-    let callees = analyze_chunk_callees(chunk);
+    let (callees, globals) = analyze_chunk_callees_and_globals(chunk);
+    call_relations(callees, globals)
+}
+
+/// [`crate::analyze_chunk_callees`] and [`analyze_chunk_call_relations`] for the work of one.
+#[must_use]
+pub fn analyze_chunk_callees_and_relations(
+    chunk: &luad_core::model::Chunk,
+) -> (ChunkCalleeAnalysis, ChunkCallRelationAnalysis) {
+    let (callees, globals) = analyze_chunk_callees_and_globals(chunk);
+    let relations = call_relations(callees.clone(), globals);
+    (callees, relations)
+}
+
+/// Most stores listed as evidence in one chunk, over all calls to names with several stores.
+///
+/// Every such call lists every store of its name, so the evidence can grow with the square of
+/// the file. Calls past the budget report `analysis-limit`.
+const MAX_STORE_EVIDENCE: usize = 500_000;
+
+fn call_relations(callees: ChunkCalleeAnalysis, globals: GlobalFacts) -> ChunkCallRelationAnalysis {
+    let stores = index_global_stores(globals.stores);
+    let mut store_evidence = MAX_STORE_EVIDENCE;
     let prototypes = callees
         .prototypes
         .into_iter()
@@ -127,7 +148,12 @@ pub fn analyze_chunk_call_relations(chunk: &luad_core::model::Chunk) -> ChunkCal
                     caller: call.proto_path,
                     pc: call.pc,
                     call_kind: call.call_kind,
-                    resolution: resolve_relation(call.resolution, &stores, &lookups),
+                    resolution: resolve_relation(
+                        call.resolution,
+                        &stores,
+                        &globals.lookups,
+                        &mut store_evidence,
+                    ),
                 })
                 .collect(),
         })
@@ -135,8 +161,8 @@ pub fn analyze_chunk_call_relations(chunk: &luad_core::model::Chunk) -> ChunkCal
     ChunkCallRelationAnalysis { prototypes }
 }
 
-fn index_global_stores(stores: Vec<GlobalStoreFact>) -> BTreeMap<Vec<u8>, Vec<GlobalStoreFact>> {
-    let mut index: BTreeMap<Vec<u8>, Vec<GlobalStoreFact>> = BTreeMap::new();
+fn index_global_stores(stores: Vec<GlobalStoreFact>) -> BTreeMap<Arc<[u8]>, Vec<GlobalStoreFact>> {
+    let mut index: BTreeMap<Arc<[u8]>, Vec<GlobalStoreFact>> = BTreeMap::new();
     for store in stores {
         index.entry(store.name_raw.clone()).or_default().push(store);
     }
@@ -145,8 +171,9 @@ fn index_global_stores(stores: Vec<GlobalStoreFact>) -> BTreeMap<Vec<u8>, Vec<Gl
 
 fn resolve_relation(
     callee: CalleeResolution,
-    stores: &BTreeMap<Vec<u8>, Vec<GlobalStoreFact>>,
-    lookups: &BTreeMap<StableId, Vec<u8>>,
+    stores: &BTreeMap<Arc<[u8]>, Vec<GlobalStoreFact>>,
+    lookups: &BTreeMap<StableId, Arc<[u8]>>,
+    store_evidence: &mut usize,
 ) -> CallRelationResolution {
     match callee {
         CalleeResolution::LookupLabel { evidence, .. } => {
@@ -170,6 +197,7 @@ fn resolve_relation(
                     names.iter().next().expect("one lookup name"),
                     evidence,
                     stores,
+                    store_evidence,
                 )
             } else {
                 unresolved(CallRelationUnresolvedReason::SymbolicPathOnly, evidence)
@@ -185,7 +213,8 @@ fn resolve_relation(
 fn resolve_global(
     name_raw: &[u8],
     lookup_evidence: Vec<StableId>,
-    stores: &BTreeMap<Vec<u8>, Vec<GlobalStoreFact>>,
+    stores: &BTreeMap<Arc<[u8]>, Vec<GlobalStoreFact>>,
+    store_evidence: &mut usize,
 ) -> CallRelationResolution {
     let Some(candidates) = stores.get(name_raw) else {
         return unresolved(
@@ -194,6 +223,10 @@ fn resolve_global(
         );
     };
     if candidates.len() != 1 {
+        let Some(remaining) = store_evidence.checked_sub(candidates.len()) else {
+            return unresolved(CallRelationUnresolvedReason::AnalysisLimit, lookup_evidence);
+        };
+        *store_evidence = remaining;
         return unresolved(
             CallRelationUnresolvedReason::MultiplePrototypeStores,
             lookup_evidence.into_iter().chain(

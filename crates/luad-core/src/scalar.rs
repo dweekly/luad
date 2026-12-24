@@ -333,8 +333,11 @@ mod tests {
             render_byte_string_full(&value.raw_bytes),
             format!(r#""{}""#, r"\xff".repeat(BYTE_STRING_PREVIEW_BYTES + 1))
         );
-        assert_eq!(value.raw_bytes, raw_bytes);
-        assert_eq!(value.display, r"\xff".repeat(BYTE_STRING_PREVIEW_BYTES + 1));
+        assert_eq!(*value.raw_bytes, *raw_bytes);
+        assert_eq!(
+            *value.display,
+            *r"\xff".repeat(BYTE_STRING_PREVIEW_BYTES + 1)
+        );
     }
 
     #[test]

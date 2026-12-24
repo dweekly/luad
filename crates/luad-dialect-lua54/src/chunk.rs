@@ -104,7 +104,6 @@ pub fn decode_proto_lua54(
     proto_path: &ProtoPath,
     parent_source: Option<&LuaString>,
 ) -> Result<Prototype, Diagnostic> {
-    let start_pos = reader.position();
     let start_cursor = reader.cursor_offset();
     let id = StableId::proto(proto_path.clone());
 
@@ -225,12 +224,12 @@ pub fn decode_proto_lua54(
             }
         };
 
-        let raw_bytes = reader.slice_from_cursor(k_cursor)?;
+        let source = reader.source_since(k_cursor)?;
         constants.push(Constant {
             id: const_id,
             index: k_idx,
             value,
-            source: SourceLocation::new(k_pos, raw_bytes),
+            source,
         });
     }
 
@@ -252,12 +251,11 @@ pub fn decode_proto_lua54(
 
     let mut upvalues = Vec::with_capacity(reader.safe_capacity(upvalues_size, 3));
     for u_idx in 0..upvalues_size {
-        let u_pos = reader.position();
         let u_cursor = reader.cursor_offset();
         let instack = reader.read_u8()?;
         let idx = reader.read_u8()?;
         let kind = reader.read_u8()?;
-        let raw_bytes = reader.slice_from_cursor(u_cursor)?;
+        let source = reader.source_since(u_cursor)?;
 
         upvalues.push(UpvalueDesc {
             id: StableId::upvalue(proto_path.clone(), u_idx),
@@ -266,7 +264,7 @@ pub fn decode_proto_lua54(
             idx,
             kind,
             name: None,
-            source: SourceLocation::new(u_pos, raw_bytes),
+            source,
         });
     }
 
@@ -309,15 +307,14 @@ pub fn decode_proto_lua54(
     let abslineinfo_size = abslineinfo_size_val as usize;
     let mut abs_line_info = Vec::with_capacity(reader.safe_capacity(abslineinfo_size, 2));
     for _ in 0..abslineinfo_size {
-        let abs_pos = reader.position();
         let abs_cursor = reader.cursor_offset();
         let (pc_val, _) = reader.read_varint_lua54()?;
         let (line_val, _) = reader.read_varint_lua54()?;
-        let raw_bytes = reader.slice_from_cursor(abs_cursor)?;
+        let source = reader.source_since(abs_cursor)?;
         abs_line_info.push(AbsLineInfo {
             pc: pc_val as usize,
             line: line_val as usize,
-            source: SourceLocation::new(abs_pos, raw_bytes),
+            source,
         });
     }
 
@@ -326,12 +323,11 @@ pub fn decode_proto_lua54(
     let locvars_size = locvars_size_val as usize;
     let mut loc_vars = Vec::with_capacity(reader.safe_capacity(locvars_size, 2));
     for l_idx in 0..locvars_size {
-        let loc_pos = reader.position();
         let loc_cursor = reader.cursor_offset();
         let (varname_bytes, _) = reader.read_string_lua54()?;
         let (startpc_val, _) = reader.read_varint_lua54()?;
         let (endpc_val, _) = reader.read_varint_lua54()?;
-        let raw_bytes = reader.slice_from_cursor(loc_cursor)?;
+        let source = reader.source_since(loc_cursor)?;
 
         let varname = varname_bytes
             .map(|b| LuaString::from_bytes(&b))
@@ -343,7 +339,7 @@ pub fn decode_proto_lua54(
             name: varname,
             startpc: startpc_val as usize,
             endpc: endpc_val as usize,
-            source: SourceLocation::new(loc_pos, raw_bytes),
+            source,
         });
     }
 
@@ -360,8 +356,7 @@ pub fn decode_proto_lua54(
         upvalue_names.push(name_opt);
     }
 
-    let raw_proto_bytes = reader.slice_from_cursor(start_cursor)?;
-    let source = SourceLocation::new(start_pos, raw_proto_bytes);
+    let source = reader.source_since(start_cursor)?;
 
     Ok(Prototype {
         id,
@@ -418,7 +413,7 @@ pub fn write_string_lua54(buf: &mut Vec<u8>, s: Option<&[u8]>) {
 pub fn encode_proto_lua54(buf: &mut Vec<u8>, proto: &Prototype) {
     // 1. source_name (only root proto writes source name, sub-protos inherit unless distinct)
     let s_name = if proto.path.depth() == 0 {
-        proto.source_name.as_ref().map(|s| s.raw_bytes.as_slice())
+        proto.source_name.as_ref().map(|s| &*s.raw_bytes)
     } else {
         None
     };
@@ -503,7 +498,7 @@ pub fn encode_proto_lua54(buf: &mut Vec<u8>, proto: &Prototype) {
     // 11. upvalue_names
     write_varint_lua54(buf, proto.upvalue_names.len() as u64);
     for un in &proto.upvalue_names {
-        write_string_lua54(buf, un.as_ref().map(|s| s.raw_bytes.as_slice()));
+        write_string_lua54(buf, un.as_ref().map(|s| &*s.raw_bytes));
     }
 }
 

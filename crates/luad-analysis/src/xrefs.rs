@@ -67,22 +67,31 @@ impl XrefIndex {
     /// Build a complete cross-reference index from a parsed chunk.
     #[must_use]
     pub fn build(chunk: &Chunk) -> Self {
+        let relations = luad_dialect_lua51::is_lua51_profile(&chunk.dialect)
+            .then(|| crate::analyze_chunk_call_relations(chunk));
+        Self::build_with_call_relations(chunk, relations.as_ref())
+    }
+
+    /// [`Self::build`] for a caller that already has the chunk's call relations. Without
+    /// them the index has no `calls` entries.
+    #[must_use]
+    pub fn build_with_call_relations(
+        chunk: &Chunk,
+        call_relations: Option<&crate::ChunkCallRelationAnalysis>,
+    ) -> Self {
         let mut index = Self::default();
         index.index_proto(&chunk.dialect, &chunk.main_proto);
-        if luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
-            let call_relations = crate::analyze_chunk_call_relations(chunk);
-            for fact in call_relations
-                .prototypes
-                .into_iter()
-                .flat_map(|prototype| prototype.calls)
-            {
-                if let crate::CallRelationResolution::Resolved { callee, .. } = fact.resolution {
-                    index.entries.push(XrefEntry {
-                        source: fact.call_id,
-                        target: StableId::proto(callee),
-                        relation: XrefRelation::Calls,
-                    });
-                }
+        for fact in call_relations
+            .iter()
+            .flat_map(|analysis| &analysis.prototypes)
+            .flat_map(|prototype| &prototype.calls)
+        {
+            if let crate::CallRelationResolution::Resolved { callee, .. } = &fact.resolution {
+                index.entries.push(XrefEntry {
+                    source: fact.call_id.clone(),
+                    target: StableId::proto(callee.clone()),
+                    relation: XrefRelation::Calls,
+                });
             }
         }
         index.entries.sort_by(|left, right| {

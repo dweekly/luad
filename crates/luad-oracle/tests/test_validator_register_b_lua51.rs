@@ -768,7 +768,7 @@ fn test_register_b_boundary_is_exact_at_maxstacksize() {
                         diagnostic.target.to_string(),
                         source.byte_offset,
                         source.byte_length,
-                        source.raw_hex.clone(),
+                        source.raw_hex.to_string(),
                         diagnostic.message.clone(),
                     )
                 })

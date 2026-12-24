@@ -78,6 +78,27 @@ source. Neither tool's output is always valid Lua 5.1: for 10 of the 13 files, t
 printed `goto` labels, which Lua 5.1 doesn't have. unluac's `--opmap` and `--typemap` options
 were not tried. [unluac](https://sourceforge.net/projects/unluac/)
 
+The same check on files as routers ship them: 757 Lua files from four TP-Link Archer images
+and 54 from two Netgear Orbi images. The files stay private.
+
+| unluac 1.3.0 (Java) | Archer | Orbi |
+|---|---:|---:|
+| Produced source from the file as shipped | 0 of 757 | 0 of 54 |
+| Produced source after `luad convert` | 757 | 54 |
+| That source compiles as Lua 5.1 | 324 | 40 |
+
+**The decompiled source can be wrong, so check what matters against the bytecode.** Every one
+of these files is stripped. Where the source compiled, we compared its operations with the
+original's: 109 of the 324 Archer files and 16 of the 40 Orbi files could not be shown to be
+the same, and six of the eight we read did something different. `convert` isn't the cause.
+`print("q: " .. (env.getenv("Q") or ""))`, compiled with ordinary `luac5.1 -s`, comes back as
+`print("q: " .. "")`. With variable names kept, 12 of the 13 LuCI files above came back as
+source that compiles to the same instructions.
+
+Other tools aim at TP-Link's files too. We haven't compared them with luad:
+[tp-link-lua-decompile](https://github.com/boyatoid/tp-link-lua-decompile) says it converts
+them for unluac, and Rizin's disassembler has a `tp-link-5.1` option.
+
 People already do this conversion by hand. Published accounts, read on 2026-12-24 and not
 reproduced here:
 

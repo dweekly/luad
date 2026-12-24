@@ -285,11 +285,19 @@ fn a_copy_is_refused_exactly_when_stock_lua_would_not_load_it() {
         let loads = Command::new(require_luac51())
             .arg("-p")
             .arg(file.path())
-            .output();
-        if loads.unwrap().status.success() {
+            .output()
+            .unwrap();
+        if loads.status.success() {
             assert!(copy.as_deref() == Ok(&bytes), "case {case}");
             accepted += 1;
         } else {
+            // Not a crash: Lua's loader gives every refusal this name.
+            let message = String::from_utf8_lossy(&loads.stderr);
+            assert_eq!(loads.status.code(), Some(1), "case {case}: {message}");
+            assert!(
+                message.contains("in precompiled chunk"),
+                "case {case}: {message}"
+            );
             assert!(
                 matches!(copy, Err(StockCopyError::Refused(_))),
                 "case {case}"
@@ -344,23 +352,38 @@ fn nothing_is_written_when_there_is_no_faithful_copy() {
     assert_eq!(std::fs::read(&output).unwrap(), b"keep");
 }
 
-/// A disk that fills up must not leave half a file that looks like a result.
+/// Neither a full disk nor a killed process may leave half a file that looks like a result.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_failed_write_leaves_no_partial_file() {
+fn an_interrupted_write_leaves_no_partial_file() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("in.luac");
     let output = dir.path().join("out.luac");
     let source = format!("return {{{}}}", "'x',".repeat(20_000));
-    std::fs::write(&input, compile_source_lua51(&source, true).unwrap()).unwrap();
-    // `ulimit -f 1` stops the write partway, and ignoring the signal turns that into an error.
-    let result = Command::new("bash")
-        .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$@\"", "bash"])
-        .arg(luad_binary_path())
-        .arg("convert")
-        .args([&input, &std::path::PathBuf::from("-o"), &output])
-        .output()
-        .unwrap();
-    assert_eq!(result.status.code(), Some(3), "{result:?}");
-    assert!(!output.exists());
+    let stock = compile_source_lua51(&source, true).unwrap();
+    std::fs::write(&input, &stock).unwrap();
+    let names = || {
+        let entries = std::fs::read_dir(dir.path()).unwrap();
+        let mut names: Vec<_> = entries.map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    // `ulimit -f 1` stops the write partway. The signal kills luad unless it is ignored, in
+    // which case the write returns an error.
+    for (setup, code) in [("trap '' XFSZ;", Some(3)), ("", None)] {
+        let result = Command::new("bash")
+            .arg("-c")
+            .arg(format!("{setup} ulimit -f 1; exec \"$@\""))
+            .args(["bash", luad_binary_path().to_str().unwrap(), "convert"])
+            .args([&input, &std::path::PathBuf::from("-o"), &output])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), code, "{result:?}");
+        assert!(!output.exists());
+        if code.is_some() {
+            assert_eq!(names(), ["in.luac"]);
+        }
+    }
+    assert!(convert(&input, &output, &[]).status.success());
+    assert!(std::fs::read(&output).unwrap() == stock);
 }

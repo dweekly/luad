@@ -532,8 +532,8 @@ fn malformed_constants_are_reported() {
         };
         let boolean = ConstantValue::Boolean(true);
         let string = ConstantValue::ShortString(LuaString {
-            raw_bytes: b"A".to_vec(),
-            display: "A".to_string(),
+            raw_bytes: b"A".to_vec().into(),
+            display: "A".into(),
             is_utf8: true,
         });
         for (odd, value) in [(&b"\x01\x02"[..], boolean), (b"\x04\x02\0\0\0AB", string)] {

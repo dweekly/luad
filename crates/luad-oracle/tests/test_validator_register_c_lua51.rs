@@ -1351,7 +1351,7 @@ fn reg_c_tuples(doc: &MachineDocument<ValidationResponse>) -> Vec<RegCTuple> {
                 diagnostic.target.to_string(),
                 source.byte_offset,
                 source.byte_length,
-                source.raw_hex.clone(),
+                source.raw_hex.to_string(),
                 diagnostic.message.clone(),
             )
         })
@@ -1733,7 +1733,7 @@ fn validation_semantics(doc: &MachineDocument<ValidationResponse>) -> Semantics 
                     (
                         source.byte_offset,
                         source.byte_length,
-                        source.raw_hex.clone(),
+                        source.raw_hex.to_string(),
                     )
                 }),
             )

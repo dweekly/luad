@@ -2,8 +2,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-
 use luad_core::diagnostic::{Diagnostic, DiagnosticCategory};
 use luad_core::disasm::{
     DisassembledInstruction, DisassembledOperand, DisassembledPrototype, EncodedOperands,
@@ -15,102 +13,77 @@ use luad_core::provenance::{Confidence, SourceLocation};
 use luad_core::scalar::render_constant;
 
 use crate::opcodes::{Opcode51, RawInstruction51};
-use crate::roles::{discover_roles_lua51, Lua51PhysicalRole};
+use crate::roles::{discover_roles_lua51, Lua51PhysicalRole, Lua51RoleMap};
 
 /// Produce structured, typed disassembly for a Lua 5.1 prototype and all child prototypes.
 #[must_use]
 pub fn disassemble_proto_lua51(proto: &Prototype) -> DisassembledPrototype {
-    let source_name = proto.source_name.as_ref().map(|s| s.display.clone());
-    let mut instructions = Vec::with_capacity(proto.instructions.len());
-    let mut proto_diagnostics = Vec::new();
-
-    let role_map = discover_roles_lua51(proto);
-
-    for (pc, inst) in proto.instructions.iter().enumerate() {
-        let role = role_map.get(pc);
-        let d_inst = disassemble_instruction_lua51(proto, pc, inst.raw_word, role);
-        proto_diagnostics.extend(d_inst.diagnostics.clone());
-        instructions.push(d_inst);
-    }
-
-    let mut child_protos = Vec::with_capacity(proto.protos.len());
-    for child in &proto.protos {
-        let child_disasm = disassemble_proto_lua51(child);
-        proto_diagnostics.extend(child_disasm.diagnostics.clone());
-        child_protos.push(child_disasm);
-    }
-
-    DisassembledPrototype {
-        id: proto.id.clone(),
-        source_name,
-        line_defined: proto.line_defined,
-        last_line_defined: proto.last_line_defined,
-        numparams: proto.numparams,
-        is_vararg: proto.is_vararg != 0,
-        maxstacksize: proto.maxstacksize,
-        instructions,
-        diagnostics: proto_diagnostics,
-        child_protos,
-    }
+    disassemble_tree(proto, discover_roles_lua51)
 }
 
 /// Produce structured, typed disassembly according to the v1 scheme where only closure bindings are companions.
 #[must_use]
 pub fn disassemble_proto_lua51_v1(proto: &Prototype) -> DisassembledPrototype {
-    let source_name = proto.source_name.as_ref().map(|s| s.display.clone());
-    let mut instructions = Vec::with_capacity(proto.instructions.len());
-    let mut proto_diagnostics = Vec::new();
+    disassemble_tree(proto, binding_roles_lua51_v1)
+}
 
-    let mut binding_descriptors: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
-    for (pc, inst) in proto.instructions.iter().enumerate() {
-        let raw = RawInstruction51::from_word(inst);
-        if raw.opcode == Some(Opcode51::Closure) {
-            let child_bx = raw.bx as usize;
-            let nups = proto
-                .protos
-                .get(child_bx)
-                .map(|p| p.upvalues.len())
-                .unwrap_or(0);
-            for (j, b_pc) in (0..nups).zip(pc + 1..) {
-                if b_pc < proto.instructions.len() {
-                    binding_descriptors.insert(b_pc, (pc, j));
-                }
-            }
-        }
-    }
-
-    for (pc, inst) in proto.instructions.iter().enumerate() {
-        let role = if let Some(&(owner_pc, upvalue_index)) = binding_descriptors.get(&pc) {
-            Lua51PhysicalRole::ClosureBinding {
-                owner_pc,
-                upvalue_index,
-            }
-        } else {
-            Lua51PhysicalRole::Instruction
-        };
-        let d_inst = disassemble_instruction_lua51(proto, pc, inst.raw_word, role);
-        proto_diagnostics.extend(d_inst.diagnostics.clone());
-        instructions.push(d_inst);
-    }
-
-    let mut child_protos = Vec::with_capacity(proto.protos.len());
-    for child in &proto.protos {
-        let child_disasm = disassemble_proto_lua51_v1(child);
-        proto_diagnostics.extend(child_disasm.diagnostics.clone());
-        child_protos.push(child_disasm);
-    }
+fn disassemble_tree(
+    proto: &Prototype,
+    discover_roles: fn(&Prototype) -> Lua51RoleMap,
+) -> DisassembledPrototype {
+    let roles = discover_roles(proto);
+    let instructions: Vec<_> = proto
+        .instructions
+        .iter()
+        .enumerate()
+        .map(|(pc, inst)| disassemble_instruction_lua51(proto, pc, inst.raw_word, roles.get(pc)))
+        .collect();
+    let child_protos: Vec<_> = proto
+        .protos
+        .iter()
+        .map(|child| disassemble_tree(child, discover_roles))
+        .collect();
+    let own = instructions.iter().flat_map(|inst| &inst.diagnostics);
+    let nested = child_protos.iter().flat_map(|child| &child.diagnostics);
 
     DisassembledPrototype {
         id: proto.id.clone(),
-        source_name,
+        source_name: proto.source_name.as_ref().map(|s| s.display.clone()),
         line_defined: proto.line_defined,
         last_line_defined: proto.last_line_defined,
         numparams: proto.numparams,
         is_vararg: proto.is_vararg != 0,
         maxstacksize: proto.maxstacksize,
+        diagnostics: own.chain(nested).cloned().collect(),
         instructions,
-        diagnostics: proto_diagnostics,
         child_protos,
+    }
+}
+
+/// Instruction roles under the v1 scheme: the words after a CLOSURE are its bindings, whatever
+/// else claims them, and a later CLOSURE wins a word that two of them claim.
+#[must_use]
+pub fn binding_roles_lua51_v1(proto: &Prototype) -> Lua51RoleMap {
+    let mut roles = vec![Lua51PhysicalRole::Instruction; proto.instructions.len()];
+    for (owner_pc, inst) in proto.instructions.iter().enumerate() {
+        let raw = RawInstruction51::from_word(inst);
+        if raw.opcode != Some(Opcode51::Closure) {
+            continue;
+        }
+        let nups = proto
+            .protos
+            .get(raw.bx as usize)
+            .map_or(0, |child| child.upvalues.len());
+        for (upvalue_index, role) in roles.iter_mut().skip(owner_pc + 1).take(nups).enumerate() {
+            *role = Lua51PhysicalRole::ClosureBinding {
+                owner_pc,
+                upvalue_index,
+            };
+        }
+    }
+    Lua51RoleMap {
+        roles,
+        faults: Vec::new(),
     }
 }
 

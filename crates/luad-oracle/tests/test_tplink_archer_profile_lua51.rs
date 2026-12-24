@@ -564,7 +564,7 @@ fn as_lnum32(chunk: &Chunk) -> Vec<u8> {
             };
             out.push(4);
             out.extend((value.raw_bytes.len() as u32 + 1).to_le_bytes());
-            out.extend(&value.raw_bytes);
+            out.extend(&*value.raw_bytes);
             out.push(0);
         }
         out.extend((proto.protos.len() as u32).to_le_bytes());

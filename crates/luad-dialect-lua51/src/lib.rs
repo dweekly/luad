@@ -24,7 +24,7 @@ pub use header::{
     detect_lua51, is_lua51_profile, parse_header_lua51, ChunkLayout, Lua51Profile, LUA51_PROFILES,
     TPLINK_STANDARD_OPCODES,
 };
-pub use lifter::lift_proto_lua51;
+pub use lifter::{lift_instruction_lua51, lift_proto_lua51};
 pub use opcodes::{OpMode51, Opcode51, RawInstruction51, BITRK_51};
 pub use roles::{discover_roles_lua51, Lua51PhysicalRole, Lua51RoleFault, Lua51RoleMap};
 pub use stock::{write_stock_chunk_lua51, StockCopyError};

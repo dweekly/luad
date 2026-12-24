@@ -120,9 +120,9 @@ fn test_identity_golden_and_debug_invariance() {
     relocated.main_proto.upvalue_names.clear();
     relocated.main_proto.source.byte_offset += 7;
     relocated.main_proto.instructions[0].raw_hex = "ffffffff".to_string();
-    relocated.main_proto.constants[0].source.raw_hex = "00".to_string();
-    relocated.main_proto.id = StableId::proto(ProtoPath(vec![99]));
-    relocated.main_proto.path = ProtoPath(vec![99]);
+    relocated.main_proto.constants[0].source.raw_hex = "00".parse().unwrap();
+    relocated.main_proto.id = StableId::proto(ProtoPath::from(vec![99]));
+    relocated.main_proto.path = ProtoPath::from(vec![99]);
     assert_eq!(v1_root_digest(&relocated), expected);
 }
 

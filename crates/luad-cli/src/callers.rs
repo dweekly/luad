@@ -8,10 +8,11 @@ use std::io;
 
 use colored::Colorize;
 use luad_analysis::{
-    analyze_chunk_call_relations, analyze_chunk_callees, analyze_chunk_origins,
+    analyze_chunk_callees, analyze_chunk_callees_and_relations, analyze_chunk_origins,
     analyze_chunk_prototype_identities, attach_argument_windows, attribute_file_callers,
-    index_chunk_module_exports, resolve_chunk_links, validate_for_analysis, CallSiteCounts,
-    CallerFileFacts, CallerSite, LinkConvention, ModuleExportIndex, PrototypeIdentityFact,
+    index_chunk_module_exports, resolve_chunk_links_with_callees, validate_for_analysis,
+    CallSiteCounts, CallerFileFacts, CallerSite, LinkConvention, ModuleExportIndex,
+    PrototypeIdentityFact,
 };
 use luad_core::diagnostic::Diagnostic;
 use luad_core::dialect::ResolvedInterpretation;
@@ -333,9 +334,18 @@ pub(crate) fn handle_callers(
                    is_target: bool,
                    callers: &mut Vec<CallerSite>|
      -> Result<(CallSiteCounts, Vec<Diagnostic>), StableId> {
-        let callees = analyze_chunk_callees(chunk);
-        let relations = is_target.then(|| analyze_chunk_call_relations(chunk));
-        let links = convention.map(|c| (resolve_chunk_links(identity, chunk, &index, c), c));
+        let (callees, relations) = if is_target {
+            let (callees, relations) = analyze_chunk_callees_and_relations(chunk);
+            (callees, Some(relations))
+        } else {
+            (analyze_chunk_callees(chunk), None)
+        };
+        let links = convention.map(|c| {
+            (
+                resolve_chunk_links_with_callees(identity, chunk, &callees, &index, c),
+                c,
+            )
+        });
         let facts = CallerFileFacts {
             identity,
             callees: &callees,
@@ -635,11 +645,7 @@ fn render(
 }
 
 fn line<T: Serialize>(writer: &mut impl io::Write, value: &T) -> io::Result<()> {
-    writeln!(
-        writer,
-        "{}",
-        serde_json::to_string(value).unwrap_or_default()
-    )
+    crate::render::print_json_line(value, writer)
 }
 
 fn render_text(answer: &CallersAnswer, writer: &mut impl io::Write) -> io::Result<()> {

@@ -4,7 +4,7 @@ use luad_dialect_lua54::{decode_chunk_lua54, encode_chunk_lua54};
 use luad_oracle::get_fixture_bytes;
 
 fn clear_raw_spans(proto: &mut Prototype) {
-    proto.source.raw_hex = String::new();
+    proto.source.raw_hex = luad_core::raw_hex::RawHex::new(&[]);
     for p in &mut proto.protos {
         clear_raw_spans(p);
     }
@@ -52,7 +52,7 @@ fn test_killer_probe_clearing_raw_spans_remains_byte_identical() {
                 .unwrap_or_else(|e| panic!("Failed to decode {fixture_name}: {e:?}"));
 
             // Clear all raw spans
-            chunk.header.source.raw_hex = String::new();
+            chunk.header.source.raw_hex = luad_core::raw_hex::RawHex::new(&[]);
             clear_raw_spans(&mut chunk.main_proto);
 
             let re_encoded = encode_chunk_lua54(&chunk);
@@ -71,7 +71,7 @@ fn test_killer_probe_mutated_field_changes_serialized_bytes_and_reparses() {
     let mut chunk = decode_chunk_lua54(&mut reader).expect("clean decode");
 
     // Clear raw spans to ensure model fields drive serialization
-    chunk.header.source.raw_hex = String::new();
+    chunk.header.source.raw_hex = luad_core::raw_hex::RawHex::new(&[]);
     clear_raw_spans(&mut chunk.main_proto);
 
     // Mutate constant 0 string content
