@@ -4,6 +4,7 @@ mod call_frame;
 pub mod callees;
 pub mod callers;
 pub mod callgraph;
+pub mod calls;
 pub mod capture_mutation;
 pub mod cfg;
 pub mod diff;
@@ -27,6 +28,7 @@ pub use callgraph::{
     analyze_chunk_call_relations, CallRelationAnalysis, CallRelationBasis, CallRelationFact,
     CallRelationResolution, CallRelationUnresolvedReason, ChunkCallRelationAnalysis,
 };
+pub use calls::{list_calls, CallListing, CallNameMatch, ListedCall};
 pub use cfg::{BasicBlock, CfgEdge, CfgEdgeKind, ControlFlowGraph};
 pub use diff::{diff_chunks, ChunkDiff, InstructionDiff, ProtoDiff};
 pub use linking::{

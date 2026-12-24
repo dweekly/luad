@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use luad_core::{
     model::{ConstantValue, LuaString, Prototype},
+    scalar::{render_byte_string, render_float, render_integer},
     EffectTarget, ImplicitEffect, ProtoPath, SemanticInstruction, StableId, TypedOperand,
 };
 use schemars::JsonSchema;
@@ -50,6 +51,49 @@ pub enum OriginLiteral {
     String {
         value: LuaString,
     },
+}
+
+impl OriginLiteral {
+    /// Render one preserved origin literal in the text form the origin expressions use.
+    #[must_use]
+    pub fn render(&self) -> String {
+        match self {
+            OriginLiteral::Nil => "nil".to_string(),
+            OriginLiteral::Boolean { value } => value.to_string(),
+            OriginLiteral::Integer { value, .. } => render_integer(*value),
+            // `OriginLiteral::Float` stores only the preserved bytes because the
+            // enum derives `Eq`. Decode them back to binary64 so the scalar
+            // authority owns this spelling too; a byte width other than the
+            // declared four or eight is not a float this renderer can speak
+            // for, so it shows the bytes.
+            OriginLiteral::Float { raw_hex, .. } => match float_from_raw_hex(raw_hex) {
+                Some(value) => render_float(value),
+                None => format!("float({raw_hex})"),
+            },
+            OriginLiteral::String { value } => render_byte_string(&value.raw_bytes),
+        }
+    }
+}
+
+/// Decode a preserved little-endian `lua_Number` constant back to its value.
+///
+/// A Lua 5.1 header declares `sizeof(lua_Number)` as 4 or 8. The parser widens a
+/// four-byte binary32 to binary64 exactly (`f64::from(f32)`), and this helper
+/// repeats that widening so both widths reach the scalar authority as the same
+/// `f64` the typed constant carries.
+fn float_from_raw_hex(raw_hex: &str) -> Option<f64> {
+    let bytes = hex::decode(raw_hex).ok()?;
+    match bytes.len() {
+        4 => {
+            let bytes: [u8; 4] = bytes.try_into().ok()?;
+            Some(f64::from(f32::from_bits(u32::from_le_bytes(bytes))))
+        }
+        8 => {
+            let bytes: [u8; 8] = bytes.try_into().ok()?;
+            Some(f64::from_bits(u64::from_le_bytes(bytes)))
+        }
+        _ => None,
+    }
 }
 
 /// Closed reasons why the analysis cannot describe a value expression.
@@ -248,6 +292,76 @@ pub struct ChunkOriginAnalysis {
 type CaptureEnvironment = BTreeMap<u8, OriginExpression>;
 type RegisterState = Vec<FlowValue>;
 
+/// What the transfer of one prototype's instructions may rely on.
+#[derive(Default)]
+struct Environment {
+    captures: CaptureEnvironment,
+    /// Per call, the registers holding a table that no other value can refer to yet.
+    private_tables: BTreeMap<usize, BTreeSet<u8>>,
+}
+
+/// Find tables that a call cannot change, such as `{a, f(b), c}` while `f` runs.
+///
+/// A table is private from its `NEWTABLE` until an instruction reads it other than to fill
+/// it. Only straight-line code is followed, so no other path can have shared the table.
+fn private_tables(
+    instructions: &[SemanticInstruction],
+    cfg: &ControlFlowGraph,
+) -> BTreeMap<usize, BTreeSet<u8>> {
+    let mut found = BTreeMap::new();
+    for block in &cfg.blocks {
+        let mut private: BTreeSet<u8> = BTreeSet::new();
+        for instruction in block
+            .instruction_pcs
+            .iter()
+            .filter_map(|&pc| instructions.get(pc))
+        {
+            if private.is_empty() && instruction.mnemonic != "NEWTABLE" {
+                continue;
+            }
+            let base = register_operand(instruction, 0);
+            let fills = matches!(instruction.mnemonic.as_str(), "SETTABLE" | "SETLIST")
+                && !is_closure_binding(instruction);
+            let filled = base.filter(|base| fills && private.contains(base));
+            let stores_itself = instruction.operands.iter().skip(1).any(|operand| {
+                matches!(operand, TypedOperand::Register { index } if Some(*index) == filled)
+            });
+            for operand in &instruction.operands {
+                if let TypedOperand::Register { index } = operand {
+                    private.remove(index);
+                }
+            }
+            for effect in instruction.reads.iter().chain(&instruction.writes) {
+                match effect {
+                    EffectTarget::Register { index } => {
+                        private.remove(index);
+                    }
+                    EffectTarget::RegisterRange { start, end } => {
+                        private.retain(|register| !(start..=end).contains(&register));
+                    }
+                    EffectTarget::RegisterRangeToTop { start } => {
+                        private.retain(|register| register < start);
+                    }
+                    _ => {}
+                }
+            }
+            match (instruction.mnemonic.as_str(), base) {
+                ("CALL", _) if !private.is_empty() => {
+                    found.insert(instruction.pc, private.clone());
+                }
+                ("NEWTABLE", Some(base)) => {
+                    private.insert(base);
+                }
+                _ => {}
+            }
+            if let Some(filled) = filled.filter(|_| !stores_itself) {
+                private.insert(filled);
+            }
+        }
+    }
+    found
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FlowValue {
     Bottom,
@@ -287,6 +401,10 @@ fn analyze_proto_tree(
 ) {
     let instructions = crate::lift_proto_for_dialect(dialect, proto);
     let cfg = ControlFlowGraph::build(proto, &instructions);
+    let captures = &Environment {
+        captures: captures.clone(),
+        private_tables: private_tables(&instructions, &cfg),
+    };
     let dataflow = run_dataflow(proto, &instructions, &cfg, captures);
     let calls = if dataflow.exhausted {
         enumerate_calls_with_reason(proto, &instructions, OriginUnknownReason::AnalysisLimit)
@@ -318,7 +436,7 @@ fn run_dataflow(
     proto: &Prototype,
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
-    captures: &CaptureEnvironment,
+    captures: &Environment,
 ) -> DataflowResult {
     let frame_size = usize::from(proto.maxstacksize);
     if frame_size > MAX_REGISTER_WINDOW {
@@ -590,7 +708,7 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
 fn transfer(
     instruction: &SemanticInstruction,
     state: &mut RegisterState,
-    captures: &CaptureEnvironment,
+    captures: &Environment,
     frame_size: usize,
 ) {
     if is_closure_binding(instruction) {
@@ -710,7 +828,7 @@ fn transfer(
                 register_operand(instruction, 0),
                 upvalue_operand(instruction),
             ) {
-                let value = captures.get(&index).cloned().unwrap_or_else(|| {
+                let value = captures.captures.get(&index).cloned().unwrap_or_else(|| {
                     unknown(
                         OriginUnknownReason::AmbiguousCapture,
                         [instruction.id.clone()],
@@ -799,7 +917,7 @@ fn transfer(
         "UNM" | "NOT" | "LEN" => transfer_unary(instruction, &before, state),
         "CONCAT" => transfer_concat(instruction, &before, state),
         "CALL" => {
-            invalidate_table_values(state, instruction);
+            invalidate_table_values(state, instruction, captures);
             transfer_call_results(instruction, state, frame_size);
         }
         "VARARG" => transfer_vararg(instruction, state, frame_size),
@@ -1025,17 +1143,11 @@ fn transfer_setlist(
     let Some((count, variable)) = counts.first().copied() else {
         return;
     };
-    if variable {
-        set_register(
-            state,
-            base,
-            FlowValue::Origin(unknown(
-                OriginUnknownReason::OpenArgumentWindow,
-                [instruction.id.clone()],
-            )),
-        );
-        return;
-    }
+    let count = if variable {
+        determinable_prefix_length(before, base, before.len()).len()
+    } else {
+        count
+    };
     let table = origin_from_flow(get_register(before, base));
     let mut table_evidence = table.evidence.clone();
     let mut entries = match table.kind {
@@ -1089,6 +1201,23 @@ fn transfer_setlist(
             return;
         };
         entries.push(origin_from_flow(get_register(before, register)));
+    }
+    if variable {
+        // One last entry stands for however many values the open tail holds.
+        let tail = before
+            .get(usize::from(base) + 1 + count)
+            .cloned()
+            .map(origin_from_flow)
+            .filter(|tail| {
+                let reason = OriginUnknownReason::OpenResultWindow;
+                tail.kind == OriginExpressionKind::Unknown { reason }
+            });
+        entries.push(tail.unwrap_or_else(|| {
+            unknown(
+                OriginUnknownReason::OpenArgumentWindow,
+                [instruction.id.clone()],
+            )
+        }));
     }
     table_evidence.push(instruction.id.clone());
     set_register(
@@ -1182,9 +1311,26 @@ fn invalidate_aliased_subexpressions(
     invalidated
 }
 
-fn invalidate_table_values(state: &mut RegisterState, instruction: &SemanticInstruction) {
-    for value in state {
-        if matches!(value, FlowValue::Origin(expression) if contains_table(expression)) {
+fn invalidate_table_values(
+    state: &mut RegisterState,
+    instruction: &SemanticInstruction,
+    environment: &Environment,
+) {
+    let private = environment.private_tables.get(&instruction.pc);
+    for (register, value) in state.iter_mut().enumerate() {
+        let FlowValue::Origin(expression) = value else {
+            continue;
+        };
+        let is_private = u8::try_from(register)
+            .is_ok_and(|register| private.is_some_and(|tables| tables.contains(&register)));
+        let changeable = match &expression.kind {
+            // The call can still change other tables stored in a private one.
+            OriginExpressionKind::Table { entries } if is_private => {
+                entries.iter().any(contains_table)
+            }
+            _ => contains_table(expression),
+        };
+        if changeable {
             *value = FlowValue::Origin(unknown(
                 OriginUnknownReason::UnsupportedValue,
                 [instruction.id.clone()],
@@ -1318,7 +1464,7 @@ fn reconstruct_table_literal(
     call_pc: usize,
     arg_register: u8,
     incoming: &[FlowValue],
-    captures: &CaptureEnvironment,
+    captures: &Environment,
     frame_size: usize,
 ) -> Option<OriginExpression> {
     let pcs_before: Vec<usize> = block
@@ -1607,7 +1753,7 @@ fn collect_parameter_fields(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     in_states: &[RegisterState],
-    captures: &CaptureEnvironment,
+    captures: &Environment,
 ) -> Vec<ParameterFieldFact> {
     let frame_size = usize::from(proto.maxstacksize);
     let mut facts = Vec::new();
@@ -1689,7 +1835,7 @@ fn collect_calls(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     in_states: &[RegisterState],
-    captures: &CaptureEnvironment,
+    captures: &Environment,
 ) -> Vec<CallOriginFact> {
     let mut calls = Vec::new();
     let reachable_pcs: BTreeSet<_> = cfg
@@ -1750,7 +1896,7 @@ fn enumerate_calls_with_reason(
     instructions: &[SemanticInstruction],
     reason: OriginUnknownReason,
 ) -> Vec<CallOriginFact> {
-    let dummy_captures = BTreeMap::new();
+    let dummy_captures = Environment::default();
     instructions
         .iter()
         .filter(|instruction| is_call(instruction))
@@ -1815,7 +1961,7 @@ fn call_fact(
     instructions: &[SemanticInstruction],
     state: &[FlowValue],
     incoming: &[FlowValue],
-    captures: &CaptureEnvironment,
+    captures: &Environment,
     forced_reason: Option<OriginUnknownReason>,
 ) -> CallOriginFact {
     let base = register_operand(instruction, 0).unwrap_or(0);
@@ -1882,7 +2028,7 @@ fn derive_child_captures(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     dataflow: &DataflowResult,
-    parent_captures: &CaptureEnvironment,
+    parent_captures: &Environment,
     summary: &crate::capture_mutation::CaptureMutationSummary,
 ) -> BTreeMap<usize, CaptureEnvironment> {
     if dataflow.exhausted {
@@ -1971,7 +2117,7 @@ fn capture_from_descriptor(
     state: &RegisterState,
     parent_instructions: &[SemanticInstruction],
     parent_cfg: &ControlFlowGraph,
-    parent_captures: &CaptureEnvironment,
+    parent_captures: &Environment,
     summary: &crate::capture_mutation::CaptureMutationSummary,
 ) -> OriginExpression {
     let child_id = StableId::upvalue(child.path.clone(), slot as usize);
@@ -2012,6 +2158,7 @@ fn capture_from_descriptor(
                 unknown(OriginUnknownReason::MutableCapture, [])
             } else {
                 parent_captures
+                    .captures
                     .get(index)
                     .cloned()
                     .unwrap_or_else(|| unknown(OriginUnknownReason::AmbiguousCapture, []))
@@ -2039,7 +2186,7 @@ fn state_before_pc(
     block: &crate::BasicBlock,
     incoming: &RegisterState,
     instructions: &[SemanticInstruction],
-    captures: &CaptureEnvironment,
+    captures: &Environment,
     frame_size: usize,
 ) -> RegisterState {
     let mut state = incoming.clone();

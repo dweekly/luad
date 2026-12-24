@@ -51,6 +51,7 @@ Available schema names are:
 - `cfg`
 - `callees`
 - `callgraph`
+- `calls`
 - `origins`
 - `xrefs`
 - `query`
@@ -529,6 +530,35 @@ Resolved records also appear as `calls` xrefs from the call instruction to the c
 prototype. JSON uses the `callgraph` schema. JSONL and recursive export use
 `call_relation` records. These bytecode-local relations do not assert runtime
 reachability, execution order, or immunity from unobserved external mutation.
+
+### `calls`
+
+`luad calls PATH... [--to NAME]... [--unnamed] [--computed] [--input-list FILE]` lists calls
+in Lua 5.1 files. A folder is searched for files that start like compiled Lua, with or
+without a `#!` line. Symbolic links inside it are not followed. Without `--to` it lists
+every call.
+
+A name matches whole parts from the end, so `exec` finds `luci.sys.exec` but not
+`fork_exec`. `matched` says how sure the match is:
+
+- `name`: the callee resolves to that name. This is the same evidence as `callees`, and says
+  which name was read, not that the program left the standard function in place.
+- `last-part`: only the last part is known, as in `x.execute(...)` where `x` is not resolved.
+- `argument`: a function read from that name is passed on, as in `pcall(os.execute, cmd)`.
+- `unnamed`: the callee is not resolved. Listed only with `--unnamed`. Without it, `unnamed`
+  in the file and summary records counts these calls. Each could be a call to the name.
+
+`expression` joins the callee with its `origins`, so results of other calls appear in
+place. It looks like Lua but is not source: `param[0]` is the first parameter of the
+calling function, `0/1:param[0]` belongs to another function, `<a | b>` means either value
+can arrive, and `<dynamic-key>` and similar are the reasons `origins` gives for an unknown
+value. It is cut at 2,000 bytes, ending in `…`. `argument_window` has the full tree.
+`constant_arguments` is true when every argument is a constant; `--computed` leaves those
+calls out.
+
+Formats are `text` and `jsonl`. JSONL writes a `call` record per call, a `file` record after
+each file's calls, and one `summary` at the end. A file that can't be read has `error` in
+its record. The exit code is 0 if at least one file was read.
 
 ### `callers`
 

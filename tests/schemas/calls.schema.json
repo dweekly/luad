@@ -1,0 +1,1367 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CallsRecord",
+  "description": "One line of `--format jsonl` output.",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "context",
+        "data",
+        "record_type"
+      ],
+      "properties": {
+        "context": {
+          "$ref": "#/definitions/JsonlRecordContext"
+        },
+        "data": {
+          "$ref": "#/definitions/ListedCall"
+        },
+        "record_type": {
+          "type": "string",
+          "enum": [
+            "call"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "context",
+        "data",
+        "record_type"
+      ],
+      "properties": {
+        "context": {
+          "$ref": "#/definitions/JsonlRecordContext"
+        },
+        "data": {
+          "$ref": "#/definitions/CallsFile"
+        },
+        "record_type": {
+          "type": "string",
+          "enum": [
+            "file"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "data",
+        "record_type",
+        "schema_version",
+        "tool_version"
+      ],
+      "properties": {
+        "data": {
+          "$ref": "#/definitions/CallsSummary"
+        },
+        "record_type": {
+          "type": "string",
+          "enum": [
+            "summary"
+          ]
+        },
+        "schema_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "tool_version": {
+          "type": "string"
+        }
+      }
+    }
+  ],
+  "definitions": {
+    "CallArgumentWindow": {
+      "description": "The argument window represented by a call fact.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "arguments",
+            "kind"
+          ],
+          "properties": {
+            "arguments": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/FixedArgumentOrigin"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "fixed"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "arguments",
+            "kind",
+            "reason"
+          ],
+          "properties": {
+            "arguments": {
+              "description": "Arguments at fixed registers before the open tail begins, in position order.\n\nThe window stays open: this is a prefix, never the whole argument list, and is empty when the first argument is already top-dependent. A call such as `sink(cmd, \"flag\", helper())` has two determinable arguments that reporting only the reason discards, and for a call whose first argument is the interesting one that is the entire fact a reader wanted.",
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/FixedArgumentOrigin"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "open"
+              ]
+            },
+            "reason": {
+              "$ref": "#/definitions/OriginUnknownReason"
+            }
+          }
+        }
+      ]
+    },
+    "CallNameMatch": {
+      "description": "How a call relates to the requested names.",
+      "oneOf": [
+        {
+          "description": "The function called is read from this name.",
+          "type": "string",
+          "enum": [
+            "name"
+          ]
+        },
+        {
+          "description": "Only the last part of the name is known, as in `x.exec(...)` or `x:exec(...)`.",
+          "type": "string",
+          "enum": [
+            "last-part"
+          ]
+        },
+        {
+          "description": "A function read from this name is an argument, as in `pcall(os.execute, ...)`.",
+          "type": "string",
+          "enum": [
+            "argument"
+          ]
+        },
+        {
+          "description": "The function called has no known name, so it could be a requested one.",
+          "type": "string",
+          "enum": [
+            "unnamed"
+          ]
+        }
+      ]
+    },
+    "CalleeLookupKind": {
+      "description": "Which physical opcode selected the callee value.",
+      "oneOf": [
+        {
+          "description": "Lookup via `GETTABLE`.",
+          "type": "string",
+          "enum": [
+            "gettable"
+          ]
+        },
+        {
+          "description": "Lookup via `SELF`.",
+          "type": "string",
+          "enum": [
+            "self"
+          ]
+        }
+      ]
+    },
+    "CalleeResolution": {
+      "description": "Resolution attached to one physical call instruction.",
+      "oneOf": [
+        {
+          "description": "A constant-key lookup selector proved by the listed bytecode instructions.",
+          "type": "object",
+          "required": [
+            "evidence",
+            "key",
+            "lookup_kind",
+            "status"
+          ],
+          "properties": {
+            "evidence": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/StableId"
+              }
+            },
+            "key": {
+              "$ref": "#/definitions/ConstantValue"
+            },
+            "lookup_kind": {
+              "$ref": "#/definitions/CalleeLookupKind"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "lookup-label"
+              ]
+            }
+          }
+        },
+        {
+          "description": "A symbolic label path proved by the listed bytecode instructions.",
+          "type": "object",
+          "required": [
+            "basis",
+            "evidence",
+            "segments",
+            "status"
+          ],
+          "properties": {
+            "basis": {
+              "$ref": "#/definitions/SymbolicPathBasis"
+            },
+            "evidence": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/StableId"
+              }
+            },
+            "segments": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "resolved-path"
+              ]
+            }
+          }
+        },
+        {
+          "description": "A directly constructed closure whose child prototype identity is proved.",
+          "type": "object",
+          "required": [
+            "evidence",
+            "prototype",
+            "status"
+          ],
+          "properties": {
+            "evidence": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/StableId"
+              }
+            },
+            "prototype": {
+              "$ref": "#/definitions/ProtoPath"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "resolved-prototype"
+              ]
+            }
+          }
+        },
+        {
+          "description": "No symbolic label path is proved.",
+          "type": "object",
+          "required": [
+            "reason",
+            "status"
+          ],
+          "properties": {
+            "reason": {
+              "$ref": "#/definitions/CalleeUnresolvedReason"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "unresolved"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "CalleeUnresolvedReason": {
+      "description": "Closed reasons why a call target is not resolved.",
+      "type": "string",
+      "enum": [
+        "missing-definition",
+        "control-flow-conflict",
+        "dynamic-key",
+        "overwritten",
+        "call-result",
+        "open-register-window",
+        "unsupported-value",
+        "unsupported-instruction",
+        "mutable-capture",
+        "ambiguous-capture",
+        "path-limit",
+        "analysis-limit",
+        "unreachable"
+      ]
+    },
+    "CallsFile": {
+      "description": "What reading one file produced. It follows the calls listed from that file.",
+      "type": "object",
+      "required": [
+        "call_sites",
+        "calls_listed",
+        "path",
+        "unnamed"
+      ],
+      "properties": {
+        "call_sites": {
+          "description": "Every call instruction in the file.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "calls_listed": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "error": {
+          "description": "Why the file's calls could not be read. Absent on success.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "unnamed": {
+          "description": "Calls whose function has no known name, by reason.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          }
+        }
+      }
+    },
+    "CallsSummary": {
+      "description": "Totals over every file. The last record.",
+      "type": "object",
+      "required": [
+        "call_sites",
+        "calls_listed",
+        "files_failed",
+        "files_read",
+        "other_files",
+        "other_files_named_lua",
+        "requested_names",
+        "unnamed_calls"
+      ],
+      "properties": {
+        "call_sites": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "calls_listed": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "files_failed": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "files_read": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "other_files": {
+          "description": "Files in the given folders that do not start like compiled Lua.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "other_files_named_lua": {
+          "description": "How many of those are named `.lua`, and so may be source text or another format.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "requested_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unnamed_calls": {
+          "description": "Calls whose function has no known name. Any of them could be a requested one.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "ConstantValue": {
+      "description": "Constant value preserved without loss of floating-point or integer bit patterns.",
+      "oneOf": [
+        {
+          "description": "`nil` constant.",
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "nil"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Boolean `false` or `true`.",
+          "type": "object",
+          "required": [
+            "type",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "boolean"
+              ]
+            },
+            "value": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "description": "64-bit signed integer with raw hex representation.",
+          "type": "object",
+          "required": [
+            "type",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "integer"
+              ]
+            },
+            "value": {
+              "type": "object",
+              "required": [
+                "raw_hex",
+                "val"
+              ],
+              "properties": {
+                "raw_hex": {
+                  "description": "Exact hex bytes.",
+                  "type": "string"
+                },
+                "val": {
+                  "description": "Parsed 64-bit integer value.",
+                  "type": "integer",
+                  "format": "int64"
+                }
+              }
+            }
+          }
+        },
+        {
+          "description": "Decoded Lua float with exact source bits preserved independently of its host value.",
+          "type": "object",
+          "required": [
+            "type",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "float"
+              ]
+            },
+            "value": {
+              "type": "object",
+              "required": [
+                "is_inf",
+                "is_nan",
+                "raw_hex",
+                "val"
+              ],
+              "properties": {
+                "is_inf": {
+                  "description": "Positive or negative infinity.",
+                  "type": "boolean"
+                },
+                "is_nan": {
+                  "description": "Special float classifications.",
+                  "type": "boolean"
+                },
+                "raw_hex": {
+                  "description": "Exact encoded float bytes (4 or 8), in the declared layout's byte order.",
+                  "type": "string"
+                },
+                "val": {
+                  "description": "Decoded value: finite JSON number or canonical nan/inf/-inf class string. NaN payload and sign are available in raw_hex, not the decoded JSON class.",
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "format": "double"
+                    },
+                    {
+                      "type": "string",
+                      "enum": [
+                        "nan",
+                        "inf",
+                        "-inf"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "description": "Short string constant.",
+          "type": "object",
+          "required": [
+            "type",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "short-string"
+              ]
+            },
+            "value": {
+              "$ref": "#/definitions/LuaString"
+            }
+          }
+        },
+        {
+          "description": "Long string constant.",
+          "type": "object",
+          "required": [
+            "type",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "long-string"
+              ]
+            },
+            "value": {
+              "$ref": "#/definitions/LuaString"
+            }
+          }
+        }
+      ]
+    },
+    "FixedArgumentOrigin": {
+      "description": "One fixed argument position and its pre-call origin.",
+      "type": "object",
+      "required": [
+        "argument_index",
+        "origin",
+        "register"
+      ],
+      "properties": {
+        "argument_index": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "origin": {
+          "$ref": "#/definitions/OriginExpression"
+        },
+        "register": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        }
+      }
+    },
+    "InputIdentity": {
+      "description": "Identity and provenance metadata for an analyzed input artifact.",
+      "type": "object",
+      "required": [
+        "byte_length",
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "byte_length": {
+          "description": "Total byte length of the input.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "path": {
+          "description": "File path or source identifier (e.g. \"hello.luac\" or \"`<stdin>`\").",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "SHA-256 hash of the complete input byte stream.",
+          "type": "string"
+        }
+      }
+    },
+    "JsonlRecordContext": {
+      "description": "Context capturing provenance and interpretation for a streamed JSONL record.",
+      "type": "object",
+      "properties": {
+        "input_identity": {
+          "description": "Provenance identity of the analyzed input, if available.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/InputIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "interpretation": {
+          "description": "Resolved interpretation, if available.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ResolvedInterpretation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "ListedCall": {
+      "description": "One listed call.",
+      "type": "object",
+      "required": [
+        "argument_window",
+        "byte_offset",
+        "call_id",
+        "call_kind",
+        "callee",
+        "caller_proto",
+        "constant_arguments",
+        "expression",
+        "pc"
+      ],
+      "properties": {
+        "argument_window": {
+          "$ref": "#/definitions/CallArgumentWindow"
+        },
+        "byte_offset": {
+          "description": "Position of the call instruction in the file.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "call_id": {
+          "$ref": "#/definitions/StableId"
+        },
+        "call_kind": {
+          "type": "string"
+        },
+        "callee": {
+          "$ref": "#/definitions/CalleeResolution"
+        },
+        "caller_proto": {
+          "$ref": "#/definitions/ProtoPath"
+        },
+        "constant_arguments": {
+          "description": "Whether every argument is a constant.",
+          "type": "boolean"
+        },
+        "expression": {
+          "description": "A bounded description of the call. It resembles Lua but is not recovered source.",
+          "type": "string"
+        },
+        "matched": {
+          "description": "Absent when no name was requested.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CallNameMatch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pc": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "LuaString": {
+      "description": "A lossless Lua string retaining exact byte contents along with escaped display representation.",
+      "type": "object",
+      "required": [
+        "display",
+        "is_utf8",
+        "raw_bytes"
+      ],
+      "properties": {
+        "display": {
+          "description": "Escaped ASCII/UTF-8 representation suitable for human inspection.",
+          "type": "string"
+        },
+        "is_utf8": {
+          "description": "Whether the string is valid UTF-8.",
+          "type": "boolean"
+        },
+        "raw_bytes": {
+          "description": "Raw byte sequence of the string.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0.0
+          }
+        }
+      }
+    },
+    "OriginExpression": {
+      "description": "One eager, cycle-free value-expression node.",
+      "type": "object",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "value"
+          ],
+          "properties": {
+            "constant_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/StableId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "literal"
+              ]
+            },
+            "value": {
+              "$ref": "#/definitions/OriginLiteral"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "index",
+            "kind",
+            "owner"
+          ],
+          "properties": {
+            "index": {
+              "type": "integer",
+              "format": "uint8",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "parameter"
+              ]
+            },
+            "owner": {
+              "$ref": "#/definitions/ProtoPath"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "index",
+            "kind",
+            "owner"
+          ],
+          "properties": {
+            "index": {
+              "type": "integer",
+              "format": "uint8",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "upvalue"
+              ]
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "owner": {
+              "$ref": "#/definitions/ProtoPath"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "prototype"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "prototype"
+              ]
+            },
+            "prototype": {
+              "$ref": "#/definitions/ProtoPath"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "name"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "global"
+              ]
+            },
+            "name": {
+              "$ref": "#/definitions/LuaString"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "base",
+            "key",
+            "kind"
+          ],
+          "properties": {
+            "base": {
+              "$ref": "#/definitions/OriginExpression"
+            },
+            "key": {
+              "$ref": "#/definitions/OriginLiteral"
+            },
+            "key_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/StableId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "field"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "call_id",
+            "kind",
+            "result_index"
+          ],
+          "properties": {
+            "call_id": {
+              "$ref": "#/definitions/StableId"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "call-result"
+              ]
+            },
+            "result_index": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "parts"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "concat"
+              ]
+            },
+            "parts": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/OriginExpression"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "entries",
+            "kind"
+          ],
+          "properties": {
+            "entries": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/OriginExpression"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "table"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "fields",
+            "incomplete",
+            "kind"
+          ],
+          "properties": {
+            "fields": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/TableLiteralField"
+              }
+            },
+            "incomplete": {
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "table-literal"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "operand",
+            "operator"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "unary"
+              ]
+            },
+            "operand": {
+              "$ref": "#/definitions/OriginExpression"
+            },
+            "operator": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "left",
+            "operator",
+            "right"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "binary"
+              ]
+            },
+            "left": {
+              "$ref": "#/definitions/OriginExpression"
+            },
+            "operator": {
+              "type": "string"
+            },
+            "right": {
+              "$ref": "#/definitions/OriginExpression"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "options"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "alternatives"
+              ]
+            },
+            "options": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/OriginExpression"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "unknown"
+              ]
+            },
+            "reason": {
+              "$ref": "#/definitions/OriginUnknownReason"
+            }
+          }
+        }
+      ],
+      "required": [
+        "evidence"
+      ],
+      "properties": {
+        "evidence": {
+          "description": "Stable bytecode facts that establish this node.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/StableId"
+          }
+        }
+      }
+    },
+    "OriginLiteral": {
+      "description": "A lossless literal suitable for structural equality in an origin graph.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "nil"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "boolean"
+              ]
+            },
+            "value": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "raw_hex",
+            "type",
+            "value"
+          ],
+          "properties": {
+            "raw_hex": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "integer"
+              ]
+            },
+            "value": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "is_inf",
+            "is_nan",
+            "raw_hex",
+            "type"
+          ],
+          "properties": {
+            "is_inf": {
+              "type": "boolean"
+            },
+            "is_nan": {
+              "type": "boolean"
+            },
+            "raw_hex": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "float"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "string"
+              ]
+            },
+            "value": {
+              "$ref": "#/definitions/LuaString"
+            }
+          }
+        }
+      ]
+    },
+    "OriginUnknownReason": {
+      "description": "Closed reasons why the analysis cannot describe a value expression.",
+      "type": "string",
+      "enum": [
+        "missing-definition",
+        "control-flow-conflict",
+        "dynamic-key",
+        "overwritten",
+        "open-argument-window",
+        "open-result-window",
+        "vararg-value",
+        "unsupported-value",
+        "unsupported-instruction",
+        "mutable-capture",
+        "ambiguous-capture",
+        "expression-depth-limit",
+        "expression-node-limit",
+        "register-window-limit",
+        "analysis-limit",
+        "unreachable"
+      ]
+    },
+    "ProtoPath": {
+      "type": "string"
+    },
+    "ResolvedInterpretation": {
+      "description": "Resolved interpretation record capturing base dialect, vendor profile, layout, and selection evidence.",
+      "type": "object",
+      "required": [
+        "base_dialect",
+        "detection_evidence",
+        "parse_mode",
+        "profile",
+        "selection_mode"
+      ],
+      "properties": {
+        "base_dialect": {
+          "description": "Base Lua language dialect (e.g. \"lua5.1\", \"lua5.4\").",
+          "type": "string"
+        },
+        "detection_evidence": {
+          "description": "Human-readable evidence explaining why this dialect/profile was resolved.",
+          "type": "string"
+        },
+        "parse_mode": {
+          "description": "Parse mode (\"strict\" or \"permissive\").",
+          "type": "string"
+        },
+        "patch_or_oracle_version": {
+          "description": "Patch or vendor variant if applicable (e.g. \"lnum32\").",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile": {
+          "description": "Exact resolved profile identifier (e.g. \"lua5.1\", \"lua5.1-lnum32\").",
+          "type": "string"
+        },
+        "profile_version_or_hash": {
+          "description": "Specific profile version or cryptographic specification hash if known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selection_mode": {
+          "description": "How the profile was selected.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/SelectionMode"
+            }
+          ]
+        },
+        "validated_layout": {
+          "description": "Summary of validated architectural layout widths and byte order.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "SelectionMode": {
+      "description": "Selection mode for dialect and profile resolution.",
+      "oneOf": [
+        {
+          "description": "Dialect / profile was automatically detected from bytecode header.",
+          "type": "string",
+          "enum": [
+            "detected"
+          ]
+        },
+        {
+          "description": "Several known profiles share the header, and only this one passed validation.",
+          "type": "string",
+          "enum": [
+            "inferred"
+          ]
+        },
+        {
+          "description": "Dialect / profile was explicitly selected via CLI option or API.",
+          "type": "string",
+          "enum": [
+            "explicit"
+          ]
+        }
+      ]
+    },
+    "StableId": {
+      "type": "string"
+    },
+    "SymbolicPathBasis": {
+      "description": "Epistemic basis for a symbolic Lua value label.",
+      "oneOf": [
+        {
+          "description": "A path rooted in a literal global-table lookup.",
+          "type": "string",
+          "enum": [
+            "global-label"
+          ]
+        },
+        {
+          "description": "A path rooted in the result of a literal `require` call.",
+          "type": "string",
+          "enum": [
+            "module-label"
+          ]
+        }
+      ]
+    },
+    "TableLiteralField": {
+      "description": "One constant-key field in a reconstructed table literal expression.",
+      "type": "object",
+      "required": [
+        "evidence",
+        "key",
+        "value"
+      ],
+      "properties": {
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/StableId"
+          }
+        },
+        "key": {
+          "$ref": "#/definitions/OriginLiteral"
+        },
+        "key_id": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StableId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "value": {
+          "$ref": "#/definitions/OriginExpression"
+        }
+      }
+    }
+  }
+}

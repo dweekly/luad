@@ -119,8 +119,22 @@ luad disasm chunk.luac --raw --effects      # faithful listing with byte provena
 luad validate chunk.luac --strict           # structural and VM-invariant checks
 luad explain chunk.luac 'proto:0:pc:3'      # explain one field or instruction
 luad export firmware/*.lua --format jsonl   # deterministic batch export
+luad calls rootfs/ --to os.execute          # every call to a function, with its arguments
 luad diagnostics L51-REG-SPAN-001           # look up a diagnostic code
 ```
+
+`calls` answers "which commands does this firmware run?" without decompiling anything.
+Give it a folder and one or more function names:
+
+```console
+$ luad calls rootfs/ --to os.execute --to io.popen --to exec
+…/controller/lxc.luac proto:0/4:pc:61 luci.util.exec("df /tmp | awk '{if(NR==2)print $4}'")
+…/controller/nft-qos.luac proto:0/1:pc:13 io.popen("nft list chain inet nft-qos-monitor " .. param[1] .. " 2>/dev/null")
+…/luasrc/sys.luac proto:0/3:pc:3 os.execute("reboot >/dev/null 2>&1")
+```
+
+`param[1]` is the second parameter of the function making the call. The text is a
+description of the bytecode, not recovered source. `calls` only works on Lua 5.1 for now.
 
 Also available, and more experimental still: `cfg`, `callees`, `callgraph`, `callers`,
 `origins`, `xrefs`, `query` and `diff`. Their output is useful, but its format and
@@ -138,6 +152,7 @@ Not every command supports every output format:
 | `cfg`, `xrefs`, `query`, `diff` | yes | yes | yes |
 | `validate` | yes | yes | no |
 | `diagnostics` | yes | yes | no |
+| `calls` | yes | no | yes |
 | `export` | no | no | **jsonl only** |
 
 `export` is the batch interface and only writes JSONL, one record per line.

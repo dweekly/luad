@@ -3,6 +3,17 @@
 All notable changes are documented here. `luad` is a 0.x experimental tool: no dialect
 is promoted to a supported tier and no interface carries a compatibility promise yet.
 
+## Unreleased
+
+- `calls` lists every call to a function you name, such as `os.execute`, across files and
+  whole folders of Lua 5.1 bytecode. Each line shows the arguments in Lua terms, following
+  local variables, string building and the results of other calls. It says how many calls
+  have a function it couldn't name. `luad schema calls` prints the schema of its JSONL.
+- `origins`, `callers` and `export` keep the contents of a table built inside a call's
+  arguments when a later entry is itself a call, as in `f({a, g(b), c})`. They used to
+  report `unsupported-value`, or `open-argument-window` when the last entry was a call. That
+  last entry is now `open-result-window` and stands for any number of values.
+
 ## 0.5.0 — 2026-12-24
 
 - Commands no longer report success for a file they could not read correctly. Some vendor
