@@ -89,9 +89,8 @@ and 54 from two Netgear Orbi images. The files stay private.
 | Compiled, it does the same operations on the same values | 238 | 590 |
 
 The last row comes from our own checker, which ignores register numbers and copies. A file it
-doesn't count isn't always wrong. For unluac-rs, the eleven such files we read were harmless
-differences, such as a changed order of lookups. For the Java tool, six of the eight we read
-did something different.
+doesn't count isn't always wrong: many differences are harmless, such as a changed order of
+lookups. For the Java tool, six of the eight such files we read did something different.
 
 **Check what matters against the bytecode.** Every one of these files is stripped, and both
 tools make mistakes on stripped files that ordinary `luac5.1 -s` writes:
@@ -101,6 +100,8 @@ tools make mistakes on stripped files that ordinary `luac5.1 -s` writes:
   and doesn't say so. `unluac-cli --list-protos` does list them. Its source has fewer
   functions than the original in 104 of the 811 files. The checker above still counts such a
   file as the same.
+- In 13 more of the 811 files, unluac-rs 2.0.0 declares a variable but leaves out the call that
+  gives it its value, so later code uses `nil`.
 
 With variable names kept, the Java tool's source for 12 of the 13 LuCI files above compiles to
 the same instructions.
