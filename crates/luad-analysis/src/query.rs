@@ -930,29 +930,35 @@ fn expr_uses(expr: Option<&QueryExpr>, predicate: impl Fn(QueryField) -> bool + 
     }
 }
 
-/// Whether a fact that a limit left unknown can change the answer to a comparison on one of
-/// `fields`. It cannot if the comparison asks for the very value that such a fact has.
-fn limit_can_hide_matches(expr: &QueryExpr, fields: &[QueryField]) -> bool {
+/// Which facts that a limit left unknown can change the answer to a query.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LimitEffect {
+    /// None: the query asks for the calls that reached the limit on work.
+    Nothing,
+    /// All but the paths that are too long: the query asks for those, and an analysis that
+    /// stops before it finds one hides it.
+    AllButLongPaths,
+    All,
+}
+
+/// How far limits can change the answer to the comparisons on one of `fields`.
+fn limit_effect(expr: &QueryExpr, fields: &[QueryField]) -> LimitEffect {
     match expr {
-        QueryExpr::Comparison { field, op, value } => {
-            let asks_for_unknown = *op == QueryOp::Equals
-                && matches!(
-                    value.as_str(),
-                    "unresolved" | "unknown" | "path-limit" | "analysis-limit"
-                )
-                && matches!(
-                    field,
-                    QueryField::CalleeStatus
-                        | QueryField::CalleeReason
-                        | QueryField::CallReason
-                        | QueryField::OriginKind
-                );
-            fields.contains(field) && !asks_for_unknown
-        }
+        QueryExpr::Comparison { field, .. } if !fields.contains(field) => LimitEffect::Nothing,
+        QueryExpr::Comparison {
+            field: QueryField::CalleeReason | QueryField::CallReason,
+            op: QueryOp::Equals,
+            value,
+        } => match value.as_str() {
+            "analysis-limit" => LimitEffect::Nothing,
+            "path-limit" => LimitEffect::AllButLongPaths,
+            _ => LimitEffect::All,
+        },
+        QueryExpr::Comparison { .. } => LimitEffect::All,
         QueryExpr::And(left, right) | QueryExpr::Or(left, right) => {
-            limit_can_hide_matches(left, fields) || limit_can_hide_matches(right, fields)
+            limit_effect(left, fields).max(limit_effect(right, fields))
         }
-        QueryExpr::MnemonicDirect(_) => false,
+        QueryExpr::MnemonicDirect(_) => LimitEffect::Nothing,
     }
 }
 
@@ -1054,32 +1060,37 @@ pub fn execute_query_with_total(
         }
     }
 
-    let limited = |fields: &[QueryField]| {
+    let effect = |fields: &[QueryField]| {
         parsed_ast
             .as_ref()
-            .is_some_and(|ast| limit_can_hide_matches(ast, fields))
+            .map_or(LimitEffect::Nothing, |ast| limit_effect(ast, fields))
     };
     let missing_targets = call_relation_analysis
         .as_ref()
-        .filter(|_| limited(&[QueryField::CallReason, QueryField::CallTarget]))
-        .and_then(|analysis| analysis.limit_diagnostic())
+        .and_then(
+            |analysis| match effect(&[QueryField::CallReason, QueryField::CallTarget]) {
+                LimitEffect::Nothing => None,
+                LimitEffect::AllButLongPaths => analysis.work_limit_diagnostic(),
+                LimitEffect::All => analysis.limit_diagnostic(),
+            },
+        )
         .or_else(|| {
-            callee_analysis
-                .as_ref()
-                .filter(|_| {
-                    limited(&[
-                        QueryField::CalleeStatus,
-                        QueryField::CalleePath,
-                        QueryField::CalleeLookupKind,
-                        QueryField::CalleeLookupKey,
-                        QueryField::CalleeReason,
-                    ])
-                })
-                .and_then(|analysis| analysis.limit_diagnostic())
+            let analysis = callee_analysis.as_ref()?;
+            match effect(&[
+                QueryField::CalleeStatus,
+                QueryField::CalleePath,
+                QueryField::CalleeLookupKind,
+                QueryField::CalleeLookupKey,
+                QueryField::CalleeReason,
+            ]) {
+                LimitEffect::Nothing => None,
+                LimitEffect::AllButLongPaths => analysis.work_limit_diagnostic(),
+                LimitEffect::All => analysis.limit_diagnostic(),
+            }
         });
     let missing_origins = origin_analysis
         .as_ref()
-        .filter(|_| limited(&[QueryField::OriginKind]))
+        .filter(|_| effect(&[QueryField::OriginKind]) != LimitEffect::Nothing)
         .and_then(|analysis| analysis.argument_limit_diagnostic());
     let limit_diagnostics: Vec<_> = missing_targets.into_iter().chain(missing_origins).collect();
 

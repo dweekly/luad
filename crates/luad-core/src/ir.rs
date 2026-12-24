@@ -127,7 +127,7 @@ pub struct SemanticInstruction {
     pub always_transfers: bool,
     /// Confidence tier.
     pub confidence: Confidence,
-    /// Official Lua reference VM source citations (e.g. `lvm.c:1134`).
+    /// Official Lua reference VM source citations (e.g. `lua-5.4.8:src/lvm.c:OP_MOVE`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_citations: Vec<String>,
     /// Human-readable explanation summary.

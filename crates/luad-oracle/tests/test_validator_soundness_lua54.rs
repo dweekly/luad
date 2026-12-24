@@ -1,6 +1,6 @@
 //! Validator soundness and complete diagnostic test coverage for Lua 5.4 (Gate V1).
 
-use luad_core::diagnostic::{Diagnostic, Severity, Verdict};
+use luad_core::diagnostic::{Diagnostic, DiagnosticCategory, Severity, Verdict};
 use luad_core::id::{ProtoPath, StableId};
 use luad_core::limits::ParseMode;
 use luad_core::model::InstructionWord;
@@ -36,6 +36,15 @@ fn diagnostics(words: &[u32]) -> Vec<Diagnostic> {
     validate_chunk_lua54(&chunk).1
 }
 
+/// Distinct warnings, as decoding could have left them on a chunk.
+fn warnings(count: usize) -> Vec<Diagnostic> {
+    let warning = |pc| {
+        let target = StableId::instruction(ProtoPath::root(), pc);
+        Diagnostic::warning("L54-CHUNK-001", DiagnosticCategory::Structure, target, "w")
+    };
+    (0..count).map(warning).collect()
+}
+
 fn error_codes(words: &[u32]) -> Vec<String> {
     diagnostics(words)
         .into_iter()
@@ -46,11 +55,9 @@ fn error_codes(words: &[u32]) -> Vec<String> {
 
 #[test]
 fn empty_return_may_start_one_past_the_last_register_and_no_further() {
-    // Out-of-range registers are warnings on Lua 5.4, so look at every severity.
     for (a, b, reported) in [(3, 1, false), (4, 1, true), (255, 1, true), (3, 2, true)] {
         let word = RawInstruction54::encode_iabc(Opcode54::Return, a, b, 1, 0);
-        let diags = diagnostics(&[word]);
-        let found = diags.iter().any(|d| d.code == "L54-VAL-REG-001");
+        let found = error_codes(&[word]) == ["L54-VAL-REG-001"];
         assert_eq!(found, reported, "RETURN {a} {b}");
     }
 }
@@ -95,14 +102,20 @@ fn loops_and_table_sizes_must_be_possible() {
     let abc = RawInstruction54::encode_iabc;
     let abx = RawInstruction54::encode_iabx;
     let ret = abc(Opcode54::Return0, 0, 0, 0, 0);
+    // A loop needs more than the 3 registers here, which is reported apart.
+    let jumps = |words: &[u32]| {
+        let mut codes = error_codes(words);
+        codes.retain(|code| code != "L54-VAL-REG-001");
+        codes
+    };
     for op in [
         Opcode54::Forloop,
         Opcode54::Forprep,
         Opcode54::Tforprep,
         Opcode54::Tforloop,
     ] {
-        assert_eq!(error_codes(&[abx(op, 0, 9), ret]), ["L54-VAL-JUMP-001"]);
-        assert!(error_codes(&[ret, abx(op, 0, 0), ret, ret]).is_empty());
+        assert_eq!(jumps(&[abx(op, 0, 9), ret]), ["L54-VAL-JUMP-001"]);
+        assert!(jumps(&[ret, abx(op, 0, 0), ret, ret]).is_empty());
     }
     let table = |b| {
         let extension = RawInstruction54::encode_iax(Opcode54::Extraarg, 0);
@@ -471,37 +484,9 @@ fn test_strict_mode_halts_early_permissive_accumulates_all() {
 #[test]
 fn test_diagnostic_exhaustion_must_never_authorize_invalid_bytecode() {
     let mut chunk = create_valid_dummy_chunk();
-    // maxstacksize = 2, so raw.a = 10 produces L54-VAL-REG-001 (Warning)
-    chunk.main_proto.maxstacksize = 2;
-
-    // 1. Exactly 10,000 warnings followed by an invalid opcode:
-    let mut insts = Vec::with_capacity(10_001);
-    let move_op = Opcode54::Move;
-    let raw_warn = RawInstruction54::encode_iabc(move_op, 10, 0, 0, 0);
-
-    for pc in 0..10_000 {
-        insts.push(InstructionWord {
-            id: StableId::instruction(ProtoPath::root(), pc),
-            pc,
-            raw_word: raw_warn,
-            standard_opcode: None,
-            raw_hex: hex::encode(raw_warn.to_le_bytes()),
-            source: SourceLocation::new(0, &raw_warn.to_le_bytes()),
-        });
-    }
-
-    // Invalid opcode at PC 10000:
-    let bad_raw = 0xFE; // opcode 254 (invalid)
-    insts.push(InstructionWord {
-        id: StableId::instruction(ProtoPath::root(), 10_000),
-        pc: 10_000,
-        raw_word: bad_raw,
-        standard_opcode: None,
-        raw_hex: hex::encode(bad_raw.to_le_bytes()),
-        source: SourceLocation::new(0, &bad_raw.to_le_bytes()),
-    });
-
-    chunk.main_proto.instructions = insts;
+    // 1. Exactly 10,000 warnings, and then an invalid opcode:
+    chunk.diagnostics = warnings(10_000);
+    chunk.main_proto.instructions = vec![word_at((0, 0xFE))];
 
     // Validation must return Verdict::Incomplete and CORE-LIMIT-003
     let (verdict, diags) = validate_chunk_lua54(&chunk);
@@ -530,12 +515,7 @@ fn test_diagnostic_exhaustion_must_never_authorize_invalid_bytecode() {
     // Negative Control: 9,999 warnings followed by invalid opcode
     // Validation finishes before limit and catches the invalid opcode as Invalid
     let mut neg_chunk = chunk.clone();
-    neg_chunk.main_proto.instructions.remove(0); // 9,999 warnings + 1 invalid opcode
-                                                 // Re-index PCs
-    for (i, inst) in neg_chunk.main_proto.instructions.iter_mut().enumerate() {
-        inst.pc = i;
-        inst.id = StableId::instruction(ProtoPath::root(), i);
-    }
+    neg_chunk.diagnostics = warnings(9_999);
 
     let (neg_verdict, neg_diags) = validate_chunk_lua54(&neg_chunk);
     assert_eq!(
@@ -556,36 +536,14 @@ fn test_diagnostic_exhaustion_must_never_authorize_invalid_bytecode() {
 #[test]
 fn test_diagnostic_truncation_preserves_error_and_rejects() {
     let mut chunk = create_valid_dummy_chunk();
-    chunk.main_proto.maxstacksize = 2;
     chunk.main_proto.constants = vec![]; // 0 constants
 
-    // 9,999 warning-producing instructions (R(10) >= maxstacksize 2)
-    let mut insts = Vec::with_capacity(10_000);
-    let raw_warn = RawInstruction54::encode_iabc(Opcode54::Move, 10, 0, 0, 0);
-
-    for pc in 0..9_999 {
-        insts.push(InstructionWord {
-            id: StableId::instruction(ProtoPath::root(), pc),
-            pc,
-            raw_word: raw_warn,
-            standard_opcode: None,
-            raw_hex: hex::encode(raw_warn.to_le_bytes()),
-            source: SourceLocation::new(0, &raw_warn.to_le_bytes()),
-        });
-    }
-
-    // 10,000th instruction produces BOTH a warning (R(10) >= 2) AND an error (LOADK K(999) with 0 constants)
-    let raw_both = RawInstruction54::encode_iabx(Opcode54::Loadk, 10, 999);
-    insts.push(InstructionWord {
-        id: StableId::instruction(ProtoPath::root(), 9_999),
-        pc: 9_999,
-        raw_word: raw_both,
-        standard_opcode: None,
-        raw_hex: hex::encode(raw_both.to_le_bytes()),
-        source: SourceLocation::new(0, &raw_both.to_le_bytes()),
-    });
-
-    chunk.main_proto.instructions = insts;
+    // 9,999 warnings, and then a LOADK whose register and constant are both missing, so the
+    // second of its errors is one more than the limit.
+    chunk.diagnostics = warnings(9_999);
+    chunk.main_proto.maxstacksize = 2;
+    let load = RawInstruction54::encode_iabx(Opcode54::Loadk, 10, 999);
+    chunk.main_proto.instructions = vec![word_at((0, load))];
 
     let (verdict, diags) = validate_chunk_lua54(&chunk);
 
@@ -593,7 +551,7 @@ fn test_diagnostic_truncation_preserves_error_and_rejects() {
     assert_eq!(
         verdict,
         Verdict::Invalid,
-        "Chunk with 9,999 warnings and 1 invalid-constant error must be Invalid, not ValidForAnalysis"
+        "Chunk with 9,999 warnings and an invalid-constant error must be Invalid, not ValidForAnalysis"
     );
 
     // The error L54-VAL-CONST-001 must NOT be discarded by diagnostic truncation!
