@@ -1,6 +1,7 @@
 //! Bounded symbolic callee analysis over the normalized instruction and CFG facts.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::mem::size_of;
 use std::sync::Arc;
 
 use luad_core::{
@@ -14,6 +15,34 @@ use crate::ControlFlowGraph;
 
 const MAX_PATH_SEGMENTS: usize = 32;
 const MAX_TRANSFER_STEPS: usize = 1_000_000;
+/// Most register values kept for one function: one per register at the start of every block.
+const MAX_STATE_SLOTS: usize = 4_000_000;
+
+/// Most work spent building the register values of one function, in nodes and evidence IDs.
+///
+/// A value repeats the evidence of the value it came from, so code that keeps passing one
+/// value along costs the square of its length in time and memory.
+const MAX_VALUE_WORK: usize = 4_000_000;
+
+/// What the register values of one function have cost so far.
+#[derive(Default)]
+pub(crate) struct ValueWork(usize);
+
+impl ValueWork {
+    pub(crate) fn charge(&mut self, cost: usize) {
+        self.0 = self.0.saturating_add(cost);
+    }
+
+    pub(crate) fn exceeded(&self) -> bool {
+        self.0 > MAX_VALUE_WORK
+    }
+}
+
+/// Whether keeping the registers at every block boundary would take too much memory. Such a
+/// function reports `analysis-limit` instead.
+pub(crate) fn exceeds_state_slots(cfg: &ControlFlowGraph, frame_size: usize) -> bool {
+    cfg.blocks.len().saturating_mul(frame_size) > MAX_STATE_SLOTS
+}
 
 /// Which physical opcode selected the callee value.
 #[derive(
@@ -190,8 +219,30 @@ struct KnownValue {
 #[derive(Debug, Clone, PartialEq)]
 enum FlowValue {
     Bottom,
+    /// Shared, because most values cross most instructions and blocks unchanged.
+    Known(Arc<KnownValue>),
+    Unknown(CalleeUnresolvedReason),
+}
+
+/// A `FlowValue` whose contents can be taken apart.
+enum UnsharedValue {
+    Bottom,
     Known(KnownValue),
     Unknown(CalleeUnresolvedReason),
+}
+
+impl FlowValue {
+    fn known(value: KnownValue) -> Self {
+        Self::Known(Arc::new(value))
+    }
+
+    fn into_unshared(self) -> UnsharedValue {
+        match self {
+            Self::Bottom => UnsharedValue::Bottom,
+            Self::Known(value) => UnsharedValue::Known(Arc::unwrap_or_clone(value)),
+            Self::Unknown(reason) => UnsharedValue::Unknown(reason),
+        }
+    }
 }
 
 type RegisterState = Vec<FlowValue>;
@@ -236,6 +287,12 @@ fn run_dataflow(
     captures: &CaptureEnvironment,
 ) -> DataflowResult {
     let frame_size = maxstacksize as usize;
+    if exceeds_state_slots(cfg, frame_size) {
+        return DataflowResult {
+            in_states: vec![vec![]; cfg.blocks.len()],
+            exhausted: true,
+        };
+    }
     let unknown_entry =
         vec![FlowValue::Unknown(CalleeUnresolvedReason::MissingDefinition); frame_size];
     let bottom = vec![FlowValue::Bottom; frame_size];
@@ -249,6 +306,7 @@ fn run_dataflow(
     let mut queued: BTreeSet<usize> = worklist.iter().copied().collect();
     let mut steps = 0usize;
     let mut exhausted = false;
+    let mut work = ValueWork::default();
 
     while let Some(block_idx) = worklist.pop_front() {
         queued.remove(&block_idx);
@@ -263,6 +321,7 @@ fn run_dataflow(
             meet_predecessors(block, &out_states, frame_size)
         };
         if !register_states_equal(&incoming, &in_states[block_idx]) {
+            work.charge(incoming.iter().map(value_cost).sum());
             in_states[block_idx] = incoming.clone();
         }
 
@@ -275,6 +334,15 @@ fn run_dataflow(
             }
             if let Some(inst) = instructions.get(pc) {
                 transfer(inst, &mut state, captures, frame_size);
+                if let Some(value) =
+                    register_operand(inst, 0).and_then(|index| state.get(usize::from(index)))
+                {
+                    work.charge(value_cost(value));
+                }
+            }
+            if work.exceeded() {
+                exhausted = true;
+                break;
             }
         }
         if exhausted {
@@ -294,6 +362,24 @@ fn run_dataflow(
     DataflowResult {
         in_states,
         exhausted,
+    }
+}
+
+/// What building this value cost, or nothing if it is an existing value passed along.
+fn value_cost(value: &FlowValue) -> usize {
+    match value {
+        FlowValue::Known(known) if Arc::strong_count(known) == 1 => {
+            let own_text: usize = match &known.kind {
+                ValueKind::SymbolicPath { segments, .. } => segments
+                    .iter()
+                    .filter(|segment| Arc::strong_count(segment) == 1)
+                    .map(|segment| segment.len())
+                    .sum(),
+                _ => 0,
+            };
+            1 + known.evidence.len() + own_text / size_of::<StableId>()
+        }
+        _ => 0,
     }
 }
 
@@ -448,7 +534,9 @@ fn flow_values_equal_for_state(left: &FlowValue, right: &FlowValue) -> bool {
         (FlowValue::Bottom, FlowValue::Bottom) => true,
         (FlowValue::Unknown(left), FlowValue::Unknown(right)) => left == right,
         (FlowValue::Known(left), FlowValue::Known(right)) => {
-            left.evidence == right.evidence && value_kinds_equal_for_state(&left.kind, &right.kind)
+            Arc::ptr_eq(left, right)
+                || left.evidence == right.evidence
+                    && value_kinds_equal_for_state(&left.kind, &right.kind)
         }
         _ => false,
     }
@@ -494,10 +582,14 @@ fn values_join(left: &ValueKind, right: &ValueKind) -> bool {
 fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
     match (left, right) {
         (FlowValue::Bottom, value) | (value, FlowValue::Bottom) => value.clone(),
+        (FlowValue::Known(a), FlowValue::Known(b)) if Arc::ptr_eq(a, b) => left.clone(),
         (FlowValue::Known(a), FlowValue::Known(b)) if values_join(&a.kind, &b.kind) => {
+            if b.evidence.is_subset(&a.evidence) {
+                return left.clone();
+            }
             let mut evidence = a.evidence.clone();
             evidence.extend(b.evidence.iter().cloned());
-            FlowValue::Known(KnownValue {
+            FlowValue::known(KnownValue {
                 kind: a.kind.clone(),
                 evidence,
             })
@@ -615,7 +707,7 @@ fn transfer_table_lookup(
     } else {
         CalleeLookupKind::Gettable
     };
-    let receiver = get_register(before, source);
+    let receiver = get_register(before, source).into_unshared();
     let str_segment = match &key_val {
         luad_core::model::ConstantValue::ShortString(s)
         | luad_core::model::ConstantValue::LongString(s) => Some(s.display.clone()),
@@ -623,7 +715,7 @@ fn transfer_table_lookup(
     };
     match (receiver, str_segment) {
         (
-            FlowValue::Known(KnownValue {
+            UnsharedValue::Known(KnownValue {
                 kind:
                     ValueKind::SymbolicPath {
                         basis,
@@ -645,7 +737,7 @@ fn transfer_table_lookup(
                 set_register(
                     state,
                     dest,
-                    FlowValue::Known(KnownValue {
+                    FlowValue::known(KnownValue {
                         kind: ValueKind::SymbolicPath { basis, segments },
                         evidence,
                     }),
@@ -656,7 +748,7 @@ fn transfer_table_lookup(
             set_register(
                 state,
                 dest,
-                FlowValue::Known(KnownValue {
+                FlowValue::known(KnownValue {
                     kind: ValueKind::LookupLabel {
                         lookup_kind,
                         key: key_val,
@@ -687,8 +779,8 @@ fn transfer_require(
         .collect();
     let exact_shape = matches!(counts.as_slice(), [(2, false), (2, false)]);
     let is_require = matches!(
-        get_register(before, base),
-        FlowValue::Known(KnownValue {
+        get_register(before, base).into_unshared(),
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::SymbolicPath {
                 basis: SymbolicPathBasis::GlobalLabel,
                 segments,
@@ -698,15 +790,21 @@ fn transfer_require(
     );
     let argument = get_register(before, base.saturating_add(1));
     if exact_shape && is_require {
-        if let FlowValue::Known(KnownValue {
+        if let UnsharedValue::Known(KnownValue {
             kind: ValueKind::LiteralString(module),
             mut evidence,
-        }) = argument
+        }) = argument.into_unshared()
         {
             let segments: Vec<_> = module
                 .split('.')
                 .filter(|segment| !segment.is_empty())
-                .map(Arc::from)
+                .map(|segment| {
+                    if segment.len() == module.len() {
+                        Arc::clone(&module)
+                    } else {
+                        Arc::from(segment)
+                    }
+                })
                 .collect();
             if segments.is_empty() || segments.len() > MAX_PATH_SEGMENTS {
                 set_register(
@@ -716,13 +814,13 @@ fn transfer_require(
                 );
             } else {
                 if let FlowValue::Known(callee) = get_register(before, base) {
-                    evidence.extend(callee.evidence);
+                    evidence.extend(callee.evidence.iter().cloned());
                 }
                 evidence.insert(inst.id.clone());
                 set_register(
                     state,
                     base,
-                    FlowValue::Known(KnownValue {
+                    FlowValue::known(KnownValue {
                         kind: ValueKind::SymbolicPath {
                             basis: SymbolicPathBasis::ModuleLabel,
                             segments,
@@ -916,8 +1014,8 @@ fn fact_from_state(
     state: &[FlowValue],
 ) -> CalleeFact {
     let register = register_operand(inst, 0).unwrap_or(0);
-    let resolution = match get_register(state, register) {
-        FlowValue::Known(KnownValue {
+    let resolution = match get_register(state, register).into_unshared() {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::LookupLabel { lookup_kind, key },
             evidence,
         }) => CalleeResolution::LookupLabel {
@@ -925,7 +1023,7 @@ fn fact_from_state(
             key,
             evidence: evidence.into_iter().collect(),
         },
-        FlowValue::Known(KnownValue {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::SymbolicPath { basis, segments },
             evidence,
         }) => CalleeResolution::ResolvedPath {
@@ -933,20 +1031,20 @@ fn fact_from_state(
             segments,
             evidence: evidence.into_iter().collect(),
         },
-        FlowValue::Known(KnownValue {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::Closure(prototype),
             evidence,
         }) => CalleeResolution::ResolvedPrototype {
             prototype,
             evidence: evidence.into_iter().collect(),
         },
-        FlowValue::Known(KnownValue {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::NonClosure | ValueKind::LiteralString(_),
             ..
         }) => CalleeResolution::Unresolved {
             reason: CalleeUnresolvedReason::UnsupportedValue,
         },
-        FlowValue::Unknown(reason) => CalleeResolution::Unresolved { reason },
+        UnsharedValue::Unknown(reason) => CalleeResolution::Unresolved { reason },
         _ => CalleeResolution::Unresolved {
             reason: CalleeUnresolvedReason::MissingDefinition,
         },
@@ -1034,7 +1132,7 @@ fn flow_from_capture(value: &CaptureValue) -> FlowValue {
             lookup_kind,
             key,
             evidence,
-        } => FlowValue::Known(KnownValue {
+        } => FlowValue::known(KnownValue {
             kind: ValueKind::LookupLabel {
                 lookup_kind: *lookup_kind,
                 key: key.clone(),
@@ -1045,21 +1143,21 @@ fn flow_from_capture(value: &CaptureValue) -> FlowValue {
             basis,
             segments,
             evidence,
-        } => FlowValue::Known(KnownValue {
+        } => FlowValue::known(KnownValue {
             kind: ValueKind::SymbolicPath {
                 basis: *basis,
                 segments: segments.clone(),
             },
             evidence: evidence.iter().cloned().collect(),
         }),
-        CaptureValue::LiteralString { value, evidence } => FlowValue::Known(KnownValue {
+        CaptureValue::LiteralString { value, evidence } => FlowValue::known(KnownValue {
             kind: ValueKind::LiteralString(value.clone()),
             evidence: evidence.iter().cloned().collect(),
         }),
         CaptureValue::Closure {
             prototype,
             evidence,
-        } => FlowValue::Known(KnownValue {
+        } => FlowValue::known(KnownValue {
             kind: ValueKind::Closure(prototype.clone()),
             evidence: evidence.iter().cloned().collect(),
         }),
@@ -1070,7 +1168,7 @@ fn flow_from_capture(value: &CaptureValue) -> FlowValue {
 fn add_evidence(value: FlowValue, evidence: &StableId) -> FlowValue {
     match value {
         FlowValue::Known(mut known) => {
-            known.evidence.insert(evidence.clone());
+            Arc::make_mut(&mut known).evidence.insert(evidence.clone());
             FlowValue::Known(known)
         }
         other => other,
@@ -1101,7 +1199,7 @@ fn set_known(
     set_register(
         state,
         index,
-        FlowValue::Known(KnownValue {
+        FlowValue::known(KnownValue {
             kind,
             evidence: evidence.into_iter().collect(),
         }),
@@ -1388,10 +1486,11 @@ fn initialization_store_value(value: FlowValue, store: &SemanticInstruction) -> 
     // non-closure. A final opaque assignment must not prove export absence.
     if matches!(
         &value,
-        FlowValue::Known(KnownValue {
-            kind: ValueKind::LookupLabel { .. } | ValueKind::SymbolicPath { .. },
-            ..
-        })
+        FlowValue::Known(known)
+            if matches!(
+                known.kind,
+                ValueKind::LookupLabel { .. } | ValueKind::SymbolicPath { .. }
+            )
     ) {
         return GlobalStoreValue::Unknown {
             reason: CalleeUnresolvedReason::UnsupportedValue,
@@ -1401,8 +1500,8 @@ fn initialization_store_value(value: FlowValue, store: &SemanticInstruction) -> 
 }
 
 fn global_store_value(value: FlowValue, store: &SemanticInstruction) -> GlobalStoreValue {
-    match value {
-        FlowValue::Known(KnownValue {
+    match value.into_unshared() {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::Closure(prototype),
             mut evidence,
         }) => {
@@ -1412,14 +1511,14 @@ fn global_store_value(value: FlowValue, store: &SemanticInstruction) -> GlobalSt
                 evidence: evidence.into_iter().collect(),
             }
         }
-        FlowValue::Known(KnownValue { mut evidence, .. }) => {
+        UnsharedValue::Known(KnownValue { mut evidence, .. }) => {
             evidence.insert(store.id.clone());
             GlobalStoreValue::NonClosure {
                 evidence: evidence.into_iter().collect(),
             }
         }
-        FlowValue::Unknown(reason) => GlobalStoreValue::Unknown { reason },
-        FlowValue::Bottom => GlobalStoreValue::Unknown {
+        UnsharedValue::Unknown(reason) => GlobalStoreValue::Unknown { reason },
+        UnsharedValue::Bottom => GlobalStoreValue::Unknown {
             reason: CalleeUnresolvedReason::MissingDefinition,
         },
     }
@@ -1641,8 +1740,8 @@ fn capture_from_descriptor(
 }
 
 fn capture_from_flow(value: FlowValue) -> CaptureValue {
-    match value {
-        FlowValue::Known(KnownValue {
+    match value.into_unshared() {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::LookupLabel { lookup_kind, key },
             evidence,
         }) => CaptureValue::LookupLabel {
@@ -1650,7 +1749,7 @@ fn capture_from_flow(value: FlowValue) -> CaptureValue {
             key,
             evidence: evidence.into_iter().collect(),
         },
-        FlowValue::Known(KnownValue {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::SymbolicPath { basis, segments },
             evidence,
         }) => CaptureValue::SymbolicPath {
@@ -1658,28 +1757,28 @@ fn capture_from_flow(value: FlowValue) -> CaptureValue {
             segments,
             evidence: evidence.into_iter().collect(),
         },
-        FlowValue::Known(KnownValue {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::LiteralString(value),
             evidence,
         }) => CaptureValue::LiteralString {
             value,
             evidence: evidence.into_iter().collect(),
         },
-        FlowValue::Known(KnownValue {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::Closure(prototype),
             evidence,
         }) => CaptureValue::Closure {
             prototype,
             evidence: evidence.into_iter().collect(),
         },
-        FlowValue::Known(KnownValue {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::NonClosure,
             ..
         }) => CaptureValue::Unknown {
             reason: CalleeUnresolvedReason::UnsupportedValue,
         },
-        FlowValue::Unknown(reason) => CaptureValue::Unknown { reason },
-        FlowValue::Bottom => CaptureValue::Unknown {
+        UnsharedValue::Unknown(reason) => CaptureValue::Unknown { reason },
+        UnsharedValue::Bottom => CaptureValue::Unknown {
             reason: CalleeUnresolvedReason::MissingDefinition,
         },
     }
@@ -1878,14 +1977,14 @@ mod tests {
     #[test]
     fn path_basis_participates_in_equality() {
         let evidence = BTreeSet::new();
-        let global = FlowValue::Known(KnownValue {
+        let global = FlowValue::known(KnownValue {
             kind: ValueKind::SymbolicPath {
                 basis: SymbolicPathBasis::GlobalLabel,
                 segments: vec!["luci".into()],
             },
             evidence: evidence.clone(),
         });
-        let module = FlowValue::Known(KnownValue {
+        let module = FlowValue::known(KnownValue {
             kind: ValueKind::SymbolicPath {
                 basis: SymbolicPathBasis::ModuleLabel,
                 segments: vec!["luci".into()],
@@ -1901,13 +2000,13 @@ mod tests {
     #[test]
     fn equal_join_unions_evidence_deterministically() {
         let kind = ValueKind::LiteralString("x".into());
-        let left = FlowValue::Known(KnownValue {
+        let left = FlowValue::known(KnownValue {
             kind: kind.clone(),
             evidence: [StableId::instruction(ProtoPath::root(), 9)]
                 .into_iter()
                 .collect(),
         });
-        let right = FlowValue::Known(KnownValue {
+        let right = FlowValue::known(KnownValue {
             kind,
             evidence: [StableId::instruction(ProtoPath::root(), 2)]
                 .into_iter()
@@ -1917,7 +2016,7 @@ mod tests {
             panic!("equal values must survive the join")
         };
         assert_eq!(
-            joined.evidence.into_iter().collect::<Vec<_>>(),
+            joined.evidence.iter().cloned().collect::<Vec<_>>(),
             vec![
                 StableId::instruction(ProtoPath::root(), 2),
                 StableId::instruction(ProtoPath::root(), 9)
@@ -1943,7 +2042,7 @@ mod tests {
         let key = luad_core::model::ConstantValue::ShortString(
             luad_core::model::LuaString::from_bytes(b"execute"),
         );
-        let left = FlowValue::Known(KnownValue {
+        let left = FlowValue::known(KnownValue {
             kind: ValueKind::LookupLabel {
                 lookup_kind: CalleeLookupKind::Gettable,
                 key: key.clone(),
@@ -1952,7 +2051,7 @@ mod tests {
                 .into_iter()
                 .collect(),
         });
-        let right = FlowValue::Known(KnownValue {
+        let right = FlowValue::known(KnownValue {
             kind: ValueKind::LookupLabel {
                 lookup_kind: CalleeLookupKind::Gettable,
                 key,
@@ -1965,7 +2064,7 @@ mod tests {
             panic!("equal lookup labels must survive join");
         };
         assert_eq!(
-            joined.evidence.into_iter().collect::<Vec<_>>(),
+            joined.evidence.iter().cloned().collect::<Vec<_>>(),
             vec![
                 StableId::instruction(ProtoPath::root(), 2),
                 StableId::instruction(ProtoPath::root(), 4)

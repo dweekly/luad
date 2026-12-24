@@ -10,10 +10,15 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-const ADDRESS_SPACE_KIB: u32 = 96 * 1024;
+const SMALL_KIB: u32 = 96 * 1024;
+/// For the shapes whose analysis stops at a fixed budget instead of following the input.
+const BUDGET_KIB: u32 = 384 * 1024;
 
+const OP_MOVE: u32 = 0;
 const OP_LOADK: u32 = 1;
+const OP_GETGLOBAL: u32 = 5;
 const OP_JMP: u32 = 22;
+const OP_CALL: u32 = 28;
 const OP_RETURN: u32 = 30;
 const OP_CLOSURE: u32 = 36;
 
@@ -40,8 +45,18 @@ fn string_constant(bytes: &[u8]) -> Vec<u8> {
 
 /// A stripped Lua 5.1 function in the little-endian 64-bit layout.
 fn function(is_main: bool, code: &[u32], constants: &[Vec<u8>], children: &[Vec<u8>]) -> Vec<u8> {
+    function_with_registers(2, is_main, code, constants, children)
+}
+
+fn function_with_registers(
+    registers: u8,
+    is_main: bool,
+    code: &[u32],
+    constants: &[Vec<u8>],
+    children: &[Vec<u8>],
+) -> Vec<u8> {
     let mut out = vec![0; 8 + 4 + 4];
-    out.extend([0, 0, if is_main { 2 } else { 0 }, 2]);
+    out.extend([0, 0, if is_main { 2 } else { 0 }, registers]);
     out.extend((code.len() as u32).to_le_bytes());
     out.extend(code.iter().flat_map(|word| word.to_le_bytes()));
     out.extend((constants.len() as u32).to_le_bytes());
@@ -112,10 +127,27 @@ fn many_blocks() -> Vec<u8> {
     ))
 }
 
-fn run_limited(file: &Path, args: &[&str]) -> (Option<i32>, String) {
+/// One value copied over itself once in each of 10,000 blocks, so its history keeps growing.
+fn long_copies() -> Vec<u8> {
+    let mut code = vec![i_abx(OP_GETGLOBAL, 0, 0)];
+    for _ in 0..10_000 {
+        code.extend([i_abc(OP_MOVE, 0, 0, 0), i_abx(OP_JMP, 0, 131_071)]);
+    }
+    code.push(i_abc(OP_CALL, 0, 1, 1));
+    let constants = [string_constant(b"print")];
+    chunk(function(true, &with_return(code), &constants, &[]))
+}
+
+/// 12,000 calls of 239 arguments each.
+fn many_arguments() -> Vec<u8> {
+    let code = with_return(vec![i_abc(OP_CALL, 0, 240, 1); 12_000]);
+    chunk(function_with_registers(250, true, &code, &[], &[]))
+}
+
+fn run_limited(file: &Path, args: &[&str], limit_kib: u32) -> (Option<i32>, String) {
     let output = Command::new("sh")
         .arg("-c")
-        .arg(format!("ulimit -v {ADDRESS_SPACE_KIB} && exec \"$@\""))
+        .arg(format!("ulimit -v {limit_kib} && exec \"$@\""))
         .arg("sh")
         .arg(luad_oracle::luad_binary_path())
         .args(args)
@@ -130,7 +162,13 @@ fn run_limited(file: &Path, args: &[&str]) -> (Option<i32>, String) {
     )
 }
 
-fn assert_commands(name: &str, bytes: &[u8], expected_code: i32, commands: &[&[&str]]) {
+fn assert_commands(
+    name: &str,
+    bytes: &[u8],
+    limit_kib: u32,
+    expected_code: i32,
+    commands: &[&[&str]],
+) {
     assert!(bytes.len() < 100_000, "{name} must stay a small file");
     let dir = tempfile::tempdir().expect("temporary directory");
     let file = dir.path().join(name);
@@ -139,11 +177,11 @@ fn assert_commands(name: &str, bytes: &[u8], expected_code: i32, commands: &[&[&
         for args in commands {
             let file = &file;
             scope.spawn(move || {
-                let (code, stderr) = run_limited(file, args);
+                let (code, stderr) = run_limited(file, args, limit_kib);
                 assert_eq!(
                     code,
                     Some(expected_code),
-                    "{name}: luad {args:?} under {ADDRESS_SPACE_KIB} KiB: {stderr}"
+                    "{name}: luad {args:?} under {limit_kib} KiB: {stderr}"
                 );
             });
         }
@@ -155,6 +193,7 @@ fn test_one_constant_used_many_times_is_not_copied_per_use() {
     assert_commands(
         "shared-constant.luac",
         &shared_constant(),
+        SMALL_KIB,
         0,
         &[
             &["disasm"],
@@ -174,6 +213,7 @@ fn test_nested_damage_is_not_copied_per_enclosing_function() {
     assert_commands(
         "nested-damage.luac",
         &nested_damage(),
+        SMALL_KIB,
         1,
         &[
             &["disasm"],
@@ -189,6 +229,7 @@ fn test_nested_code_is_not_copied_per_enclosing_function() {
     assert_commands(
         "nested-code.luac",
         &nested_code(),
+        SMALL_KIB,
         0,
         &[&["inspect", "-f", "json"], &["inspect", "-f", "jsonl"]],
     );
@@ -199,6 +240,7 @@ fn test_block_analysis_does_not_need_memory_per_pair_of_blocks() {
     assert_commands(
         "many-blocks.luac",
         &many_blocks(),
+        SMALL_KIB,
         0,
         &[
             &["cfg", "-f", "json"],
@@ -207,5 +249,28 @@ fn test_block_analysis_does_not_need_memory_per_pair_of_blocks() {
             &["origins", "-f", "json"],
             &["xrefs", "-f", "json", "--to-string", "x"],
         ],
+    );
+}
+
+#[test]
+fn test_growing_history_of_a_value_stops_at_a_budget() {
+    let commands: [&[&str]; 4] = [
+        &["callees", "-f", "json"],
+        &["callgraph", "-f", "json"],
+        &["origins", "-f", "json"],
+        &["export"],
+    ];
+    assert_commands("long-copies.luac", &long_copies(), BUDGET_KIB, 0, &commands);
+}
+
+#[test]
+fn test_call_arguments_stop_at_a_budget() {
+    let commands: [&[&str]; 2] = [&["callees", "-f", "json"], &["origins", "-f", "json"]];
+    assert_commands(
+        "many-arguments.luac",
+        &many_arguments(),
+        BUDGET_KIB,
+        0,
+        &commands,
     );
 }
