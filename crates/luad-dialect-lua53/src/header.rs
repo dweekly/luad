@@ -120,6 +120,11 @@ pub(crate) fn parse_header_with(
     let luac_data = hex::encode(luac_data_bytes);
 
     // 5. sizeof(int)
+    let sizes = &reader.remaining_bytes()[..reader.remaining_bytes().len().min(12)];
+    let size_count = sizes.windows(8).position(|bytes| {
+        let test = 0x5678_u64;
+        bytes == test.to_le_bytes() || bytes == test.to_be_bytes()
+    });
     let sizeof_int = reader.read_u8()?;
     if sizeof_int != 4 {
         let diag = Diagnostic::error(
@@ -156,11 +161,16 @@ pub(crate) fn parse_header_with(
     // 7. sizeof(Instruction)
     let instruction_size = reader.read_u8()?;
     if instruction_size != 4 {
+        let message = match size_count {
+            // Some games' builds leave sizes out. xLua's LUAC_COMPATIBLE_FORMAT has no size_t.
+            Some(count) => format!("The header has {count} size bytes, where Lua 5.3 writes 5"),
+            None => format!("Unsupported Instruction size: expected 4, found {instruction_size}"),
+        };
         let diag = Diagnostic::error(
             "L53-HEADER-007",
             DiagnosticCategory::Structure,
             StableId::Chunk,
-            format!("Unsupported Instruction size: expected 4, found {instruction_size}"),
+            message,
         )
         .with_source(SourceLocation::new(
             reader.position() - 1,

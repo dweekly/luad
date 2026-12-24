@@ -40,6 +40,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - `xrefs` links a closure to the local variable that it captures. It used the variable's register
   as its position in the debug data, which is wrong once a register has been reused: in
   `do local a = 1 end local b = 2 return function() return b end`, it named `a`.
+- luad says so when a Lua 5.3 header leaves out some of its size bytes, as in files from a few
+  games. It gave a misleading message about the instruction size.
 
 ## 0.6.0 — 2026-12-24
 
