@@ -386,8 +386,13 @@ pub fn compare_proto_three_way(
                 IndependentOpcode54::Forloop | IndependentOpcode54::Tforloop => {
                     Some((pc as i32 + 1 - indep_inst.bx as i32) as usize)
                 }
-                IndependentOpcode54::Forprep | IndependentOpcode54::Tforprep => {
+                // OP_FORPREP skips one past Bx, over the OP_FORLOOP; OP_TFORPREP lands on
+                // the OP_TFORCALL itself.
+                IndependentOpcode54::Forprep => {
                     Some((pc as i32 + 1 + indep_inst.bx as i32 + 1) as usize)
+                }
+                IndependentOpcode54::Tforprep => {
+                    Some((pc as i32 + 1 + indep_inst.bx as i32) as usize)
                 }
                 _ => None,
             };
@@ -409,6 +414,24 @@ pub fn compare_proto_three_way(
                         });
                     }
                 }
+            }
+        }
+
+        // The official listing states its own target, so a formula error shared by the
+        // independent decoder and the disassembler is still caught here.
+        if let Some(listed_target) = luac_inst.jump_target {
+            if prod_inst.jump_target != Some(listed_target) {
+                return Err(match prod_inst.jump_target {
+                    Some(actual_target) => DisasmComparisonError::JumpTargetMismatch {
+                        pc,
+                        expected_target: listed_target,
+                        actual_target,
+                    },
+                    None => DisasmComparisonError::MissingJumpTarget {
+                        pc,
+                        expected_target: listed_target,
+                    },
+                });
             }
         }
 

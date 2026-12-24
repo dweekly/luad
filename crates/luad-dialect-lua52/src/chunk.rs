@@ -3,6 +3,7 @@
 use sha2::{Digest, Sha256};
 
 use luad_core::diagnostic::{Diagnostic, DiagnosticCategory, Verdict};
+use luad_core::dialect::SelectionMode;
 use luad_core::id::{ProtoPath, StableId};
 use luad_core::model::{
     AbsLineInfo, Chunk, Constant, ConstantValue, InstructionWord, LocalVar, LuaString, Prototype,
@@ -22,7 +23,14 @@ pub fn decode_chunk_lua52(reader: &mut SafeReader) -> Result<Chunk, Diagnostic> 
 
     let header = parse_header_lua52(reader)?;
 
-    let main_proto = load_proto_52(reader, &ProtoPath::root(), None, header.sizeof_sizet)?;
+    let mut tags = ConstantTags::default();
+    let main_proto = load_proto_52(
+        reader,
+        &ProtoPath::root(),
+        None,
+        header.sizeof_sizet,
+        &mut tags,
+    )?;
 
     // Check for trailing unparsed bytes
     let trailing_bytes = if reader.has_remaining() {
@@ -58,21 +66,31 @@ pub fn decode_chunk_lua52(reader: &mut SafeReader) -> Result<Chunk, Diagnostic> 
         Verdict::ValidForParser
     };
 
+    let (selection_mode, tag_evidence) = match tags {
+        ConstantTags::OpenTx => (
+            SelectionMode::Inferred,
+            "; constants carry OpenTX's type numbers, which stock Lua never writes",
+        ),
+        _ => (SelectionMode::Detected, ""),
+    };
     let interpretation = luad_core::dialect::ResolvedInterpretation {
         base_dialect: "lua5.2".to_string(),
         patch_or_oracle_version: Some("5.2.4".to_string()),
         profile: "lua5.2".to_string(),
         profile_version_or_hash: None,
         validated_layout: Some(format!(
-            "int=4,sizet={},inst=4,num=8,endian=1,integral_flag=0",
-            header.sizeof_sizet
+            "int=4,sizet={},inst=4,num=8,endian=1,integral_flag=0{}",
+            header.sizeof_sizet,
+            tags.layout_note()
         )),
         parse_mode: match reader.mode() {
             luad_core::limits::ParseMode::Strict => "strict".to_string(),
             luad_core::limits::ParseMode::Permissive => "permissive".to_string(),
         },
-        selection_mode: luad_core::dialect::SelectionMode::Detected,
-        detection_evidence: "Lua 5.2 signature matched (0x1bLua, version 0x52)".to_string(),
+        selection_mode,
+        detection_evidence: format!(
+            "Lua 5.2 signature matched (0x1bLua, version 0x52){tag_evidence}"
+        ),
     };
 
     let mut chunk = Chunk {
@@ -93,6 +111,55 @@ pub fn decode_chunk_lua52(reader: &mut SafeReader) -> Result<Chunk, Diagnostic> 
 
     Ok(chunk)
 }
+
+/// Which type numbers a chunk's number and string constants carry.
+///
+/// OpenTX inserts two types into `lua.h`, which moves `LUA_TNUMBER`
+/// from 3 to 5 and `LUA_TSTRING` from 4 to 6. The header is the same either way. Stock Lua
+/// never writes a constant tagged 5 or 6, so the first number or string decides, and a
+/// chunk that mixes the two numberings is refused.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ConstantTags {
+    #[default]
+    Undecided,
+    Stock,
+    OpenTx,
+}
+
+impl ConstantTags {
+    fn is_number(&mut self, tag: u8) -> bool {
+        self.matches(tag, 3, 5)
+    }
+
+    fn is_string(&mut self, tag: u8) -> bool {
+        self.matches(tag, 4, 6)
+    }
+
+    fn matches(&mut self, tag: u8, stock: u8, opentx: u8) -> bool {
+        if *self == Self::Undecided {
+            if tag == stock {
+                *self = Self::Stock;
+            } else if tag == opentx {
+                *self = Self::OpenTx;
+            }
+        }
+        match self {
+            Self::Undecided => false,
+            Self::Stock => tag == stock,
+            Self::OpenTx => tag == opentx,
+        }
+    }
+
+    fn layout_note(self) -> &'static str {
+        match self {
+            Self::OpenTx => ",number_tag=5,string_tag=6",
+            _ => "",
+        }
+    }
+}
+
+/// `LUAI_MAXSHORTLEN` in `luaconf.h`.
+const MAX_SHORT_STRING: usize = 40;
 
 fn load_string_52(
     reader: &mut SafeReader,
@@ -126,6 +193,7 @@ fn load_proto_52(
     path: &ProtoPath,
     parent_source: Option<&LuaString>,
     sizeof_sizet: u8,
+    tags: &mut ConstantTags,
 ) -> Result<Prototype, Diagnostic> {
     let start_pos = reader.position();
     let start_cursor = reader.cursor_offset();
@@ -201,19 +269,18 @@ fn load_proto_52(
                 let b = reader.read_u8()?;
                 ConstantValue::Boolean(b != 0)
             }
-            3 => {
-                let f_val = reader.read_f64_le()?;
-                ConstantValue::Float {
-                    val: f_val,
-                    raw_hex: hex::encode(f_val.to_le_bytes()),
-                    is_nan: f_val.is_nan(),
-                    is_inf: f_val.is_infinite(),
-                }
-            }
-            4 => {
+            _ if tags.is_number(tag) => reader.read_float_constant(8)?,
+            _ if tags.is_string(tag) => {
                 let s_opt = load_string_52(reader, sizeof_sizet)?;
                 s_opt
-                    .map(ConstantValue::ShortString)
+                    .map(|text| {
+                        // One tag covers both kinds; the VM tells them apart by length.
+                        if text.raw_bytes.len() > MAX_SHORT_STRING {
+                            ConstantValue::LongString(text)
+                        } else {
+                            ConstantValue::ShortString(text)
+                        }
+                    })
                     .unwrap_or(ConstantValue::Nil)
             }
             other => {
@@ -259,8 +326,13 @@ fn load_proto_52(
     for child_idx in 0..sizep {
         let child_path = path.child(child_idx);
         let mut child_guard = reader.enter_proto(child_idx)?;
-        let child_proto =
-            load_proto_52(&mut child_guard, &child_path, parent_source, sizeof_sizet)?;
+        let child_proto = load_proto_52(
+            &mut child_guard,
+            &child_path,
+            parent_source,
+            sizeof_sizet,
+            tags,
+        )?;
         protos.push(child_proto);
     }
 

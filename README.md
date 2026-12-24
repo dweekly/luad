@@ -190,10 +190,10 @@ What the current code reads:
 | Dialect | Opcodes | Tier | State |
 |---|---:|---|---|
 | `lua5.1` | 38 | Experimental | Best tested. Reads the LNUM32 firmware profile and stock layouts, and [TP-Link Archer files](docs/TPLINK-ARCHER-PROFILE.md). |
-| `lua5.2` | 40 | Experimental | File structure through inspect and export, plus an unchecked text listing. No structured disassembly, effects, explain or analysis. |
-| `lua5.3` | 47 | Experimental | File structure through inspect and export, plus an unchecked text listing. No EdgeTX profile, structured disassembly, effects or explain. |
-| `lua5.4` | 83 | Experimental | Reads well. Disassembly is checked against official Lua 5.4.8. |
-| `lua5.5` | 85 | Experimental | File structure through inspect and export, plus an unchecked text listing. No structured disassembly, effects, explain or analysis. |
+| `lua5.2` | 40 | Experimental | File structure through inspect and export, plus an unchecked text listing. Also reads OpenTX radio files. No structured disassembly, effects, explain or analysis. |
+| `lua5.3` | 47 | Experimental | File structure through inspect and export, plus an unchecked text listing. Also reads EdgeTX radio and GL.iNet router files. No structured disassembly, effects or explain. |
+| `lua5.4` | 83 | Experimental | Reads well. Disassembly is checked against official Lua 5.4.8. Also reads GL.iNet router files. |
+| `lua5.5` | 85 | Experimental | File structure through inspect and export, plus a text listing whose opcodes and operands are checked against official Lua 5.5.1. No structured disassembly, effects, explain or analysis. |
 
 LuaJIT and Luau use different bytecode formats, and luad doesn't read them.
 `luad capabilities` doesn't list them at all.
@@ -247,11 +247,11 @@ round-trip exactly. The check numbers in Lua 5.3 to 5.5 headers must match exact
 [Machine float semantics](docs/MACHINE-INTERFACE.md#floating-values) has the details.
 
 For Lua 5.2, 5.3 and 5.5, `inspect` and `export --facts prototype,constant,upvalue`
-give you the raw instruction words and how functions nest. You can get an unchecked
-text listing as long as you leave off `--effects`; structured disassembly, instruction
-effects and `explain` refuse these versions. A plain `export` includes instruction
-facts, so it reports these files as failed; asking for an unavailable fact type fails
-before any output. When sorting files from mixed Lua versions, use the `--facts` list
+give you the raw instruction words and how functions nest. You can also get a text
+listing, unchecked on 5.2 and 5.3, as long as you leave off `--effects`; structured
+disassembly, instruction effects and `explain` refuse these versions. A plain `export`
+includes instruction facts, so it reports these files as failed; asking for an
+unavailable fact type fails before any output. When sorting files from mixed Lua versions, use the `--facts` list
 above. The analysis commands refuse these versions outright.
 
 Regression tests cover the fixes made through 0.5.0 to layout handling, operands, which
@@ -300,7 +300,7 @@ actually ran, with dates, separate from what we read in other projects' source a
 docs. Rizin's development branch handles OpenWrt and TP-Link chunks, and unluac-rs
 offers a Rust library, a CLI and a browser workspace. Whether a tool handles a given
 profile, and which gets the right answer, can only be settled by running a specific
-task with pinned versions. `luad` has no EdgeTX profile.
+task with pinned versions.
 
 Before luad is announced, even as experimental, the [roadmap](ROADMAP.md) calls for
 public workflows that are actually useful, plus trials by outside users. What luad
@@ -332,7 +332,7 @@ delete the document in the same change and update this index.
 | [`docs/NEXT-SPRINT.md`](docs/NEXT-SPRINT.md) | Current sprint checkpoint or active implementation contract. | 2026-12-24 | A new claim is selected or its acceptance changes. |
 | [`docs/EMBEDDED-FIRMWARE-REQUIREMENTS.md`](docs/EMBEDDED-FIRMWARE-REQUIREMENTS.md) | Present factual-tool requirements derived from the TP-Link/OpenWrt reverse-engineering use case. | 2026-10-20 | New corpus evidence changes target authority, fact boundaries, or workflows, or all unique requirements move into the PRD. |
 | [`docs/TRIALS.md`](docs/TRIALS.md) | Outside-trial kit: participant roles, inputs to hand over, pre-registered questions with hashed answer keys, and what to record. | 2026-11-22 | A trial is run, the trial inputs or questions change, or roadmap D closes. |
-| [`docs/PRIOR-ART-AND-CORPORA.md`](docs/PRIOR-ART-AND-CORPORA.md) | Dated executed comparisons and source observations, corpus candidates, provenance, and research leads. | 2026-11-22 | A comparison is executed, a cited project/profile changes, or a candidate corpus is selected; source checks do not refresh older experiments. |
+| [`docs/PRIOR-ART-AND-CORPORA.md`](docs/PRIOR-ART-AND-CORPORA.md) | Dated executed comparisons and source observations, corpus candidates, provenance, and research leads. | 2026-12-24 | A comparison is executed, a cited project/profile changes, or a candidate corpus is selected; source checks do not refresh older experiments. |
 | [`docs/MACHINE-INTERFACE.md`](docs/MACHINE-INTERFACE.md) | Machine formats, identities, schemas, limits, completion, current analysis caveats, and exit behavior. | 2026-12-24 | Public commands, schemas, known limitations, identities, diagnostics, or completion/exit contracts change. |
 | [`docs/TPLINK-ARCHER-PROFILE.md`](docs/TPLINK-ARCHER-PROFILE.md) | TP-Link Archer opcode order, its published source and hashes, and what the profile changes in output. | 2026-12-24 | The profile changes, TP-Link publishes a different order, or the profile is retired. |
 | [`docs/RELEASING.md`](docs/RELEASING.md) | Release policy, packaging, publication, release posts, and rollback. | 2026-12-24 | Release targets, qualification lifecycle, package platforms, publication or blog procedure, compatibility, signing/checksum policy, ownership, or rollback changes. |

@@ -3,7 +3,7 @@
   "generated_at": "2026-08-22T16:30:38.970175+00:00",
   "host_system": "Darwin",
   "host_machine": "arm64",
-  "fixtures_count": 50,
+  "fixtures_count": 53,
   "fixtures": [
     {
       "dialect": "lua51",
@@ -904,6 +904,63 @@
       "target_layout": "lua55-stock-64bit",
       "generator_revision": "5.5.1",
       "generation_command": "luac -s -o tests/fixtures/precompiled/lua55/numerics_stripped.luac tests/fixtures/numerics.lua"
+    },
+    {
+      "dialect": "lua53_32bit",
+      "fixture_name": "numerics",
+      "source_path": "tests/fixtures/numerics.lua",
+      "source_sha256": "961d7c742adb2462a5cc3f24a8a8a8aa789086600bbf94c17776d5d6140a92b8",
+      "binary_path": "tests/fixtures/precompiled/lua53_32bit/numerics.luac",
+      "binary_sha256": "7d5d6e73e16ebf49ef50a332ae3faf00b9e1a5b9449d73b6d180baea3b32d891",
+      "is_stripped": true,
+      "compiler_version": "Lua 5.3.6",
+      "compiler_flags": "-s -o <out> <src>",
+      "byte_length": 154,
+      "source_archive_url": "https://www.lua.org/ftp/lua-5.3.6.tar.gz",
+      "source_archive_sha256": "fc5fd69bb8736323f026672b1b7235da613d7177e72558893a0bdcd320466d60",
+      "compiler_binary_sha256": "7add827c53141cf44eeef7e7e18fe89966e5df7dcd90fd09635099c4e4b3b806",
+      "compiler_build": "gcc -DLUA_32BITS",
+      "target_layout": "lua53-stock-32bit-numbers",
+      "generator_revision": "5.3.6",
+      "generation_command": "luac -s -o tests/fixtures/precompiled/lua53_32bit/numerics.luac tests/fixtures/numerics.lua"
+    },
+    {
+      "dialect": "lua53_32bit",
+      "fixture_name": "control_flow",
+      "source_path": "tests/fixtures/control_flow.lua",
+      "source_sha256": "fb4a31022ceaaa75d8bbddf88549977987f970450c85ca417814395bf38c045a",
+      "binary_path": "tests/fixtures/precompiled/lua53_32bit/control_flow.luac",
+      "binary_sha256": "570c0b62be4f749ac8ba0557531aa12905eb8f0db476cc45627a07d4e5f6d551",
+      "is_stripped": true,
+      "compiler_version": "Lua 5.3.6",
+      "compiler_flags": "-s -o <out> <src>",
+      "byte_length": 207,
+      "source_archive_url": "https://www.lua.org/ftp/lua-5.3.6.tar.gz",
+      "source_archive_sha256": "fc5fd69bb8736323f026672b1b7235da613d7177e72558893a0bdcd320466d60",
+      "compiler_binary_sha256": "7add827c53141cf44eeef7e7e18fe89966e5df7dcd90fd09635099c4e4b3b806",
+      "compiler_build": "gcc -DLUA_32BITS",
+      "target_layout": "lua53-stock-32bit-numbers",
+      "generator_revision": "5.3.6",
+      "generation_command": "luac -s -o tests/fixtures/precompiled/lua53_32bit/control_flow.luac tests/fixtures/control_flow.lua"
+    },
+    {
+      "dialect": "lua53_32bit",
+      "fixture_name": "long_string",
+      "source_path": "tests/fixtures/long_string.lua",
+      "source_sha256": "7635b67603bb5e6bb645e8087e5cfd8163f6888e504f5a22861c6082d1c85248",
+      "binary_path": "tests/fixtures/precompiled/lua53_32bit/long_string.luac",
+      "binary_sha256": "dbf002afbccb8617eff3242d65c80bde5b944f81f100c8186059e594a0d865df",
+      "is_stripped": true,
+      "compiler_version": "Lua 5.3.6",
+      "compiler_flags": "-s -o <out> <src>",
+      "byte_length": 359,
+      "source_archive_url": "https://www.lua.org/ftp/lua-5.3.6.tar.gz",
+      "source_archive_sha256": "fc5fd69bb8736323f026672b1b7235da613d7177e72558893a0bdcd320466d60",
+      "compiler_binary_sha256": "7add827c53141cf44eeef7e7e18fe89966e5df7dcd90fd09635099c4e4b3b806",
+      "compiler_build": "gcc -DLUA_32BITS",
+      "target_layout": "lua53-stock-32bit-numbers",
+      "generator_revision": "5.3.6",
+      "generation_command": "luac -s -o tests/fixtures/precompiled/lua53_32bit/long_string.luac tests/fixtures/long_string.lua"
     }
   ]
 }

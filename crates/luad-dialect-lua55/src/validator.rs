@@ -180,7 +180,9 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 }
             }
             Opcode55::Forprep | Opcode55::Tforprep => {
-                let dest_pc = pc + 1 + raw.bx as usize;
+                // FORPREP leaves the loop past its FORLOOP; TFORPREP goes to its TFORCALL.
+                let past_loop = usize::from(op == Opcode55::Forprep);
+                let dest_pc = pc + 1 + raw.bx as usize + past_loop;
                 if dest_pc >= num_insts {
                     diags.push(
                         Diagnostic::error(
@@ -211,7 +213,11 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
         }
 
         // Register A bounds
-        if uses_register_a(op) && raw.a >= proto.maxstacksize {
+        // An empty RETURN reads no register. The compiler then sets A to the first free one,
+        // which is one past the end when every register holds a local.
+        let register_limit =
+            u16::from(proto.maxstacksize) + u16::from(op == Opcode55::Return && raw.b == 1);
+        if uses_register_a(op) && u16::from(raw.a) >= register_limit {
             diags.push(
                 Diagnostic::error(
                     "L55-REG-001",
@@ -355,7 +361,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                     );
                 }
             }
-            Opcode55::Getfield | Opcode55::Gettabup => {
+            Opcode55::Getfield | Opcode55::Gettabup | Opcode55::SelfOp => {
                 if (raw.c as usize) >= num_constants {
                     diags.push(
                         Diagnostic::error(
@@ -622,7 +628,8 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 }
             }
             Opcode55::Tforcall => {
-                let span_end = raw.a as u16 + 3 + raw.c as u16;
+                // The call frame is copied to A+3..=A+5; C results then land from A+3.
+                let span_end = raw.a as u16 + (2 + raw.c as u16).max(5);
                 if span_end >= proto.maxstacksize as u16 {
                     diags.push(
                         Diagnostic::error(
@@ -638,7 +645,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                     );
                 }
             }
-            Opcode55::Tforloop if (raw.a as u16 + 2) >= proto.maxstacksize as u16 => {
+            Opcode55::Tforloop if (raw.a as u16 + 3) >= proto.maxstacksize as u16 => {
                 diags.push(
                     Diagnostic::error(
                         "L55-REG-SPAN-001",
@@ -647,7 +654,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                         format!(
                             "TFORLOOP register span R({})..R({}) exceeds maxstacksize {}",
                             raw.a,
-                            raw.a + 2,
+                            raw.a as u16 + 3,
                             proto.maxstacksize
                         ),
                     )

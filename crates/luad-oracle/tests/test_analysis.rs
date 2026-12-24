@@ -38,7 +38,11 @@ fn test_xrefs_indexing_and_query() {
     // Query references to upvalue (reads, writes, and binds)
     let upval_id: StableId = "proto:0/0/0:upvalue:0".parse().unwrap();
     let to_refs = index.query_to(&upval_id);
-    assert_eq!(to_refs.len(), 5);
+    assert_eq!(to_refs.len(), 6);
+    // The nested CLOSURE at pc 7 captures this cell, so it is a reader too.
+    assert!(to_refs
+        .iter()
+        .any(|r| r.source.to_string() == "proto:0/0/0:pc:7" && r.relation == XrefRelation::Reads));
     assert!(to_refs.iter().any(|r| r.relation == XrefRelation::Binds));
     assert!(to_refs.iter().any(|r| r.relation == XrefRelation::Writes));
     assert!(to_refs.iter().any(|r| r.relation == XrefRelation::Reads));

@@ -199,3 +199,31 @@ fn test_lua55_register_spans() {
     assert_eq!(verdict2, Verdict::Invalid);
     assert!(diags2.iter().any(|d| d.code == "L55-REG-SPAN-001"));
 }
+
+#[test]
+fn limits_at_the_end_of_the_stack_are_exact() {
+    let has = |raw_word: u32, code: &str| {
+        let mut chunk = create_valid_chunk_55();
+        chunk.main_proto.maxstacksize = 6;
+        chunk.main_proto.instructions = vec![make_inst(0, raw_word)];
+        let (_, diags) = validate_chunk_lua55(&chunk);
+        diags.iter().any(|d| d.code == code)
+    };
+
+    // An empty RETURN may name the first register past the stack, and no other.
+    let ret = |a, b| RawInstruction55::encode_iabc(Opcode55::Return, a, b, 1, 0);
+    assert!(!has(ret(6, 1), "L55-REG-001"));
+    for (a, b) in [(7, 1), (255, 1), (6, 2)] {
+        assert!(has(ret(a, b), "L55-REG-001"), "RETURN {a} {b}");
+    }
+
+    // TFORCALL needs A+5 for the call, and A+2+C once that is further.
+    let call = |a, c| RawInstruction55::encode_iabc(Opcode55::Tforcall, a, 0, c, 0);
+    for (a, c, over) in [(0, 1, false), (1, 1, true), (0, 3, false), (0, 4, true)] {
+        assert_eq!(
+            has(call(a, c), "L55-REG-SPAN-001"),
+            over,
+            "TFORCALL {a} {c}"
+        );
+    }
+}

@@ -583,12 +583,12 @@
           "type": "string"
         },
         "luac_int": {
-          "description": "LUAC_INT test integer (e.g. 0x5678).",
+          "description": "LUAC_INT test integer (e.g. 0x5678), or 0 when the header has none.",
           "type": "integer",
           "format": "int64"
         },
         "luac_num": {
-          "description": "LUAC_NUM test float (e.g. 370.5).",
+          "description": "LUAC_NUM test float (e.g. 370.5), or 0.0 when the header has none.",
           "anyOf": [
             {
               "type": "number",
@@ -1106,7 +1106,7 @@
           ]
         },
         {
-          "description": "Several known profiles share the header, and only this one passed validation.",
+          "description": "The header leaves the format open, and the rest of the file points to this one.",
           "type": "string",
           "enum": [
             "inferred"
