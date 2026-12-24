@@ -1,5 +1,6 @@
 //! Bounded symbolic callee analysis over the normalized instruction and CFG facts.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem::size_of;
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cfg::reverse_postorder;
 use crate::later_writes::LaterWrites;
+use crate::merge_tree::MergeTree;
 use crate::ControlFlowGraph;
 
 const MAX_PATH_SEGMENTS: usize = 32;
@@ -36,6 +38,30 @@ impl ValueWork {
 
     pub(crate) fn exceeded(&self) -> bool {
         self.0 > MAX_VALUE_WORK
+    }
+}
+
+/// Most evidence IDs kept in one chunk's callees, or in the copies of one value that its
+/// global stores and closures take.
+///
+/// A value carries the evidence of every instruction it passed through, and each call, store
+/// and capture of it copies that list.
+const MAX_KEPT_EVIDENCE: usize = 2_000_000;
+
+/// Evidence one chunk may still keep.
+pub(crate) struct EvidenceBudget(Cell<usize>);
+
+impl EvidenceBudget {
+    pub(crate) fn new() -> Self {
+        Self(Cell::new(MAX_KEPT_EVIDENCE))
+    }
+
+    /// Whether `count` more IDs fit. Once something does not fit, nothing later does, so a
+    /// result does not depend on the sizes of what follows.
+    fn keep(&self, count: usize) -> bool {
+        let left = self.0.get().checked_sub(count);
+        self.0.set(left.unwrap_or(0));
+        left.is_some()
     }
 }
 
@@ -167,6 +193,18 @@ pub enum CaptureValue {
     },
 }
 
+impl CaptureValue {
+    fn evidence_len(&self) -> usize {
+        match self {
+            Self::LookupLabel { evidence, .. }
+            | Self::SymbolicPath { evidence, .. }
+            | Self::LiteralString { evidence, .. }
+            | Self::Closure { evidence, .. } => evidence.len(),
+            Self::Unknown { .. } => 0,
+        }
+    }
+}
+
 /// Conservative upvalue facts supplied to a prototype analysis.
 pub type CaptureEnvironment = BTreeMap<u8, CaptureValue>;
 
@@ -237,6 +275,13 @@ impl FlowValue {
         Self::Known(Arc::new(value))
     }
 
+    fn evidence_len(&self) -> usize {
+        match self {
+            Self::Known(value) => value.evidence.len(),
+            _ => 0,
+        }
+    }
+
     fn into_unshared(self) -> UnsharedValue {
         match self {
             Self::Bottom => UnsharedValue::Bottom,
@@ -272,6 +317,7 @@ pub fn analyze_callees(
             &dataflow.in_states,
             captures,
             maxstacksize as usize,
+            &EvidenceBudget::new(),
         )
     };
 
@@ -583,9 +629,14 @@ fn values_join(left: &ValueKind, right: &ValueKind) -> bool {
 fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
     match (left, right) {
         (FlowValue::Bottom, value) | (value, FlowValue::Bottom) => value.clone(),
-        (FlowValue::Known(a), FlowValue::Known(b)) if Arc::ptr_eq(a, b) => left.clone(),
+        // A key that is NaN joins with nothing, not even itself.
+        (FlowValue::Known(a), FlowValue::Known(b))
+            if Arc::ptr_eq(a, b) && !matches!(a.kind, ValueKind::LookupLabel { .. }) =>
+        {
+            left.clone()
+        }
         (FlowValue::Known(a), FlowValue::Known(b)) if values_join(&a.kind, &b.kind) => {
-            if b.evidence.is_subset(&a.evidence) {
+            if Arc::ptr_eq(a, b) || b.evidence.is_subset(&a.evidence) {
                 return left.clone();
             }
             let mut evidence = a.evidence.clone();
@@ -799,6 +850,7 @@ fn transfer_require(
             let segments: Vec<_> = module
                 .split('.')
                 .filter(|segment| !segment.is_empty())
+                .take(MAX_PATH_SEGMENTS + 1)
                 .map(|segment| {
                     if segment.len() == module.len() {
                         Arc::clone(&module)
@@ -963,6 +1015,7 @@ fn collect_final_calls(
     in_states: &[RegisterState],
     captures: &CaptureEnvironment,
     frame_size: usize,
+    budget: &EvidenceBudget,
 ) -> Vec<CalleeFact> {
     let mut facts = Vec::new();
     let reachable_pcs: BTreeSet<_> = cfg
@@ -979,7 +1032,14 @@ fn collect_final_calls(
                 continue;
             };
             if is_call(inst) {
-                facts.push(fact_from_state(proto_path, inst, &state));
+                let callee = register_operand(inst, 0).unwrap_or(0);
+                facts.push(
+                    if budget.keep(get_register(&state, callee).evidence_len()) {
+                        fact_from_state(proto_path, inst, &state)
+                    } else {
+                        fact_with_reason(proto_path, inst, CalleeUnresolvedReason::AnalysisLimit)
+                    },
+                );
             }
             transfer(inst, &mut state, captures, frame_size);
         }
@@ -1262,6 +1322,7 @@ pub fn analyze_chunk_callees_with_mutation_budget(
         &chunk.main_proto,
         &CaptureEnvironment::new(),
         &summary,
+        &EvidenceBudget::new(),
         &mut prototypes,
         None,
     );
@@ -1291,6 +1352,7 @@ pub(crate) fn analyze_chunk_callees_and_globals(
         &chunk.main_proto,
         &CaptureEnvironment::new(),
         &summary,
+        &EvidenceBudget::new(),
         &mut prototypes,
         Some(&mut globals),
     );
@@ -1370,6 +1432,7 @@ fn collect_global_facts(
     cfg: &ControlFlowGraph,
     dataflow: &DataflowResult,
     captures: &CaptureEnvironment,
+    budget: &EvidenceBudget,
     globals: &mut GlobalFacts,
 ) {
     for instruction in instructions {
@@ -1403,6 +1466,7 @@ fn collect_global_facts(
             cfg,
             &dataflow.in_states,
             captures,
+            budget,
             &mut globals.stores,
         );
     }
@@ -1414,6 +1478,7 @@ fn collect_reachable_global_stores(
     cfg: &ControlFlowGraph,
     in_states: &[RegisterState],
     captures: &CaptureEnvironment,
+    budget: &EvidenceBudget,
     stores: &mut Vec<GlobalStoreFact>,
 ) {
     for block in cfg.blocks.iter().filter(|block| block.is_reachable) {
@@ -1427,10 +1492,18 @@ fn collect_reachable_global_stores(
                     lua_string_operand(instruction),
                     register_operand(instruction, 0),
                 ) {
+                    let value = get_register(&state, source);
+                    let value = if budget.keep(value.evidence_len()) {
+                        global_store_value(value, instruction)
+                    } else {
+                        GlobalStoreValue::Unknown {
+                            reason: CalleeUnresolvedReason::AnalysisLimit,
+                        }
+                    };
                     stores.push(GlobalStoreFact {
                         name_raw: name.raw_bytes.clone(),
                         store_id: instruction.id.clone(),
-                        value: global_store_value(get_register(&state, source), instruction),
+                        value,
                     });
                 }
             }
@@ -1492,6 +1565,7 @@ fn analyze_proto_tree(
     proto: &luad_core::model::Prototype,
     captures: &CaptureEnvironment,
     summary: &crate::capture_mutation::CaptureMutationSummary,
+    budget: &EvidenceBudget,
     results: &mut Vec<CalleeAnalysis>,
     mut globals: Option<&mut GlobalFacts>,
 ) {
@@ -1517,16 +1591,34 @@ fn analyze_proto_tree(
                 &dataflow.in_states,
                 captures,
                 proto.maxstacksize as usize,
+                budget,
             ),
         }
     };
     results.push(analysis);
     if let Some(globals) = globals.as_deref_mut() {
-        collect_global_facts(proto, &instructions, &cfg, &dataflow, captures, globals);
+        collect_global_facts(
+            proto,
+            &instructions,
+            &cfg,
+            &dataflow,
+            captures,
+            budget,
+            globals,
+        );
     }
 
-    let child_captures =
-        derive_child_captures(proto, &instructions, &cfg, &dataflow, captures, summary);
+    let child_captures = derive_child_captures(
+        proto,
+        &instructions,
+        &cfg,
+        &dataflow,
+        captures,
+        summary,
+        budget,
+    );
+    // Freed before going deeper, so nesting does not hold one function's registers per level.
+    drop((instructions, cfg, dataflow));
     for (index, child) in proto.protos.iter().enumerate() {
         let environment = child_captures
             .get(&index)
@@ -1537,6 +1629,7 @@ fn analyze_proto_tree(
             child,
             &environment,
             summary,
+            budget,
             results,
             globals.as_deref_mut(),
         );
@@ -1550,11 +1643,12 @@ fn derive_child_captures(
     dataflow: &DataflowResult,
     parent_captures: &CaptureEnvironment,
     summary: &crate::capture_mutation::CaptureMutationSummary,
+    budget: &EvidenceBudget,
 ) -> BTreeMap<usize, CaptureEnvironment> {
     if dataflow.exhausted {
         return BTreeMap::new();
     }
-    let mut environments: BTreeMap<usize, CaptureEnvironment> = BTreeMap::new();
+    let mut environments: BTreeMap<usize, BTreeMap<u8, MergeTree<CaptureValue>>> = BTreeMap::new();
     let later_writes = LaterWrites::new(instructions, cfg, is_closure_binding);
     let mut cursor = StateCursor::new(
         cfg,
@@ -1603,9 +1697,11 @@ fn derive_child_captures(
 
         for slot in 0..child.upvalues.len() {
             let descriptor_pc = closure.pc + 1 + slot;
-            let value = instructions
-                .get(descriptor_pc)
-                .map(|descriptor| {
+            let value = instructions.get(descriptor_pc).map_or(
+                CaptureValue::Unknown {
+                    reason: CalleeUnresolvedReason::AmbiguousCapture,
+                },
+                |descriptor| {
                     capture_from_descriptor(
                         descriptor,
                         &derivation,
@@ -1613,17 +1709,31 @@ fn derive_child_captures(
                         summary,
                         &proto.path,
                     )
-                })
-                .unwrap_or(CaptureValue::Unknown {
-                    reason: CalleeUnresolvedReason::AmbiguousCapture,
-                });
+                },
+            );
+            let value = if budget.keep(value.evidence_len()) {
+                value
+            } else {
+                CaptureValue::Unknown {
+                    reason: CalleeUnresolvedReason::AnalysisLimit,
+                }
+            };
             candidate
                 .entry(slot as u8)
-                .and_modify(|existing| *existing = join_capture(existing, &value))
-                .or_insert(value);
+                .or_default()
+                .push(value, join_capture);
         }
     }
     environments
+        .into_iter()
+        .map(|(child, slots)| {
+            let environment = slots
+                .into_iter()
+                .filter_map(|(slot, values)| Some((slot, values.finish(join_capture)?)))
+                .collect();
+            (child, environment)
+        })
+        .collect()
 }
 
 /// Replays blocks up to chosen instructions, going on from the last one where it can.
@@ -1996,5 +2106,28 @@ mod tests {
                 StableId::instruction(ProtoPath::root(), 4)
             ]
         );
+    }
+
+    #[test]
+    fn a_nan_key_never_joins_even_with_itself() {
+        let value = FlowValue::known(KnownValue {
+            kind: ValueKind::LookupLabel {
+                lookup_kind: CalleeLookupKind::Gettable,
+                key: luad_core::model::ConstantValue::Float {
+                    val: f64::NAN,
+                    raw_hex: "000000000000f87f".to_string(),
+                    is_nan: true,
+                    is_inf: false,
+                },
+            },
+            evidence: [StableId::instruction(ProtoPath::root(), 2)]
+                .into_iter()
+                .collect(),
+        });
+        assert!(!matches!(meet_value(&value, &value), FlowValue::Known(_)));
+        assert!(!matches!(
+            meet_value(&value, &value.clone()),
+            FlowValue::Known(_)
+        ));
     }
 }

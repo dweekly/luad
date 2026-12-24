@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
+use luad_core::diagnostic::{Diagnostic, DiagnosticCategory};
 use luad_core::{
     model::{ConstantValue, LuaString, Prototype},
     EffectTarget, ImplicitEffect, ProtoPath, SemanticInstruction, StableId, TypedOperand,
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::callees::{exceeds_state_slots, ValueWork};
 use crate::cfg::reverse_postorder;
 use crate::later_writes::LaterWrites;
+use crate::merge_tree::MergeTree;
 use crate::ControlFlowGraph;
 
 const MAX_EXPRESSION_DEPTH: usize = 24;
@@ -27,6 +29,10 @@ const MAX_ALTERNATIVES: usize = 8;
 const MAX_TABLE_LOOKBACK_STEPS: usize = 20_000_000;
 /// Expression nodes and evidence IDs one file may keep for the arguments of its calls.
 const MAX_ARGUMENT_NODES: usize = 2_000_000;
+
+/// Most arguments of one chunk listed as `analysis-limit` after [`MAX_ARGUMENT_NODES`], so that
+/// a call keeps its known number of arguments. Calls past this report an open window.
+const MAX_ARGUMENT_PLACEHOLDERS: usize = 500_000;
 /// How many times a block's outgoing state may change before its still-moving slots are
 /// widened to `Unknown`.
 ///
@@ -246,12 +252,37 @@ pub struct OriginAnalysis {
     pub calls: Vec<CallOriginFact>,
     /// Constant-key accesses rooted at a parameter, ordered by program counter.
     pub parameter_fields: Vec<ParameterFieldFact>,
+    /// True when a limit stopped the search for these accesses, so some may be missing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parameter_fields_incomplete: bool,
 }
 
 /// Call-argument origins for every prototype in one chunk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ChunkOriginAnalysis {
     pub prototypes: Vec<OriginAnalysis>,
+}
+
+impl ChunkOriginAnalysis {
+    /// Says that parameter field accesses are missing, if a limit left any function without
+    /// them. Unlike a call, an access that is not listed leaves nothing to carry the reason.
+    #[must_use]
+    pub fn limit_diagnostic(&self) -> Option<Diagnostic> {
+        let mut incomplete = self
+            .prototypes
+            .iter()
+            .filter(|prototype| prototype.parameter_fields_incomplete);
+        let first = incomplete.next()?;
+        let count = 1 + incomplete.count();
+        Some(Diagnostic::error(
+            "ANA-LIMIT-003",
+            DiagnosticCategory::Analysis,
+            first.proto_id.clone(),
+            format!(
+                "Some parameter field accesses are missing: {count} function(s) reached an analysis limit"
+            ),
+        ))
+    }
 }
 
 type CaptureEnvironment = BTreeMap<u8, OriginExpression>;
@@ -274,6 +305,8 @@ impl FlowValue {
 struct ArgumentBudget {
     lookback_steps: Cell<usize>,
     nodes: Cell<usize>,
+    /// Arguments that can still be listed without their origin once `nodes` runs out.
+    placeholders: Cell<usize>,
 }
 
 impl ArgumentBudget {
@@ -281,6 +314,7 @@ impl ArgumentBudget {
         Self {
             lookback_steps: Cell::new(MAX_TABLE_LOOKBACK_STEPS),
             nodes: Cell::new(MAX_ARGUMENT_NODES),
+            placeholders: Cell::new(MAX_ARGUMENT_PLACEHOLDERS),
         }
     }
 
@@ -290,6 +324,10 @@ impl ArgumentBudget {
 
     fn keep(&self, expression: &OriginExpression) -> bool {
         Self::charge(&self.nodes, retained_nodes(expression))
+    }
+
+    fn keep_placeholder(&self) -> bool {
+        Self::charge(&self.placeholders, 1)
     }
 
     /// Once anything does not fit, nothing later does, so results do not depend on the sizes
@@ -369,13 +407,26 @@ fn analyze_proto_tree(
     } else {
         collect_parameter_fields(proto, &instructions, &cfg, &dataflow.in_states, captures)
     };
+    let parameter_fields_incomplete =
+        dataflow.exhausted && may_access_parameter_fields(proto, &instructions);
     results.push(OriginAnalysis {
         proto_id: proto.id.clone(),
         calls,
         parameter_fields,
+        parameter_fields_incomplete,
     });
 
-    let children = derive_child_captures(proto, &instructions, &cfg, &dataflow, captures, summary);
+    let children = derive_child_captures(
+        proto,
+        &instructions,
+        &cfg,
+        &dataflow,
+        captures,
+        summary,
+        budget,
+    );
+    // Freed before going deeper, so nesting does not hold one function's registers per level.
+    drop((instructions, cfg, dataflow));
     for (index, child) in proto.protos.iter().enumerate() {
         let environment = children
             .get(&index)
@@ -1740,6 +1791,19 @@ fn parameter_field_fact(
     })
 }
 
+/// Whether the function has a parameter and an instruction that could access a field of it.
+fn may_access_parameter_fields(proto: &Prototype, instructions: &[SemanticInstruction]) -> bool {
+    proto.numparams > 0
+        && instructions.iter().any(|instruction| {
+            let key_position = match instruction.mnemonic.as_str() {
+                "GETTABLE" | "SELF" => 2,
+                "SETTABLE" => 1,
+                _ => return false,
+            };
+            constant_at(instruction, key_position).is_some()
+        })
+}
+
 fn collect_calls(
     proto: &Prototype,
     instructions: &[SemanticInstruction],
@@ -1885,7 +1949,14 @@ fn call_fact(
             .unwrap_or_else(|| origin_from_flow(get_register(state, register))),
             Err(reason) => unknown(reason, [instruction.id.clone()]),
         };
-        budget.keep(&origin).then_some(FixedArgumentOrigin {
+        let origin = if budget.keep(&origin) {
+            origin
+        } else if budget.keep_placeholder() {
+            unknown(OriginUnknownReason::AnalysisLimit, [])
+        } else {
+            return None;
+        };
+        Some(FixedArgumentOrigin {
             argument_index,
             register,
             origin,
@@ -1936,11 +2007,13 @@ fn derive_child_captures(
     dataflow: &DataflowResult,
     parent_captures: &CaptureEnvironment,
     summary: &crate::capture_mutation::CaptureMutationSummary,
+    budget: &ArgumentBudget,
 ) -> BTreeMap<usize, CaptureEnvironment> {
     if dataflow.exhausted {
         return BTreeMap::new();
     }
-    let mut environments: BTreeMap<usize, CaptureEnvironment> = BTreeMap::new();
+    let mut environments: BTreeMap<usize, BTreeMap<u8, MergeTree<OriginExpression>>> =
+        BTreeMap::new();
     let later_writes = LaterWrites::new(instructions, cfg, is_closure_binding);
     let mut cursor = StateCursor::new(
         cfg,
@@ -2002,20 +2075,37 @@ fn derive_child_captures(
                         [StableId::upvalue(child.path.clone(), slot)],
                     )
                 });
+            let value = if budget.keep(&value) {
+                value
+            } else {
+                unknown(OriginUnknownReason::AnalysisLimit, [])
+            };
             candidate
                 .entry(slot as u8)
-                .and_modify(|existing| {
-                    *existing = merge_equal(existing, &value).unwrap_or_else(|| {
-                        unknown(
-                            OriginUnknownReason::AmbiguousCapture,
-                            existing.evidence.iter().chain(&value.evidence).cloned(),
-                        )
-                    });
-                })
-                .or_insert(value);
+                .or_default()
+                .push(value, join_capture);
         }
     }
     environments
+        .into_iter()
+        .map(|(child, slots)| {
+            let environment = slots
+                .into_iter()
+                .filter_map(|(slot, values)| Some((slot, values.finish(join_capture)?)))
+                .collect();
+            (child, environment)
+        })
+        .collect()
+}
+
+/// What a slot captures when several closures of one prototype capture different things.
+fn join_capture(left: &OriginExpression, right: &OriginExpression) -> OriginExpression {
+    merge_equal(left, right).unwrap_or_else(|| {
+        unknown(
+            OriginUnknownReason::AmbiguousCapture,
+            left.evidence.iter().chain(&right.evidence).cloned(),
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
