@@ -16,11 +16,8 @@ use sha2::{Digest, Sha256};
 /// message that can't be written is dropped. Defined before the modules so they use it too.
 macro_rules! eprintln {
     ($($message:tt)*) => {{
-        let message = ::core::format_args!($($message)*);
-        let _ = ::std::io::Write::write_fmt(
-            &mut ::std::io::stderr(),
-            ::core::format_args!("{message}\n"),
-        );
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr(), $($message)*);
     }};
 }
 

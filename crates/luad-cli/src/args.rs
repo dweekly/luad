@@ -455,7 +455,7 @@ pub struct CompletionsArgs {
 
 #[derive(Args, Debug)]
 pub struct ConvertArgs {
-    /// Lua 5.1 bytecode file, or a folder to convert every Lua 5.1 file in.
+    /// Lua 5.1 bytecode file, or a folder to convert every compiled Lua 5.1 file in.
     pub file: String,
 
     /// File or folder to write. It must not exist yet.
