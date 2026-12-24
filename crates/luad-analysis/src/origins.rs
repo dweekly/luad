@@ -1432,12 +1432,20 @@ fn invalidate_table_aliases(
     let mut aliases = Vec::new();
     collect_candidate_options(&base, &mut aliases);
     // A loop or a limit leaves nothing of what the register may hold, so it may be a copy of
-    // any table here. Other unknown values come from operations that never return a copy of a
-    // register.
+    // any table here. A value loaded from elsewhere may be one that was stored there.
     let may_be_any_copy = |alias: &OriginExpression| match alias.kind {
         OriginExpressionKind::Unknown { reason } => {
-            reason == OriginUnknownReason::ControlFlowConflict || reason.is_limit()
+            matches!(
+                reason,
+                OriginUnknownReason::ControlFlowConflict
+                    | OriginUnknownReason::DynamicKey
+                    | OriginUnknownReason::MutableCapture
+                    | OriginUnknownReason::AmbiguousCapture
+            ) || reason.is_limit()
         }
+        OriginExpressionKind::Field { .. }
+        | OriginExpressionKind::Global { .. }
+        | OriginExpressionKind::Upvalue { .. } => true,
         _ => false,
     };
     if aliases.iter().any(may_be_any_copy) {
@@ -1641,6 +1649,20 @@ fn invalidate_writes(
     }
 }
 
+/// Give up the contents of the table that a field holds, which `instruction` may have changed.
+fn forget_nested_table(
+    fields: &mut BTreeMap<OriginLiteral, TableLiteralField>,
+    key: &OriginLiteral,
+    instruction: &SemanticInstruction,
+) {
+    if let Some(field) = fields.get_mut(key) {
+        field.value = unknown(
+            OriginUnknownReason::UnsupportedValue,
+            [instruction.id.clone()],
+        );
+    }
+}
+
 /// Describe the table in `arg_register` at `call_pc` by the fields its block stored in it.
 ///
 /// `stored_values` holds what each earlier `SETTABLE` of the block stored from a register.
@@ -1722,6 +1744,13 @@ fn reconstruct_table_literal(
     // only the absent ones as missing, so a possibly-overwritten value must not be one of
     // the fields it was given.
     let mut last_escape_pc: Option<usize> = None;
+    // Whether something other than a register refers to the table: another table, a closure,
+    // a global, an upvalue or a callee. From then on, any call may change it.
+    let mut reachable_elsewhere = false;
+    // Registers that got their value from outside after that, so they may refer to the table.
+    let mut possible_aliases: BTreeSet<u8> = BTreeSet::new();
+    // Where the table in a register was created, for tables newer than this one.
+    let mut newer_tables: BTreeMap<u8, usize> = BTreeMap::new();
     if span_pcs.len() > MAX_TABLE_SCAN_STEPS {
         incomplete = true;
     }
@@ -1732,6 +1761,8 @@ fn reconstruct_table_literal(
 
     let mut fields: BTreeMap<OriginLiteral, TableLiteralField> = BTreeMap::new();
     let mut field_pcs: BTreeMap<OriginLiteral, usize> = BTreeMap::new();
+    // Fields that hold a table, in the order of the writes.
+    let mut nested: Vec<(OriginLiteral, usize)> = Vec::new();
     let mut seen_settable = false;
 
     for &pc in span_pcs {
@@ -1742,11 +1773,49 @@ fn reconstruct_table_literal(
             continue;
         };
 
+        if inst.mnemonic == "CLOSURE" && !reachable_elsewhere {
+            // Blocks leave out the captures, which follow the instruction.
+            reachable_elsewhere = instructions[pc + 1..]
+                .iter()
+                .take_while(|capture| is_closure_binding(capture))
+                .any(|capture| match capture.reads.first() {
+                    Some(EffectTarget::Register { index }) => aliases.contains(index),
+                    _ => false,
+                });
+        }
+
         if inst.mnemonic == "SETLIST" {
             if let Some(dest) = register_operand(inst, 0) {
                 if aliases.contains(&dest) {
                     return None;
                 }
+                let (count, variable) = count_operands(inst).first().copied().unwrap_or((0, true));
+                let stored = usize::from(dest) + 1..usize::from(dest) + 1 + count;
+                if aliases
+                    .iter()
+                    .any(|&r| r > dest && (variable || stored.contains(&usize::from(r))))
+                {
+                    reachable_elsewhere = true;
+                    incomplete = true;
+                }
+            }
+        }
+
+        // A write to another table changes this one if they are the same after all, and may
+        // change a table that a field holds.
+        if matches!(inst.mnemonic.as_str(), "SETTABLE" | "SETLIST") {
+            if let Some(dest) = register_operand(inst, 0).filter(|r| !aliases.contains(r)) {
+                if possible_aliases.contains(&dest) {
+                    last_escape_pc = Some(pc);
+                }
+                let created = newer_tables.get(&dest).copied();
+                nested.retain(|(key, stored_pc)| {
+                    if created.is_some_and(|created| created > *stored_pc) {
+                        return true;
+                    }
+                    forget_nested_table(&mut fields, key, inst);
+                    false
+                });
             }
         }
 
@@ -1763,6 +1832,18 @@ fn reconstruct_table_literal(
                                     Some(value) => Some(origin_from_flow(value.clone())),
                                     None => expression_operand(inst, 2, &[]),
                                 };
+                                let stored = stored.map(|value| match inst.operands.get(2) {
+                                    // The table itself, whose contents are still changing.
+                                    Some(TypedOperand::Register { index })
+                                        if aliases.contains(index) =>
+                                    {
+                                        unknown(
+                                            OriginUnknownReason::UnsupportedValue,
+                                            [inst.id.clone()],
+                                        )
+                                    }
+                                    _ => value,
+                                });
                                 if let Some(val_expr) = stored {
                                     if fields.contains_key(&key) {
                                         incomplete = true;
@@ -1770,6 +1851,9 @@ fn reconstruct_table_literal(
                                     if fields.len() >= MAX_TABLE_FIELDS {
                                         incomplete = true;
                                     } else {
+                                        if contains_table(&val_expr) {
+                                            nested.push((key.clone(), pc));
+                                        }
                                         field_pcs.insert(key.clone(), pc);
                                         fields.insert(
                                             key.clone(),
@@ -1788,12 +1872,13 @@ fn reconstruct_table_literal(
                                 incomplete = true;
                             }
                         }
-                        _ => {
-                            incomplete = true;
-                        }
+                        // The key may be that of any field written before.
+                        _ => last_escape_pc = Some(pc),
                     }
-                } else if let Some(TypedOperand::Register { index }) = inst.operands.get(2) {
+                }
+                if let Some(TypedOperand::Register { index }) = inst.operands.get(2) {
                     if aliases.contains(index) {
+                        reachable_elsewhere = true;
                         incomplete = true;
                     }
                 }
@@ -1803,12 +1888,12 @@ fn reconstruct_table_literal(
         if matches!(inst.mnemonic.as_str(), "CALL" | "TAILCALL") {
             let base = register_operand(inst, 0).unwrap_or(0);
             if aliases.contains(&base) {
-                last_escape_pc = Some(pc);
+                reachable_elsewhere = true;
             }
             if let Some((count, variable)) = count_operands(inst).first().copied() {
                 if variable {
                     if aliases.iter().any(|&r| r > base) {
-                        last_escape_pc = Some(pc);
+                        reachable_elsewhere = true;
                     }
                 } else {
                     for arg_idx in 0..count.saturating_sub(1) {
@@ -1817,7 +1902,7 @@ fn reconstruct_table_literal(
                             .and_then(|f| f.checked_add(arg_idx as u8))
                         {
                             if aliases.contains(&r) {
-                                last_escape_pc = Some(pc);
+                                reachable_elsewhere = true;
                             }
                         }
                     }
@@ -1828,8 +1913,23 @@ fn reconstruct_table_literal(
         if matches!(inst.mnemonic.as_str(), "SETGLOBAL" | "SETUPVAL") {
             if let Some(src) = register_operand(inst, 0) {
                 if aliases.contains(&src) {
+                    reachable_elsewhere = true;
                     last_escape_pc = Some(pc);
                 }
+            }
+        }
+
+        // An iterator is called with the two registers after it.
+        if let Some(start) = crate::call_frame::invalidation_start(inst) {
+            if inst.mnemonic == "TFORLOOP" {
+                let first = start.saturating_sub(2);
+                reachable_elsewhere |= aliases.range(first..=start).next().is_some();
+            }
+            if reachable_elsewhere {
+                last_escape_pc = Some(pc);
+            }
+            for (key, _) in nested.drain(..) {
+                forget_nested_table(&mut fields, &key, inst);
             }
         }
 
@@ -1841,20 +1941,46 @@ fn reconstruct_table_literal(
                 } else {
                     aliases.remove(&dest);
                 }
+                if possible_aliases.contains(&src) {
+                    possible_aliases.insert(dest);
+                } else {
+                    possible_aliases.remove(&dest);
+                }
+                match newer_tables.get(&src).copied() {
+                    Some(created) => newer_tables.insert(dest, created),
+                    None => newer_tables.remove(&dest),
+                };
             }
         } else {
             for target in &inst.writes {
                 match target {
                     EffectTarget::Register { index } => {
                         aliases.remove(index);
+                        possible_aliases.remove(index);
+                        newer_tables.remove(index);
                     }
                     EffectTarget::RegisterRange { start, end } => {
                         for r in *start..=*end {
                             aliases.remove(&r);
+                            possible_aliases.remove(&r);
+                            newer_tables.remove(&r);
                         }
                     }
                     EffectTarget::RegisterRangeToTop { start } => {
                         aliases.retain(|r| *r < *start);
+                        possible_aliases.retain(|r| *r < *start);
+                        newer_tables.retain(|r, _| *r < *start);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(dest) = register_operand(inst, 0) {
+                match inst.mnemonic.as_str() {
+                    "NEWTABLE" => {
+                        newer_tables.insert(dest, pc);
+                    }
+                    "GETTABLE" | "SELF" | "GETGLOBAL" | "GETUPVAL" if reachable_elsewhere => {
+                        possible_aliases.insert(dest);
                     }
                     _ => {}
                 }
@@ -1865,6 +1991,12 @@ fn reconstruct_table_literal(
         // A discarded result does not preserve aliases in callee scratch slots.
         if let Some(start) = crate::call_frame::invalidation_start(inst) {
             aliases.retain(|register| *register < start);
+            newer_tables.retain(|register, _| *register < start);
+            possible_aliases.retain(|register| *register < start);
+            if reachable_elsewhere {
+                // What the call returned.
+                possible_aliases.extend(start..=u8::MAX);
+            }
         }
     }
 

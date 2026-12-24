@@ -158,9 +158,10 @@ fn test_origin_matrix_histogram_and_cardinality_are_pinned() {
             ("literal", 13),
             ("parameter", 6),
             ("prototype", 1),
-            ("table-literal", 6),
+            ("table-literal", 5),
             ("unary", 3),
-            ("unknown", 7),
+            // One is `dynamic_table`: `[parameter]` may have replaced its only known field.
+            ("unknown", 8),
         ])
     );
 }
@@ -2554,4 +2555,82 @@ fn a_loop_back_to_the_first_instruction_brings_its_values() {
         .collect();
     // The first pass has the parameter `p`, the later ones have `other`.
     assert_eq!(kinds, ["alternatives", "parameter"]);
+}
+
+/// What `sink(t)` receives after `before`, as the keys and values known of the table.
+fn table_at_sink(before: &str) -> (Vec<(String, &'static str)>, bool) {
+    let source = format!("{before} sink(t)");
+    let chunk = luad_oracle::compile_and_parse_lua51(&source, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    let last = analysis.prototypes[0].calls.last().expect("sink");
+    let CallArgumentWindow::Fixed { arguments } = &last.argument_window else {
+        panic!("a fixed argument");
+    };
+    match &arguments[0].origin.kind {
+        OriginExpressionKind::TableLiteral { fields, incomplete } => (
+            fields
+                .iter()
+                .map(|field| (format!("{:?}", field.key), root_kind(&field.value)))
+                .map(|(key, kind)| (key.split('"').nth(1).unwrap_or("?").to_string(), kind))
+                .collect(),
+            !incomplete,
+        ),
+        OriginExpressionKind::Table { entries } => {
+            (vec![("entries".to_string(), "known"); entries.len()], true)
+        }
+        _ => (Vec::new(), false),
+    }
+}
+
+#[test]
+fn a_table_that_something_else_can_change_is_not_described_as_it_was() {
+    for before in [
+        // Through a closure, another table, a global, or a callee that kept it.
+        "local t = {x = 1} local function set() t.x = 2 end set()",
+        "local t = {x = 1} local other = {t} change(other)",
+        "local t = {x = 1} local other = {inner = t} change(other)",
+        "local t = {x = 1} local other = {t} other[1].x = 2",
+        "local t = {x = 1} local other = {inner = t} other.inner.x = 2",
+        "local t = {'a'} local other = {t} other[1].x = 2",
+        "local t = {'a'} G = t G.x = 2",
+        "keep(function() return t end) local t = {x = 1} G = t t.x = 3 change()",
+        // Under a key that may be any of them.
+        "local t = {x = 1} t[key] = 2",
+    ] {
+        let (fields, complete) = table_at_sink(before);
+        assert!(fields.is_empty() && !complete, "{before}: {fields:?}");
+    }
+}
+
+#[test]
+fn a_field_that_holds_a_changed_table_is_unknown() {
+    for (before, kind) in [
+        ("local t = {x = {'a'}}", "table"),
+        ("local t = {x = {'a'}, y = {b = 1}}", "table"),
+        ("local t = {x = {'a'}} local u = {} u.y = 2", "table"),
+        ("local u = {'a'} local t = {x = u} u.y = 2", "unknown"),
+        ("local t = {x = {'a'}} t.x.y = 2", "unknown"),
+        ("local t = {x = {'a'}} print()", "unknown"),
+        ("local t = {} t.x = t", "unknown"),
+    ] {
+        let (fields, _) = table_at_sink(before);
+        assert_eq!(fields[0], ("x".to_string(), kind), "{before}");
+    }
+}
+
+#[test]
+fn a_table_that_nothing_else_can_change_keeps_its_fields() {
+    for before in [
+        "local t = {x = 1} print()",
+        "local t = {x = 1} self.x = 2",
+        "local t = {x = 1} local other = {x = 2} other.x = 3 change(other)",
+        "local u = G local t = {x = 1} u.x = 2",
+    ] {
+        let expected = (vec![("x".to_string(), "literal")], true);
+        assert_eq!(table_at_sink(before), expected, "{before}");
+    }
+    // Written after the last moment that something else could have run.
+    let (fields, complete) = table_at_sink("local t = {x = 1} G = t change() t.y = 2");
+    assert_eq!(fields, [("y".to_string(), "literal")]);
+    assert!(!complete);
 }

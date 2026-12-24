@@ -696,13 +696,15 @@ alternatives across bounded definitions, and Lua unary and binary operations. `M
 remains an opcode fact with both operands; callers may recognize a string-format
 convention without `luad` asserting runtime formatting semantics. Constant-key table
 literals emit deterministically ordered fields and retain partial reconstruction with
-`incomplete: true`. Once something outside the prototype holds the table -- it was passed to
-a callee, or stored to a global or an upvalue -- a field written before that point is not a
-fact at a later call site, because the holder may have written the same key; only fields
-written after the last such point are reported, and the escape marks the contents
-`incomplete` whether or not a field was dropped, since the holder may have added a key this
-prototype never writes. A table with no field left to report carries no contents at all. A
-call that cannot reach the table does not affect it. When bounded definitions reach a control-flow join, `alternatives`
+`incomplete: true`. Once something other than a register refers to the table, any later call
+may have changed it. That is so when the table was passed to a callee, captured by a closure, or
+stored in a global, an upvalue or another table. Only fields written after the last such call
+are reported, and the contents are `incomplete` whether or not a field was dropped, since the
+holder may have added a key this prototype never writes. Storing the table in a global or an
+upvalue counts as such a call. So does a write through a value loaded from elsewhere, which may
+be the table, and a write to the table under a key that is not a constant. A table with no
+field left to report carries no contents at all, and a field that holds a table which may have
+changed since is `unknown`. A call that cannot reach the table does not affect it. When bounded definitions reach a control-flow join, `alternatives`
 emits a deduplicated, deterministically ordered list of candidate origin expressions
 with reaching evidence. Structurally equal options are deduplicated with their evidence
 unioned. An option may itself be `unknown` carrying its own reason: a join with one bounded
@@ -719,8 +721,9 @@ reaching definition of a register rather than the instruction's own operand.
 `control-flow-conflict` is reserved for a value that a loop keeps changing. luad gives it up
 after a fixed number of changes, although it may have settled later. A loop that only passes
 the same value from one register to another does not change it. A table write through such a
-value, or through one that a limit left unknown, may be to any table in a register, so the
-contents of all of them become unknown. Exceeding the option budget
+value, through one that a limit left unknown, or through one loaded from a table, a global or an
+upvalue, may be to any table in a register, so the contents of all of them become unknown,
+except as a table literal, whose fields follow the rules above. Exceeding the option budget
 (`MAX_ALTERNATIVES = 8`), dynamic keys, mutable or ambiguous captures, varargs, aliasing
 boundaries, unreachable code, and analysis limits remain distinct machine-visible reasons.
 

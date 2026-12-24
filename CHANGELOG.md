@@ -27,6 +27,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
   `os.execute(cmd)` runs `"ls"`. Any call made once such a function exists now makes the
   variable `mutable-capture`, until it is assigned again. Targets of calls and links between
   files had the same fault. Among the same 87,320 arguments, 177 changed.
+- `origins` no longer shows what a table held before something else may have changed it: a call
+  that can reach it through a closure or another table, a write through a value loaded from
+  elsewhere, or a write under an unknown key. Of the same arguments, 68 changed.
 - When a function starts with a loop, `origins` now covers the values that later passes bring,
   not only those of the first.
 - A chain of more than 24 field names, such as `p.a.b.c`, now gives `ANA-LIMIT-003` in `origins`
