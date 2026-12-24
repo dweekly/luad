@@ -162,7 +162,8 @@ luac5.1 -s -o rebuilt.luac decompiled.lua &&
 ```
 
 [This recipe](docs/examples/RECIPES.md#14-check-a-decompilers-source-against-the-original) has
-an example and says what the check misses, so no output isn't proof. A script over `luac -l` can do the same for files
+an example and says what the check misses, so no output isn't proof. If `luad` reports an error,
+ignore the result. A script over `luac -l` can do the same for files
 that ordinary `luac` reads.
 
 ### Decompile a router's Lua

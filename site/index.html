@@ -166,7 +166,8 @@ end</pre>
     diff &lt;(calls apply.luac) &lt;(calls rebuilt.luac) | grep '^&lt;'
 <span class="e">&lt; GlobalLabel:save</span></pre>
   <p>
-    Each line is a call in the original that luad can't match in the decompiled source. Look at
+    If luad reports an error, ignore the result. Otherwise, each line
+    is a call in the original that luad can't match in the decompiled source. Look at
     it before you call it lost: the same call written another way can show up too. No output
     doesn't prove that nothing was lost. In 811 Lua files from six router firmware images,
     unluac-rs lost a call like this in 13, and in 104 its source had fewer functions. The
