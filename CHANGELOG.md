@@ -3,6 +3,16 @@
 All notable changes are documented here. `luad` is a 0.x experimental tool: no dialect
 is promoted to a supported tier and no interface carries a compatibility promise yet.
 
+## Unreleased
+
+- `diff --align` matches the functions of two Lua 5.1 files before comparing them, so one
+  added or removed function no longer shows up as a change to everything after it. It lists
+  changed, added, removed, renamed and moved functions. For a changed function it lists the
+  instructions and constants that differ, with file byte offsets for the instructions. The two
+  vendored `luci.util` releases take 70 lines instead of 2,273. Files under different Lua
+  5.1 profiles can be compared. `luad schema diff-align` prints its JSON Schema. `diff`
+  without the option is unchanged.
+
 ## 0.5.0 — 2026-12-24
 
 - Commands no longer report success for a file they could not read correctly. Some vendor

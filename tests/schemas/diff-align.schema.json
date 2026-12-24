@@ -1,0 +1,956 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "MachineDocument_for_AlignedDiff",
+  "description": "Generic machine document envelope wrapping all top-level machine outputs.",
+  "type": "object",
+  "required": [
+    "analysis_configuration",
+    "data",
+    "input_identity",
+    "interpretation",
+    "schema_version",
+    "tool_version"
+  ],
+  "properties": {
+    "analysis_configuration": {
+      "description": "Analysis configuration applied.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/AnalysisConfiguration"
+        }
+      ]
+    },
+    "data": {
+      "description": "Command-specific payload data.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/AlignedDiff"
+        }
+      ]
+    },
+    "diagnostics": {
+      "description": "Structured diagnostics emitted during processing.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Diagnostic"
+      }
+    },
+    "input_identity": {
+      "description": "Provenance identity of the analyzed input.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/InputIdentity"
+        }
+      ]
+    },
+    "interpretation": {
+      "description": "Resolved dialect, profile, layout, and selection evidence.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/ResolvedInterpretation"
+        }
+      ]
+    },
+    "schema_version": {
+      "description": "Schema major version (pinned to 1).",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "tool_version": {
+      "description": "Tool semver version (e.g. \"0.1.0\").",
+      "type": "string"
+    }
+  },
+  "definitions": {
+    "AlignedDiff": {
+      "description": "Function-aligned comparison report.",
+      "type": "object",
+      "required": [
+        "functions",
+        "header_changes",
+        "is_complete",
+        "is_identical",
+        "new_profile",
+        "new_sha256",
+        "not_compared",
+        "old_profile",
+        "old_sha256",
+        "summary"
+      ],
+      "properties": {
+        "functions": {
+          "description": "Functions with a difference, parents before children, removed functions last.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/FunctionDiff"
+          }
+        },
+        "header_changes": {
+          "description": "Changed chunk-level fields.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "is_complete": {
+          "description": "False when a limit stopped matching or alignment, or left entries out of the report.",
+          "type": "boolean"
+        },
+        "is_identical": {
+          "description": "No difference in compared content. Never a claim of equal behavior.",
+          "type": "boolean"
+        },
+        "new_profile": {
+          "type": "string"
+        },
+        "new_sha256": {
+          "type": "string"
+        },
+        "not_compared": {
+          "description": "Content this comparison never looks at.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "old_profile": {
+          "type": "string"
+        },
+        "old_sha256": {
+          "type": "string"
+        },
+        "summary": {
+          "$ref": "#/definitions/AlignmentSummary"
+        }
+      }
+    },
+    "AlignmentSummary": {
+      "description": "Function counts for the whole comparison.",
+      "type": "object",
+      "required": [
+        "added",
+        "changed",
+        "moved",
+        "new_functions",
+        "old_functions",
+        "registers_only",
+        "removed",
+        "renamed",
+        "unchanged"
+      ],
+      "properties": {
+        "added": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "changed": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "moved": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "new_functions": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "old_functions": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "registers_only": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "removed": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "renamed": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "unchanged": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "AnalysisConfiguration": {
+      "description": "Analysis and execution configuration used to produce the document.",
+      "type": "object",
+      "required": [
+        "limits",
+        "mode"
+      ],
+      "properties": {
+        "dialect_override": {
+          "description": "Explicit dialect or profile override requested by caller, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limits": {
+          "description": "Resource limit thresholds applied during parsing and analysis.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ResourceLimits"
+            }
+          ]
+        },
+        "mode": {
+          "description": "Parser mode (e.g. \"strict\" or \"permissive\").",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ParseMode"
+            }
+          ]
+        }
+      }
+    },
+    "Diagnostic": {
+      "description": "Structured diagnostic item.",
+      "type": "object",
+      "required": [
+        "category",
+        "code",
+        "message",
+        "severity",
+        "target"
+      ],
+      "properties": {
+        "category": {
+          "description": "Category of the diagnostic.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/DiagnosticCategory"
+            }
+          ]
+        },
+        "code": {
+          "description": "Stable diagnostic error code (e.g. \"L54-HEADER-001\", \"L54-JUMP-003\").",
+          "type": "string"
+        },
+        "evidence": {
+          "description": "Supporting evidence or context.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "help_topic": {
+          "description": "Topic resolvable via `luad help <topic>`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "description": "Human-readable explanation.",
+          "type": "string"
+        },
+        "severity": {
+          "description": "Severity level.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Severity"
+            }
+          ]
+        },
+        "source": {
+          "description": "Raw byte location if applicable.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SourceLocation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "suggested_action": {
+          "description": "Suggested next action for researcher or agent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "description": "Target artifact stable ID.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/StableId"
+            }
+          ]
+        }
+      }
+    },
+    "DiagnosticCategory": {
+      "description": "Category of diagnostic check.",
+      "oneOf": [
+        {
+          "description": "Raw binary parsing, truncation, or format-envelope error.",
+          "type": "string",
+          "enum": [
+            "parse"
+          ]
+        },
+        {
+          "description": "Structural integrity or header consistency error.",
+          "type": "string",
+          "enum": [
+            "structure"
+          ]
+        },
+        {
+          "description": "Opcode, operand, or companion-instruction invariant violation.",
+          "type": "string",
+          "enum": [
+            "instruction"
+          ]
+        },
+        {
+          "description": "Control-flow anomaly, out-of-bounds jump, or unreachable entry.",
+          "type": "string",
+          "enum": [
+            "control-flow"
+          ]
+        },
+        {
+          "description": "Corrupt, inconsistent, or missing debug metadata.",
+          "type": "string",
+          "enum": [
+            "debug-metadata"
+          ]
+        },
+        {
+          "description": "Higher-level analysis precondition failure.",
+          "type": "string",
+          "enum": [
+            "analysis"
+          ]
+        }
+      ]
+    },
+    "FunctionDiff": {
+      "description": "Comparison of one function, or a function present on one side only.",
+      "type": "object",
+      "required": [
+        "alignment_complete",
+        "constants_added",
+        "constants_removed",
+        "header_changes",
+        "instruction_hunks",
+        "jump_changes",
+        "register_only_changes",
+        "status"
+      ],
+      "properties": {
+        "alignment_complete": {
+          "description": "False when a limit stopped instruction alignment, so the hunk is one coarse block.",
+          "type": "boolean"
+        },
+        "constants_added": {
+          "description": "Bounded previews of constant-pool values only in the new function.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "constants_removed": {
+          "description": "Bounded previews of constant-pool values only in the old function.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "header_changes": {
+          "description": "Changed declarations, such as parameter count.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "instruction_hunks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/InstructionHunk"
+          }
+        },
+        "jump_changes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/JumpChange"
+          }
+        },
+        "matched_by": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MatchBasis"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "new": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FunctionRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "old": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FunctionRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "omitted": {
+          "description": "Present when the report's size limit left entries out of the lists above.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Omitted"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "register_only_changes": {
+          "description": "Aligned instructions that differ only in register numbers.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "similarity": {
+          "description": "Share of instructions and equal nested functions in common, from 0 to 1, when paired by similarity.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "status": {
+          "$ref": "#/definitions/FunctionStatus"
+        }
+      }
+    },
+    "FunctionRef": {
+      "description": "One function on one side of the comparison.",
+      "type": "object",
+      "required": [
+        "id",
+        "instruction_count",
+        "line_defined"
+      ],
+      "properties": {
+        "id": {
+          "description": "Function ID within its own chunk.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/StableId"
+            }
+          ]
+        },
+        "instruction_count": {
+          "description": "Number of physical instruction words.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "line_defined": {
+          "description": "Declared first line. Zero when absent.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "stored_as": {
+          "description": "Global name, or `.field` name, that the parent stores the new closure under.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "FunctionStatus": {
+      "description": "Outcome for one function or pair of functions. The first that applies is reported, so a changed or moved function may also have a different `stored_as` on each side.",
+      "oneOf": [
+        {
+          "description": "Compared content differs.",
+          "type": "string",
+          "enum": [
+            "changed"
+          ]
+        },
+        {
+          "description": "Only register numbers or the declared stack size differ.",
+          "type": "string",
+          "enum": [
+            "registers-only"
+          ]
+        },
+        {
+          "description": "Equal content under a different parent function. The name may differ too.",
+          "type": "string",
+          "enum": [
+            "moved"
+          ]
+        },
+        {
+          "description": "Equal content stored under a different name by the same parent.",
+          "type": "string",
+          "enum": [
+            "renamed"
+          ]
+        },
+        {
+          "description": "Present only in the new chunk.",
+          "type": "string",
+          "enum": [
+            "added"
+          ]
+        },
+        {
+          "description": "Present only in the old chunk.",
+          "type": "string",
+          "enum": [
+            "removed"
+          ]
+        }
+      ]
+    },
+    "InputIdentity": {
+      "description": "Identity and provenance metadata for an analyzed input artifact.",
+      "type": "object",
+      "required": [
+        "byte_length",
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "byte_length": {
+          "description": "Total byte length of the input.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "path": {
+          "description": "File path or source identifier (e.g. \"hello.luac\" or \"`<stdin>`\").",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "SHA-256 hash of the complete input byte stream.",
+          "type": "string"
+        }
+      }
+    },
+    "InstructionHunk": {
+      "description": "A run of instructions replaced by another run. Either side may be empty.",
+      "type": "object",
+      "required": [
+        "added",
+        "removed"
+      ],
+      "properties": {
+        "added": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/InstructionRef"
+          }
+        },
+        "removed": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/InstructionRef"
+          }
+        }
+      }
+    },
+    "InstructionRef": {
+      "description": "One instruction present on only one side.",
+      "type": "object",
+      "required": [
+        "byte_offset",
+        "pc",
+        "text"
+      ],
+      "properties": {
+        "byte_offset": {
+          "description": "Absolute byte offset in the input file.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "pc": {
+          "description": "Physical program counter within the function.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "text": {
+          "description": "Bounded description of the instruction.",
+          "type": "string"
+        }
+      }
+    },
+    "JumpChange": {
+      "description": "An aligned jump, or a LOADBOOL that skips, that now lands on a different instruction.",
+      "type": "object",
+      "required": [
+        "new_pc",
+        "new_target",
+        "old_pc",
+        "old_target",
+        "registers_differ"
+      ],
+      "properties": {
+        "new_pc": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "new_target": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "old_pc": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "old_target": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "registers_differ": {
+          "description": "Whether the instruction's registers changed too.",
+          "type": "boolean"
+        }
+      }
+    },
+    "MatchBasis": {
+      "description": "Why two functions were treated as versions of each other.",
+      "oneOf": [
+        {
+          "description": "Both are the main function of their chunk.",
+          "type": "string",
+          "enum": [
+            "root"
+          ]
+        },
+        {
+          "description": "All compared content is equal, including nested functions.",
+          "type": "string",
+          "enum": [
+            "content"
+          ]
+        },
+        {
+          "description": "Both are stored under the same global or field name, and no other function left without an equal counterpart has that name.",
+          "type": "string",
+          "enum": [
+            "name"
+          ]
+        },
+        {
+          "description": "Best remaining candidate by shared instructions; see `similarity`.",
+          "type": "string",
+          "enum": [
+            "similarity"
+          ]
+        }
+      ]
+    },
+    "Omitted": {
+      "description": "Entries left out by the report's size limit.",
+      "type": "object",
+      "required": [
+        "added_constants",
+        "added_instructions",
+        "jump_changes",
+        "removed_constants",
+        "removed_instructions"
+      ],
+      "properties": {
+        "added_constants": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "added_instructions": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "jump_changes": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "removed_constants": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "removed_instructions": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "ParseMode": {
+      "description": "Parsing mode behavior.",
+      "oneOf": [
+        {
+          "description": "Stop and fail immediately at the first invalid condition.",
+          "type": "string",
+          "enum": [
+            "strict"
+          ]
+        },
+        {
+          "description": "Safely record diagnostics and attempt recovery where bounds allow.",
+          "type": "string",
+          "enum": [
+            "permissive"
+          ]
+        }
+      ]
+    },
+    "ResolvedInterpretation": {
+      "description": "Resolved interpretation record capturing base dialect, vendor profile, layout, and selection evidence.",
+      "type": "object",
+      "required": [
+        "base_dialect",
+        "detection_evidence",
+        "parse_mode",
+        "profile",
+        "selection_mode"
+      ],
+      "properties": {
+        "base_dialect": {
+          "description": "Base Lua language dialect (e.g. \"lua5.1\", \"lua5.4\").",
+          "type": "string"
+        },
+        "detection_evidence": {
+          "description": "Human-readable evidence explaining why this dialect/profile was resolved.",
+          "type": "string"
+        },
+        "parse_mode": {
+          "description": "Parse mode (\"strict\" or \"permissive\").",
+          "type": "string"
+        },
+        "patch_or_oracle_version": {
+          "description": "Patch or vendor variant if applicable (e.g. \"lnum32\").",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile": {
+          "description": "Exact resolved profile identifier (e.g. \"lua5.1\", \"lua5.1-lnum32\").",
+          "type": "string"
+        },
+        "profile_version_or_hash": {
+          "description": "Specific profile version or cryptographic specification hash if known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selection_mode": {
+          "description": "How the profile was selected.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/SelectionMode"
+            }
+          ]
+        },
+        "validated_layout": {
+          "description": "Summary of validated architectural layout widths and byte order.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ResourceLimits": {
+      "description": "Resource and safety limits for parsing unknown chunks safely.",
+      "type": "object",
+      "required": [
+        "max_constants_per_proto",
+        "max_diagnostics",
+        "max_input_bytes",
+        "max_instructions_per_proto",
+        "max_nesting_depth",
+        "max_string_bytes",
+        "max_total_instructions",
+        "max_total_prototypes",
+        "max_upvalues_per_proto"
+      ],
+      "properties": {
+        "max_constants_per_proto": {
+          "description": "Maximum constant count per prototype (default 262,144).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_diagnostics": {
+          "description": "Maximum number of diagnostics to collect before terminating early (default 50,000).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_input_bytes": {
+          "description": "Maximum allowed input file size in bytes (default 64 MiB).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_instructions_per_proto": {
+          "description": "Maximum instruction count per prototype (default 1,000,000).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_nesting_depth": {
+          "description": "Maximum recursive prototype nesting depth (default 128).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_string_bytes": {
+          "description": "Maximum single string byte length (default 16 MiB).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_total_instructions": {
+          "description": "Maximum instruction count across the whole chunk (default 2,000,000). Each parsed instruction word costs a few hundred bytes, so this bounds the model's footprint.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_total_prototypes": {
+          "description": "Maximum total number of prototypes across the entire chunk (default 10,000).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_upvalues_per_proto": {
+          "description": "Maximum upvalue count per prototype (default 1,024).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "SelectionMode": {
+      "description": "Selection mode for dialect and profile resolution.",
+      "oneOf": [
+        {
+          "description": "Dialect / profile was automatically detected from bytecode header.",
+          "type": "string",
+          "enum": [
+            "detected"
+          ]
+        },
+        {
+          "description": "Several known profiles share the header, and only this one passed validation.",
+          "type": "string",
+          "enum": [
+            "inferred"
+          ]
+        },
+        {
+          "description": "Dialect / profile was explicitly selected via CLI option or API.",
+          "type": "string",
+          "enum": [
+            "explicit"
+          ]
+        }
+      ]
+    },
+    "Severity": {
+      "description": "Diagnostic severity level.",
+      "oneOf": [
+        {
+          "description": "Informational note or hint.",
+          "type": "string",
+          "enum": [
+            "info"
+          ]
+        },
+        {
+          "description": "Warning about suspicious, unconventional, or non-fatal condition.",
+          "type": "string",
+          "enum": [
+            "warning"
+          ]
+        },
+        {
+          "description": "Error indicating structural invalidity or parsing failure.",
+          "type": "string",
+          "enum": [
+            "error"
+          ]
+        }
+      ]
+    },
+    "SourceLocation": {
+      "description": "Source byte location and raw byte representation of a field or instruction.",
+      "type": "object",
+      "required": [
+        "byte_length",
+        "byte_offset",
+        "raw_hex"
+      ],
+      "properties": {
+        "byte_length": {
+          "description": "Encoded length in bytes.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "byte_offset": {
+          "description": "Absolute byte offset in the input chunk.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "raw_hex": {
+          "description": "Lowercase hex encoding of the raw bytes.",
+          "type": "string"
+        }
+      }
+    },
+    "StableId": {
+      "type": "string"
+    }
+  }
+}

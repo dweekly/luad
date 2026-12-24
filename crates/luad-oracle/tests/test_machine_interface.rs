@@ -114,6 +114,7 @@ fn test_schema_goldens_consistency() {
         ("origins", "origins.schema.json"),
         ("xrefs", "xrefs.schema.json"),
         ("diff", "diff.schema.json"),
+        ("diff-align", "diff-align.schema.json"),
         ("diagnostic", "diagnostic.schema.json"),
         ("export", "export.schema.json"),
     ];

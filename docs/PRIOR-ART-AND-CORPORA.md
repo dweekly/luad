@@ -62,6 +62,25 @@ matches for the other marker. Pandoc parsed the matching marker as a
 The application check establishes the marker's meaning. This was an internal
 trial with a locally compiled reader. [Pandoc custom readers](https://pandoc.org/custom-readers.html)
 
+### Comparing two firmware versions, 2026-12-24
+
+The question was trial task T3: which functions changed between `luci.util` in 22.03 and
+23.05? Inputs are the two vendored sources, compiled and stripped. These are internal
+runs, made to find where `luad` loses.
+
+| Tool | Stock 5.1 build | OpenWrt LNUM32 build |
+|---|---|---|
+| `luad` 0.5.0 `diff` | 2,273 lines, almost all shifted constants | not run |
+| unluac 2.0.0 (crates.io), decompile both, then `diff` | 250 lines, readable; most are shifted line comments | refuses the file: `invalid constant tag 9` |
+| Rizin 0.10.0 development, `cda4b0e` | refuses the file: `Truncated Code` | lists strings and sections; full analysis (`aaa`) and `rz-diff -A` crashed on both files |
+| `luad diff --align` | 70 lines, five functions named | same functions |
+
+`luad` 0.5.0 lost this task on stock files. Decompiled source is easier to read than an
+instruction list, and `--align` does not change that. unluac read none of the 12 trial
+firmware files that contain an LNUM integer constant, and it read the one without. Rizin
+listed functions, strings and cross-references for the LNUM32 `luci/sys.lua`. The Rizin
+results describe one unreleased revision.
+
 ### Cache, toolchain and release-artifact trials, 2026-11-22
 
 The trials used the published macOS ARM64 0.4.1 binary. The local CLI at

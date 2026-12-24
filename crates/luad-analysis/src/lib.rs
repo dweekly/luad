@@ -1,5 +1,6 @@
 //! Analysis engine for CFG, Dominators, Xrefs, Query, Chunk Diffing, and Callee Resolution.
 
+pub mod align;
 mod call_frame;
 pub mod callees;
 pub mod callers;
@@ -14,6 +15,10 @@ pub mod query;
 mod trusted_init;
 pub mod xrefs;
 
+pub use align::{
+    align_chunks, AlignError, AlignedDiff, AlignmentSummary, FunctionDiff, FunctionRef,
+    FunctionStatus, InstructionHunk, InstructionRef, JumpChange, MatchBasis, Omitted,
+};
 pub use callees::{
     analyze_callees, analyze_chunk_callees, analyze_chunk_callees_with_mutation_budget,
     CalleeAnalysis, CalleeFact, CalleeLookupKind, CalleeResolution, CalleeUnresolvedReason,
