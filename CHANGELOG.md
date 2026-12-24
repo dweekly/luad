@@ -31,8 +31,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - `cfg` no longer shows a fallthrough edge after an instruction that always sends control
   elsewhere: Lua 5.1 `FORPREP`, `LOADBOOL` with a nonzero C, and Lua 5.4 `TFORPREP` and
   `LFALSESKIP`. Their one edge is now an `UnconditionalJump`, and dominators change to match.
-  `origins`, `callers` and `export` drop values that only the false edge allowed. These
-  instructions have a new field in structured output, `always_transfers: true`.
+  `origins`, `callers` and `export` drop values that only the false edge allowed. In
+  `explain -f json` these instructions have a new field, `always_transfers: true`.
 - `callees` no longer treats two table keys that are NaN as the same key.
 - `disasm -f json` lists at most 10,000 instruction problems per file in the `diagnostics`
   of its prototypes, then a `CORE-LIMIT-003` entry. Each instruction still carries its own.
