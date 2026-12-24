@@ -3,19 +3,22 @@
 All notable changes are documented here. `luad` is a 0.x experimental tool: no dialect
 is promoted to a supported tier and no interface carries a compatibility promise yet.
 
-## Unreleased
+## 0.6.0 — 2026-12-24
 
-- `convert FILE -o COPY` writes a standard Lua 5.1 copy of a vendor chunk, for tools
-  that only read the standard format, such as many decompilers. It works on every Lua 5.1
-  profile luad reads that stores 8-byte floating-point numbers, including TP-Link Archer
-  files with renumbered opcodes. Before anything is written, instructions, constants and
-  debug data are compared with the original, and the copy is checked against stock Lua's
-  loading rules. Given a folder, it converts every compiled
-  Lua 5.1 file in it and keeps the layout.
-- luad no longer crashes when it has something to say on stderr and nothing reads it, as in
-  `luad … 2>&1 | head -1`. If the reader leaves once a command has finished its work,
-  luad exits with that command's usual code; it used to exit 0. If the reader leaves sooner,
-  luad stops and exits 0, as before, except that `convert` finishes first.
+- `luad convert FILE -o COPY` writes a standard Lua 5.1 copy of a router's compiled Lua, for
+  decompilers and other tools that read only the standard format. Given a folder, it converts
+  every compiled Lua 5.1 file in it and keeps the layout. Before it writes a copy, luad
+  compares its instructions, constants and debug data with the original and checks it against
+  stock Lua's loading rules. It works on every Lua 5.1 format luad reads that stores 8-byte
+  floating-point numbers, including TP-Link Archer files with renumbered opcodes.
+  - We tried it on 811 files from four TP-Link Archer and two Netgear Orbi images. The
+    decompiler unluac 1.3.0 gave source for none of them as shipped, and for all of them after
+    conversion. That source can still contain the decompiler's own mistakes.
+- luad no longer crashes when it has a message for stderr and nothing reads it, as in
+  `luad … 2>&1 | head -1`. If only the last of the output can't be delivered because the
+  reader has gone, luad now exits with the command's usual code instead of 0. If it finds that
+  out while still working, it stops and exits 0, as before, except that `convert` finishes
+  first.
 - luad reads compiled Lua from EdgeTX and OpenTX radios and from GL.iNet routers' Lua 5.3
   and 5.4 packages. Release 0.5.0 refuses every one of the 549 files we collected. They are
   the `lua5.2`, `lua5.3` and `lua5.4` dialects with a different file layout, so no option is
@@ -35,6 +38,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - Lua 5.4 text disassembly prints jump targets in the same zero-based numbering as its
   own instruction column. They were one higher, following `luac`. JSON `jump_target`
   values were already zero-based; only the `TFORPREP` one above changed.
+- Lua 5.4 disassembly shows a new table's array size as `luac` does: 3 for `{1, 2, 3}`, where
+  it showed 4.
 - Lua 5.4 validation now rejects constant operands past the end of the constant table, and
   companion words that are missing, stand alone or name an event that isn't arithmetic
   (`L54-VAL-COMPANION-001`). It also rejects loops that jump outside the function, table
