@@ -392,6 +392,45 @@ td:first-child { font-family: var(--mono); color: var(--amber-soft); white-space
 }
 .credit p { font-size: .9rem; color: var(--dim); margin: 0; max-width: none; }
 
+/* ---------- release blog ---------- */
+
+.masthead .blog-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: .55rem;
+  color: var(--text);
+  font-weight: 600;
+}
+.blog-main {
+  max-width: 52rem;
+  padding-block: clamp(3rem, 8vw, 6rem);
+  overflow-wrap: break-word;
+}
+.blog-main h1 {
+  font-family: var(--display);
+  font-size: clamp(2rem, 5vw, 3.4rem);
+  letter-spacing: -.045em;
+  line-height: 1.12;
+  margin: 0 0 1.4rem;
+  text-wrap: balance;
+}
+.blog-intro, .release-list li > p:last-child { color: var(--dim); }
+.release-list { list-style: none; padding: 0; margin: 2.5rem 0 0; }
+.release-list li { border-top: 1px solid var(--line); padding: 1.7rem 0; }
+.release-list h2 { font-size: clamp(1.25rem, 3vw, 1.65rem); margin: 0; }
+.release-list li > p:last-child { margin: .65rem 0 0; }
+.blog-meta {
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: .84rem;
+  margin: 0 0 .7rem;
+}
+.release-post p + p { margin-top: 1.2em; }
+.release-post h2 { margin: 2.4rem 0 1rem; }
+.release-post .blog-links { margin-top: 2rem; }
+.blog-links { font-size: .95rem; }
+.blog-main > nav { padding-top: 1rem; border-top: 1px solid var(--line); }
+
 /* ---------- footer ---------- */
 
 footer {

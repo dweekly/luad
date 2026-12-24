@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Check which closure writes a captured variable · luad</title>
+  <meta name="description" content="Use a stripped Lua 5.1 fixture from unluac-rs to check a decompiler’s choice of variable.">
+  <meta name="color-scheme" content="dark">
+  <link rel="canonical" href="https://dweekly.github.io/luad/blog/0.1.0/">
+  <link rel="icon" href="../../favicon.ico" sizes="any">
+  <link rel="stylesheet" href="../../styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap">
+  <header class="shell masthead">
+    <a class="blog-brand" href="../../"><img src="../../logo.png" width="30" height="30" alt=""> luad</a>
+    <nav aria-label="Primary">
+      <a href="../">Release blog</a>
+      <a href="../../#install">Install</a>
+      <a href="https://github.com/dweekly/luad">GitHub</a>
+    </nav>
+  </header>
+  <main class="shell blog-main" id="main">
+    <article class="release-post">
+      <p class="blog-meta">luad 0.1.0 · Released <time datetime="2026-09-16T22:39:17Z">September 16, 2026</time></p>
+      <h1>Check which closure writes a captured variable</h1>
+      <p>A decompiler has given the same local variable to two nested functions. Is that what the compiler wrote? Start with the binding in the bytecode. Lua calls a variable captured from an enclosing function an <em>upvalue</em>. Its name can disappear when a file is stripped, but the instructions still have to say where its value comes from.</p>
+      <p>We replayed this check with luad 0.1.0 on a later unluac-rs regression fixture, compiled locally with stock Lua 5.1.5 and stripped of debug names. Run this for the first child function, then change the last child index from <code>0</code> to <code>1</code> for its sibling.</p>
+      <pre><code>luad xrefs slot-reuse.luac --to proto:0/0/0:upvalue:0 -f json</code></pre>
+      <p>Both results point to slot 3 in the parent. The first child reads the captured value. The second also writes it, at instruction 2 in its own body. That gives you two facts to check in the reconstructed code even if the decompiler invented perfectly reasonable names. The slot number by itself won’t tell you the variable’s lifetime. In this fixture the official Lua listing also shows where the compiler closes the capture before the loop repeats.</p>
+      <p>For an unfamiliar file, run <code>luad inspect FILE</code> before choosing a lister. The first release recognized both stock Lua 5.1 and the 32-bit OpenWrt variant. Its layout reports on some Lua 5.2 and 5.3 inputs were unreliable. <a href="https://github.com/x3zvawq/unluac-rs/blob/76d1452359b207c2a6fdec3c7c894152c7a61374/tests/case_closures/identity_06_close_capture_post_slot_reuse.lua">Decompiler test source</a>.</p>
+      <p><strong>Update, December 2026:</strong> this version can print wrong listings for TP-Link Archer firmware without an overall warning. <a href="../0.5.0/">Use 0.5.0 or later for those files</a>.</p>
+      <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.1.0">Full release notes and downloads for 0.1.0</a></p>
+    </article>
+    <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>
+  </main>
+</div>
+</body>
+</html>

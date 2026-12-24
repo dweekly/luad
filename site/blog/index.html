@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Release blog · luad</title>
+  <meta name="description" content="Practical release notes for Lua reverse engineers inspecting firmware, compiled libraries, plugins, and application caches.">
+  <meta name="color-scheme" content="dark">
+  <link rel="canonical" href="https://dweekly.github.io/luad/blog/">
+  <link rel="icon" href="../favicon.ico" sizes="any">
+  <link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap">
+  <header class="shell masthead">
+    <a class="blog-brand" href="../"><img src="../logo.png" width="30" height="30" alt=""> luad</a>
+    <nav aria-label="Primary">
+      <a href="./" aria-current="page">Release blog</a>
+      <a href="../#install">Install</a>
+      <a href="https://github.com/dweekly/luad">GitHub</a>
+    </nav>
+  </header>
+  <main class="shell blog-main" id="main">
+    <h1>Release blog</h1>
+    <p class="blog-intro">Working with compiled Lua? Start with the file on your desk and the question you need to answer. These guides use router modules, packaged plugins, generated caches, and stripped test builds. Dates are the days the releases shipped, in Pacific time.</p>
+    <p class="blog-intro">Releases before 0.5.0 can print wrong listings for TP-Link Archer firmware without an overall warning. <a href="0.5.0/">Read what was affected</a>.</p>
+    <ol class="release-list">
+      <li><p class="blog-meta">v0.5.0 · <time datetime="2026-12-24">December 24, 2026</time></p>
+        <h2><a href="0.5.0/">Can you trust this listing of a router’s Lua file?</a></h2>
+        <p>Earlier luad releases misread compiled Lua from some TP-Link Archer routers. See what went wrong in one file, and what 0.5.0 prints.</p></li>
+      <li><p class="blog-meta">v0.4.2 · <time datetime="2026-11-23T03:49:50Z">November 22, 2026</time></p>
+        <h2><a href="0.4.2/">Which VLC playlist reader mentions /dev/radio0?</a></h2>
+        <p>Locate a tuner path in a shipped Debian package. Then use a stripped Pandoc reader to trace a string to its instruction.</p></li>
+      <li><p class="blog-meta">v0.4.1 · <time datetime="2026-10-28T18:38:25Z">October 28, 2026</time></p>
+        <h2><a href="0.4.1/">Trace calls across LuCI modules that load helpers</a></h2>
+        <p>Nine calls to an HTTP helper appear under one explicit assumption. Here’s how to decide whether to count them.</p></li>
+      <li><p class="blog-meta">v0.4.0 · <time datetime="2026-10-27T18:17:56Z">October 27, 2026</time></p>
+        <h2><a href="0.4.0/">Find the callers of a stripped JSON error formatter</a></h2>
+        <p>Trace twelve calls back to json.lua’s formatter, then see why a LuaSocket callback can have an empty caller list.</p></li>
+      <li><p class="blog-meta">v0.3.1 · <time datetime="2026-09-19T18:21:04Z">September 19, 2026</time></p>
+        <h2><a href="0.3.1/">Recover a call argument after a Lua loop</a></h2>
+        <p>Use the call site and its inputs to decide which parts of a stripped function you can reconstruct.</p></li>
+      <li><p class="blog-meta">v0.3.0 · <time datetime="2026-09-18T21:47:44Z">September 18, 2026</time></p>
+        <h2><a href="0.3.0/">Find which stripped Lua module contains an error message</a></h2>
+        <p>Search json.lua, LuaSocket, and argparse in one pass, then take the matching constant back to its function.</p></li>
+      <li><p class="blog-meta">v0.2.0 · <time datetime="2026-09-18T06:19:40Z">September 17, 2026</time></p>
+        <h2><a href="0.2.0/">Check whether a font made it into a compiled LuaTeX cache</a></h2>
+        <p>Read a Lua 5.3 font index and check a filename against the bytes in the cache.</p></li>
+      <li><p class="blog-meta">v0.1.0 · <time datetime="2026-09-16T22:39:17Z">September 16, 2026</time></p>
+        <h2><a href="0.1.0/">Check which closure writes a captured variable</a></h2>
+        <p>Use a stripped Lua 5.1 fixture from unluac-rs to check a decompiler’s choice of variable.</p></li>
+    </ol>
+  </main>
+</div>
+</body>
+</html>

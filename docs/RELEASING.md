@@ -2,7 +2,7 @@
 
 Status: release policy and operational checklist.
 
-Fresh as of: 2026-10-28.
+Fresh as of: 2026-11-23.
 
 Revalidate or delete when: the release target matrix, qualification lifecycle, package
 platforms, artifact channel, compatibility policy, signing/checksum policy, release
@@ -22,6 +22,16 @@ section that becomes the release notes) gets a plain-English editing pass before
 version PR merges. Cut stock phrasing such as em-dash asides, bolded list headers and
 "not X but Y" sentences. Then check each rewritten sentence against the original,
 because plain rewrites of technical claims are where meaning drifts.
+
+After a version ships, add a short post in `site/blog/<version>/index.html`
+and link it from the top of `site/blog/index.html`. Write for someone inspecting
+compiled Lua. Name the question they came to answer in the title. Identify the
+artifact and whether it shipped as bytecode, came from an application cache, or
+was compiled locally. Show a command, the answer it returned, and what else the
+reader would need to establish behavior. Date later examples as retrospectives
+and check commands against the release they illustrate. Link to the tagged
+release for the full change list. Use its GitHub `publishedAt` in the HTML time element
+and display its calendar date in America/Los_Angeles.
 
 **1.0 remains stopped.** No exact target is promoted, and the public-contract,
 extended-fuzz, security-review, target-qualification, and final-candidate evidence has
