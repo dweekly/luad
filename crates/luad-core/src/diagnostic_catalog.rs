@@ -79,6 +79,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         suggested_action: "Increase max link facts limit or export chunks individually.",
     },
     StaticDiagnosticDescriptor {
+        code: "ANA-LIMIT-003",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Analysis,
+        semantics: "A function reached an analysis limit, so accesses to fields of its parameters are missing from its origin facts.",
+        suggested_action: "Treat the parameter field facts of functions marked `parameter_fields_incomplete` as incomplete, and use `luad disasm` to read them.",
+    },
+    StaticDiagnosticDescriptor {
         code: "ANA-PRECOND-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Analysis,

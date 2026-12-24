@@ -9,6 +9,7 @@ pub mod cfg;
 pub mod diff;
 mod later_writes;
 pub mod linking;
+mod merge_tree;
 pub mod origins;
 pub mod prototype_identity;
 pub mod query;

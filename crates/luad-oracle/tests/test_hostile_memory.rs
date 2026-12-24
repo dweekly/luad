@@ -301,3 +301,66 @@ fn test_stores_listed_per_call_stop_at_a_budget() {
         &commands,
     );
 }
+
+/// Two registers copied into each other `copies` times, so both carry a long history.
+fn swap_history(first: u32, copies: usize) -> Vec<u32> {
+    let mut code = vec![first];
+    for _ in 0..copies {
+        code.extend([i_abc(OP_MOVE, 1, 0, 0), i_abc(OP_MOVE, 0, 1, 0)]);
+    }
+    code
+}
+
+#[test]
+fn test_history_of_a_single_store_is_not_copied_per_call_without_limit() {
+    // Each function has its own global, so a limit per function or per name would not hold.
+    let functions: Vec<_> = (0..8u32)
+        .map(|index| {
+            let mut code = swap_history(i_abx(OP_CLOSURE, 0, 0), 500);
+            code.push(i_abx(OP_SETGLOBAL, 0, 0));
+            for _ in 0..1_000 {
+                code.extend([i_abx(OP_GETGLOBAL, 0, 0), i_abc(OP_CALL, 0, 1, 1)]);
+            }
+            let name = string_constant(format!("f{index}").as_bytes());
+            let child = function(false, &with_return(Vec::new()), &[], &[]);
+            function(false, &with_return(code), &[name], &[child])
+        })
+        .collect();
+    let main = with_return((0..8).map(|index| i_abx(OP_CLOSURE, 0, index)).collect());
+    let commands: [&[&str]; 2] = [
+        &["callgraph", "-f", "json"],
+        &["xrefs", "-f", "json", "--to-string", "f1"],
+    ];
+    assert_commands(
+        "one-store-each.luac",
+        &chunk(function(true, &main, &[], &functions)),
+        BUDGET_KIB,
+        0,
+        &commands,
+    );
+}
+
+#[test]
+fn test_history_of_a_captured_value_is_not_copied_per_closure_without_limit() {
+    // A closure that captures register 0, 800 times over.
+    let mut code = swap_history(i_abx(OP_GETGLOBAL, 0, 0), 800);
+    for index in 0..800 {
+        code.extend([i_abx(OP_CLOSURE, 1, index), i_abc(OP_MOVE, 0, 0, 0)]);
+    }
+    let mut child = function(false, &with_return(Vec::new()), &[], &[]);
+    // The upvalue count follows the source name and the two line numbers.
+    child[8 + 4 + 4] = 1;
+    let commands: [&[&str]; 2] = [&["callees", "-f", "json"], &["origins", "-f", "json"]];
+    assert_commands(
+        "captures.luac",
+        &chunk(function(
+            true,
+            &with_return(code),
+            &[string_constant(b"print")],
+            &vec![child; 800],
+        )),
+        BUDGET_KIB,
+        0,
+        &commands,
+    );
+}

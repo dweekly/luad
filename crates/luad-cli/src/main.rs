@@ -243,6 +243,7 @@ fn is_resource_limit_code(code: &str) -> bool {
             | "CORE-COUNT-001"
             | "ANA-LIMIT-001"
             | "ANA-LIMIT-002"
+            | "ANA-LIMIT-003"
             | "L51-CODE-001"
             | "L51-CONST-001"
             | "L51-PROTO-001"
@@ -384,13 +385,6 @@ fn failed_validation_exit(chunk: &Chunk) -> Option<ExitCode> {
         Verdict::Invalid => Some(ExitCode::InvalidInput),
         _ => None,
     }
-}
-
-fn error_diagnostic_count(diagnostics: &[Diagnostic]) -> usize {
-    diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .count()
 }
 
 /// Most diagnostics a chunk keeps. A full list may have dropped some.
@@ -927,7 +921,7 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
             let summary = JsonlSummaryRecord {
                 record_type: "summary".to_string(),
                 total_records: target_proto.instructions.len(),
-                diagnostic_count: diagnostics.len(),
+                diagnostic_count: diagnostics.len() + listing.dropped_diagnostics(),
                 is_truncated: false,
             };
             render::print_json_line(&summary, writer)?;
@@ -941,7 +935,7 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
         }
     }
 
-    let errors = error_diagnostic_count(listing.diagnostics());
+    let errors = listing.error_count();
     if failed_validation_exit(&chunk).is_none() && errors > 0 {
         eprintln!(
             "{}: {}: disassembly as '{}' found {errors} errors; the output may be wrong",
@@ -1656,16 +1650,21 @@ fn handle_origins(args: OriginsArgs, writer: &mut impl io::Write) -> io::Result<
         .iter()
         .map(|prototype| prototype.calls.len() + prototype.parameter_fields.len())
         .sum();
+    let limit = analysis.limit_diagnostic();
+    if let Some(diagnostic) = &limit {
+        eprintln!(
+            "{}: {}: {}",
+            "warning".yellow().bold(),
+            args.file,
+            diagnostic.message
+        );
+    }
+    let mut diagnostics = chunk.diagnostics.clone();
+    diagnostics.extend(limit.clone());
     match args.format {
         OutputFormat::Text => render::render_origins(&analysis, writer)?,
         OutputFormat::Json => render::print_json(
-            &wrap_document(
-                identity,
-                interpretation,
-                config,
-                analysis,
-                chunk.diagnostics.clone(),
-            ),
+            &wrap_document(identity, interpretation, config, analysis, diagnostics),
             writer,
         )?,
         OutputFormat::Jsonl => {
@@ -1706,8 +1705,8 @@ fn handle_origins(args: OriginsArgs, writer: &mut impl io::Write) -> io::Result<
             let summary = JsonlSummaryRecord {
                 record_type: "summary".to_string(),
                 total_records: total_calls,
-                diagnostic_count: chunk.diagnostics.len(),
-                is_truncated: false,
+                diagnostic_count: diagnostics.len(),
+                is_truncated: limit.is_some(),
             };
             render::print_json_line(&summary, writer)?;
         }
@@ -1716,7 +1715,11 @@ fn handle_origins(args: OriginsArgs, writer: &mut impl io::Write) -> io::Result<
             return Ok(ExitCode::UsageError);
         }
     }
-    Ok(ExitCode::Success)
+    Ok(if limit.is_some() {
+        ExitCode::LimitExceeded
+    } else {
+        ExitCode::Success
+    })
 }
 
 fn collect_string_targets<'a>(
@@ -3380,7 +3383,11 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
         drop(emitter);
 
         let mut file_diagnostics = chunk.diagnostics.clone();
-        for diag in link_diagnostics {
+        let limit = origin_analysis
+            .as_ref()
+            .and_then(luad_analysis::ChunkOriginAnalysis::limit_diagnostic);
+        let facts_missing = limit.is_some();
+        for diag in link_diagnostics.into_iter().chain(limit) {
             if !file_diagnostics.iter().any(|d| d.code == diag.code) {
                 file_diagnostics.push(diag);
             }
@@ -3401,7 +3408,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
         succeeded_count += 1;
         total_instructions += instruction_count;
 
-        let is_truncated = emitted_count < available_fact_count;
+        let is_truncated = facts_missing || emitted_count < available_fact_count;
         let end_rec = FileEndRecord {
             record_type: "file_end".to_string(),
             path: identity.path.clone(),

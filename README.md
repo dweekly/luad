@@ -263,11 +263,9 @@ interpreted correctly or that every vendor layout works. The
 something is exploitable, or keep notes between runs. Other tools do those jobs, and
 [the roadmap](ROADMAP.md) suggests which.
 
-Memory use follows the size of the file, not how often the file refers to itself. In a
-test, a 1 MB file built to use one large string 4,000 times peaked at about 15 MB in every
-command, where 0.5.0 needed almost 8 GB. The multiple can still be large: a file that is
-nearly all code takes roughly 40 times its size, and analysis commands up to about 100
-times. Text and JSON output can be far larger than the input, because each
+A small file can still need far more memory than its size. In our tests, a 4 MB file that
+holds nothing but a million calls took 180 MB in `disasm`, 1.4 GB in `callees` and
+`origins`, and 1.8 GB in `export`. Text and JSON output can be far larger than the input, because each
 instruction repeats the constant it uses, and a file built for the purpose can still make
 `origins` and `export` run for minutes. Run luad under time, memory and output limits on
 files you don't trust.

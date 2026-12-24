@@ -647,6 +647,17 @@ These facts are emitted on every output path: inside each prototype in the `orig
 formats, and as `parameter_field` records by `origins --format jsonl` and by `export`, where
 they belong to the `origin` fact family.
 
+A limit can stop the analysis of a function before its accesses are found. The prototype then
+has `parameter_fields_incomplete: true`, and the output carries one `ANA-LIMIT-003` diagnostic
+that says how many functions are affected. `origins` and `export` exit 5, and the `origins`
+summary record and the `export` `file_end` record have `is_truncated: true`. The flag is
+absent when the list is complete, and a function that cannot access a field of a parameter
+never sets it.
+
+One file also has a budget for the arguments it reports. A call past that budget keeps its
+number of arguments, each `unknown` with the reason `analysis-limit`. Past another 500,000
+such arguments the `argument_window` is `open` with the same reason.
+
 A conditional register write is resolved per edge rather than per instruction. `TESTSET` is
 the only Lua 5.1 instruction whose sole effect is a write that one outgoing edge skips, and
 its two outcomes reach different successors: the assigned value on the edge that performs the

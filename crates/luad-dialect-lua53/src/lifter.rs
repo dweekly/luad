@@ -138,6 +138,9 @@ fn lift_instruction_53(
             writes.push(EffectTarget::Register { index: raw.a });
             let val = raw.b != 0;
             explanation = if raw.c != 0 {
+                implicit_effects.push(ImplicitEffect::ConditionalSkip {
+                    skip_target_pc: pc + 2,
+                });
                 format!(
                     "Load boolean {} into R({}) and skip next instruction",
                     val, raw.a
