@@ -504,7 +504,9 @@ with `--semantic`, and other dialects exit 4.
   `similarity`. A similarity pair is a guess, and `similarity` gives the share of
   instructions and equal nested functions the two have in common (at least 0.5). `name`
   means the global or field the parent stores the new function under, when no other
-  function of that parent still without an equal counterpart has that name.
+  function of that parent still without an equal counterpart has that name. A
+  function that no instruction creates, which `luac` never writes, only matches an exact
+  copy.
 - `instruction_hunks` holds removed and added instructions, each with its `pc` on its own
   side and its byte offset in that file. Instructions are matched with constants compared
   by value and with register numbers ignored. `register_only_changes` counts matched

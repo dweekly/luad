@@ -1088,15 +1088,69 @@ fn numbering_never_decides_between_matches() {
         }
         chunk
     };
-    // Both new functions hold the same instructions as the old one, in another order.
-    let old = unused(&["a() b() c()"]);
-    let bodies = ["a() c() b()", "c() b() a()"];
-    let (a, b) = (
-        align_chunks(&old, &unused(&bodies)).unwrap(),
-        align_chunks(&old, &unused(&[bodies[1], bodies[0]])).unwrap(),
-    );
-    assert_eq!((a.summary.changed, a.summary.added), (1, 1));
+    // Nothing creates these, so there is no order or name to match similar ones by.
+    let old = unused(&["a() b() c()", "return 1"]);
+    let bodies = ["a() c() b()", "return 1", "c() b() a()"];
+    let new = unused(&bodies);
+    let report = align_chunks(&old, &new).unwrap();
+    assert_eq!((report.summary.added, report.summary.removed), (2, 1));
+    // Neither their numbers, nor unused instruction bits, nor the order of their constants
+    // changes the report.
+    let mut bits = new.clone();
+    let returns = &mut bits.main_proto.protos[0].instructions;
+    returns.last_mut().unwrap().raw_word |= 1 << 14;
+    let mut pool = new.clone();
+    let function = &mut pool.main_proto.protos[2];
+    function.constants.reverse();
+    let last = function.constants.len() as u32 - 1;
+    for word in &mut function.instructions {
+        if word.raw_word & 0x3f == 5 {
+            word.raw_word = word.raw_word & 0x3fff | (last - (word.raw_word >> 14)) << 14;
+        }
+    }
+    for other in [&unused(&[bodies[2], bodies[0], bodies[1]]), &bits, &pool] {
+        assert!(align_chunks(&new, other).unwrap().is_identical);
+        let found = align_chunks(&old, other).unwrap();
+        assert_eq!(found.summary, report.summary);
+        assert!(found.is_complete);
+    }
+    // Equal functions on different lines. Which one is new depends on the lines alone.
+    let old = unused(&["return 1"]);
+    let mut new = unused(&["return 1", "return 1"]);
+    new.main_proto.protos[0].line_defined = 20;
+    new.main_proto.protos[1].line_defined = 10;
+    let (a, mut swapped) = (align_chunks(&old, &new).unwrap(), new);
+    swapped.main_proto.protos.reverse();
+    let b = align_chunks(&old, &swapped).unwrap();
+    assert_eq!(a.summary.added, 1);
     assert_eq!(without_places(&a), without_places(&b));
+}
+
+/// Every `CLOSURE` in the report names the child its instruction word selects.
+fn check_closure_targets(diff: &AlignedDiff, old: &Chunk, new: &Chunk) {
+    fn find<'a>(proto: &'a Prototype, id: &StableId) -> Option<&'a Prototype> {
+        let mut children = proto.protos.iter();
+        (proto.id == *id)
+            .then_some(proto)
+            .or_else(|| children.find_map(|child| find(child, id)))
+    }
+    for function in &diff.functions {
+        let (Some(a), Some(b)) = (&function.old, &function.new) else {
+            continue;
+        };
+        let a = find(&old.main_proto, &a.id).unwrap();
+        let b = find(&new.main_proto, &b.id).unwrap();
+        for hunk in &function.instruction_hunks {
+            for (proto, side) in [(a, &hunk.removed), (b, &hunk.added)] {
+                for entry in side.iter().filter(|e| e.text.starts_with("CLOSURE")) {
+                    let child = (proto.instructions[entry.pc].raw_word >> 14) as usize;
+                    let target = proto.protos[child].id.to_string();
+                    let printed = entry.text.rsplit(' ').next().unwrap();
+                    assert_eq!(target, format!("proto:{printed}"));
+                }
+            }
+        }
+    }
 }
 
 /// Function numbering is not compared, so it must not change what is reported either. Few
@@ -1153,6 +1207,7 @@ fn numbering_never_changes_the_report() {
             assert_eq!(expected.summary, found.summary, "{case}");
             assert_eq!(expected.is_complete, found.is_complete, "{case}");
         }
+        check_closure_targets(&expected, &old, &new);
         // A function reported as removed has no copy among the added ones.
         let (mut olds, mut news) = (HashMap::new(), HashMap::new());
         signatures(&old.main_proto, &mut olds);

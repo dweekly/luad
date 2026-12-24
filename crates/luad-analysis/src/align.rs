@@ -13,7 +13,6 @@ use luad_dialect_lua51::opcodes::{Opcode51, RawInstruction51};
 use luad_dialect_lua51::roles::{discover_roles_lua51, Lua51PhysicalRole};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// Smallest shared share of instructions that pairs two functions by similarity.
 pub const MIN_SIMILARITY: f64 = 0.5;
@@ -325,47 +324,42 @@ impl Interner {
     }
 
     fn constant(&mut self, value: &ConstantValue, unify_numbers: bool) -> u32 {
-        let next = self.constants.len() as u32;
-        let key = constant_key(value, unify_numbers);
-        *self.constants.entry(key).or_insert(next)
-    }
-}
-
-/// Bytes that are equal exactly when two constants count as equal.
-fn constant_key(value: &ConstantValue, unify_numbers: bool) -> Vec<u8> {
-    let number = |tag: u8, bits: u64| {
-        let mut key = vec![tag];
-        key.extend_from_slice(&bits.to_be_bytes());
-        key
-    };
-    match value {
-        ConstantValue::Nil => vec![0],
-        ConstantValue::Boolean(v) => vec![1, u8::from(*v)],
-        // Profiles that store whole numbers differently still mean the same number.
-        ConstantValue::Integer { val, .. }
-            if unify_numbers && (*val as f64) as i128 == i128::from(*val) =>
-        {
-            number(3, (*val as f64).to_bits())
-        }
-        ConstantValue::Integer { val, .. } => number(2, *val as u64),
-        // Widening a 4-byte NaN can change its bits, so the stored bytes count too.
-        ConstantValue::Float {
-            val,
-            raw_hex,
-            is_nan,
-            ..
-        } => {
-            let mut key = number(3, val.to_bits());
-            if *is_nan {
-                key.extend_from_slice(raw_hex.as_bytes());
+        let number = |tag: u8, bits: u64| {
+            let mut key = vec![tag];
+            key.extend_from_slice(&bits.to_be_bytes());
+            key
+        };
+        let key = match value {
+            ConstantValue::Nil => vec![0],
+            ConstantValue::Boolean(v) => vec![1, u8::from(*v)],
+            // Profiles that store whole numbers differently still mean the same number.
+            ConstantValue::Integer { val, .. }
+                if unify_numbers && (*val as f64) as i128 == i128::from(*val) =>
+            {
+                number(3, (*val as f64).to_bits())
             }
-            key
-        }
-        ConstantValue::ShortString(s) | ConstantValue::LongString(s) => {
-            let mut key = vec![4];
-            key.extend_from_slice(&s.raw_bytes);
-            key
-        }
+            ConstantValue::Integer { val, .. } => number(2, *val as u64),
+            // Widening a 4-byte NaN can change its bits, so the stored bytes count too.
+            ConstantValue::Float {
+                val,
+                raw_hex,
+                is_nan,
+                ..
+            } => {
+                let mut key = number(3, val.to_bits());
+                if *is_nan {
+                    key.extend_from_slice(raw_hex.as_bytes());
+                }
+                key
+            }
+            ConstantValue::ShortString(s) | ConstantValue::LongString(s) => {
+                let mut key = vec![4];
+                key.extend_from_slice(&s.raw_bytes);
+                key
+            }
+        };
+        let next = self.constants.len() as u32;
+        *self.constants.entry(key).or_insert(next)
     }
 }
 
@@ -392,12 +386,11 @@ struct Function<'a> {
     jump_at: BTreeMap<usize, usize>,
     /// Content of this function and everything nested in it.
     digest: u32,
-    /// Orders functions by content. Unlike `digest`, it doesn't depend on which function was
-    /// read first. Functions with equal digests can differ here, so it never decides equality.
-    rank: [u8; 32],
-    /// Children in the order CLOSURE instructions first reach them, then the unreached
-    /// ones by content. Independent of how the compiler numbered them.
+    /// Children in the order CLOSURE instructions first reach them, then the unused ones,
+    /// which no instruction creates. Independent of how the compiler numbered them.
     ordered_children: Vec<usize>,
+    /// How many of `ordered_children` an instruction creates.
+    created: usize,
 }
 
 fn stored_name(
@@ -454,8 +447,8 @@ fn index<'a>(
         child_at: BTreeMap::new(),
         jump_at: BTreeMap::new(),
         digest: 0,
-        rank: [0; 32],
         ordered_children: Vec::new(),
+        created: 0,
     });
     let roles = discover_roles_lua51(proto).roles;
     let constants: Vec<u32> = proto
@@ -543,42 +536,18 @@ fn index<'a>(
             key.extend([ordinal, i64::from(out[child].digest)]);
         }
     }
-    let mut unreached: Vec<usize> = children.clone();
-    unreached.retain(|child| !first_use.contains_key(child));
-    unreached.sort_by_key(|&child| out[child].digest);
+    let created = ordered_children.len();
+    let mut unused: Vec<usize> = children.clone();
+    unused.retain(|child| !first_use.contains_key(child));
+    // Equal functions can still be told apart by their lines, so those settle ties.
+    unused.sort_by_cached_key(|&child| {
+        let nested = subtree(out, child).into_iter();
+        let lines: Vec<_> = nested.map(|f| out[f].proto.line_defined).collect();
+        (out[child].digest, lines)
+    });
     key.push(-3);
-    key.extend(unreached.iter().map(|&child| i64::from(out[child].digest)));
-    unreached.sort_by_key(|&child| out[child].rank);
-    let mut rank = Sha256::new();
-    for size in [
-        usize::from(proto.numparams),
-        usize::from(proto.is_vararg),
-        usize::from(proto.maxstacksize),
-        proto.upvalues.len(),
-        proto.constants.len(),
-        proto.instructions.len(),
-    ] {
-        rank.update((size as u64).to_be_bytes());
-    }
-    for constant in &proto.constants {
-        let bytes = constant_key(&constant.value, unify_numbers);
-        rank.update((bytes.len() as u64).to_be_bytes());
-        rank.update(bytes);
-    }
-    for (pc, word) in proto.instructions.iter().enumerate() {
-        match child_at.get(&pc).and_then(|&c| children.get(c)) {
-            Some(child) => {
-                rank.update((word.raw_word & 0x3fff).to_be_bytes());
-                rank.update(first_use[child].to_be_bytes());
-                rank.update(out[*child].rank);
-            }
-            None => rank.update(word.raw_word.to_be_bytes()),
-        }
-    }
-    for &child in &unreached {
-        rank.update(out[child].rank);
-    }
-    ordered_children.extend(unreached);
+    key.extend(unused.iter().map(|&child| i64::from(out[child].digest)));
+    ordered_children.extend(unused);
     let digest = interner.token(key);
     let function = &mut out[slot];
     function.children = children;
@@ -588,8 +557,8 @@ fn index<'a>(
     function.child_at = child_at;
     function.jump_at = jump_at;
     function.digest = digest;
-    function.rank = rank.finalize().into();
     function.ordered_children = ordered_children;
+    function.created = created;
     slot
 }
 
@@ -820,6 +789,11 @@ impl Matcher<'_, '_> {
             }
         });
         new_left.retain(|n| !taken.contains(n));
+
+        // `luac` never writes a function that nothing creates. There is no order or name to
+        // go by, so those only ever match exact copies.
+        old_left.retain(|o| old_place[o] < olds[old_parent].created);
+        new_left.retain(|n| new_place[n] < news[new_parent].created);
 
         // A function whose exact copy sits under another parent has moved. Reserve both ends
         // of the move, so that a merely similar neighbor can't claim either.
