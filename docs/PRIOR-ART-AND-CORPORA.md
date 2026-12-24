@@ -79,6 +79,32 @@ more of what surrounds them. `luad calls` puts the whole argument on one line wh
 source builds it across several statements. On the vendor build it needs no other tool. It
 also counts the 31 calls it could not name, one of which runs a command chosen at run time.
 
+### Decompiling OpenWrt Lua, 2026-12-24
+
+Inputs are the 13 vendored LuCI 23.05 sources, compiled and stripped with OpenWrt's LNUM32
+compiler. The table counts files for which the tool produced source. This was an internal
+run, and it doesn't measure how good the source is.
+
+| Tool | Files as built | After `luad convert` |
+|---|---:|---:|
+| unluac 1.3.0 (Java) | 0 of 13: `invalid code for lua number integrality: 4` | 13 of 13 |
+| unluac 2.0.0 (crates.io) | 1 of 13: `invalid constant tag 9` on the rest | 13 of 13 |
+
+Each converted file was byte for byte what official `luac` 5.1.5 writes from the same
+source. Neither tool's output is always valid Lua 5.1: for 10 of the 13 files, the Java tool
+printed `goto` labels, which Lua 5.1 doesn't have. unluac's `--opmap` and `--typemap` options
+were not tried. [unluac](https://sourceforge.net/projects/unluac/)
+
+People already do this conversion by hand. Published accounts, read on 2026-12-24 and not
+reproduced here:
+
+- Forescout [wrote a normalizer script](https://www.forescout.com/blog/new-tp-link-router-vulnerabilities-a-primer-on-rooting-routers/)
+  for TP-Link's Lua, whose numbers used tag 9, before luadec could read it.
+- hackyboiz [patched luadec](https://hackyboiz.github.io/2025/10/04/newp1ayer48/lua/en) to
+  accept constant type 9.
+- jhalon published [a script that builds luadec](https://gist.github.com/jhalon/97d5d14aa4554bb7df555e6261ef867c)
+  with the opcode order from TP-Link's source release.
+
 ### Cache, toolchain and release-artifact trials, 2026-11-22
 
 The trials used the published macOS ARM64 0.4.1 binary. The local CLI at

@@ -47,6 +47,11 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - Rust API: strings, byte strings and paths in the chunk model, disassembly and analysis
   results are now shared (`Arc<str>`, `Arc<[u8]>`), `SourceLocation::raw_hex` is a `RawHex`,
   and `PrototypeIdentityError::ChildCountMismatch` is gone.
+- `convert FILE -o COPY` writes a standard Lua 5.1 copy of a vendor chunk, so that
+  decompilers and ordinary `luac -l` can read it. It works on every Lua 5.1 profile luad
+  reads that stores 8-byte floating-point numbers, including TP-Link Archer files with
+  renumbered opcodes. Before anything is written, instructions, constants and debug data are
+  compared with the original, and the copy is checked against stock Lua's loading rules.
 
 ## 0.5.0 — 2026-12-24
 
