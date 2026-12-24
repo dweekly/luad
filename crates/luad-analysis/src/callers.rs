@@ -26,6 +26,9 @@ pub enum CallerBasis {
     CallRelation {
         basis: CallRelationBasis,
         evidence: Vec<StableId>,
+        /// True when a limit kept part of the evidence out of the list. The callee is certain.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        evidence_incomplete: bool,
     },
     /// A resolved cross-chunk link under the requested convention.
     CrossChunkLink {
@@ -246,12 +249,14 @@ fn classify_site(
         callee: proto,
         basis,
         evidence,
+        evidence_incomplete,
     }) = relation
     {
         if identity == target && proto == target_proto {
             target_bases.push(CallerBasis::CallRelation {
                 basis: *basis,
                 evidence: evidence.clone(),
+                evidence_incomplete: *evidence_incomplete,
             });
         } else {
             names_other = true;
