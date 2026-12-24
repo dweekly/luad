@@ -677,15 +677,17 @@ independently.
 ## 14. Check a decompiler's source against the original
 
 Decompilers can drop or change code without saying so. To check one, compile its source and
-compare the calls in both files. This works on Lua 5.1, in `bash` or `zsh`:
+compare the calls in both files. `original.luac` is the file you
+decompiled, and `decompiled.lua` is what came back. This works on Lua 5.1, in `bash` or `zsh`:
 
 ```bash
-luac5.1 -s -o rebuilt.luac decompiled.lua
 calls() { luad callees "$1" | sed -E 's/.* R\([0-9]+\) //; s/ \[.*//' | sort; }
-diff <(calls original.luac) <(calls rebuilt.luac) | grep '^<'
+luac5.1 -s -o rebuilt.luac decompiled.lua &&
+  diff <(calls original.luac) <(calls rebuilt.luac) | grep '^<'
 ```
 
-Each line it prints is a call in the original with no match in the decompiled source. We
+If `luac5.1` reports an error, the source doesn't compile and nothing is compared. Otherwise,
+each line is a call in the original with no match in the decompiled source. We
 compiled this function with `luac5.1 -s`:
 
 ```lua
@@ -697,7 +699,8 @@ function apply(a)
 end
 ```
 
-unluac-rs 2.0.0 gave back this, without the call to `save` (2026-12-24):
+unluac-rs 2.0.0 gave back this, after its header comments and without the call to `save`
+(2026-12-24):
 
 ```lua
 function apply(a)
@@ -718,12 +721,17 @@ To see where the lost call was, search for it with `luad callees original.luac |
 
 What to know about the result:
 
+- No output isn't proof that nothing was lost. When `luad` can't tell which function is called, it
+  prints a reason such as `unresolved:Parameter`, and only the number of those is compared.
 - It compares which functions are called and how often, not their arguments or order, and no
   other code. Compare the two files' `luad origins` output for arguments.
 - A lost call goes unseen if the decompiled source has an extra one with the same name.
   Decompilers do add calls, by writing one call in both branches of an `if`. Leave out
   `| grep '^<'` to see those too.
-- A line can be harmless. A lookup written another way, such as `a.b(a)` for `a:b()`, counts
+- A line that starts with `proto:` is a call to a function in the same file. `luad` numbers those
+  functions, so when the decompiler leaves one out, calls to later ones show up too.
+- Other lines can be harmless. A lookup written another way, such as `a.b(a)` for `a:b()`, counts
   as a different call. On 13 LuCI files decompiled with unluac-rs, one of 1,017 calls was listed,
   and it was such a lookup.
-- The original can be a router's own file. `luad` reads it directly.
+- The original can be a router's own file, if it is in a format `luad` reads, such as OpenWrt's
+  or TP-Link Archer's.

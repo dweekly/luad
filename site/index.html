@@ -84,8 +84,7 @@
     <h1 class="wordmark">luad<span class="dot">.</span></h1>
   </div>
   <p class="lede rise">
-    See which functions compiled Lua calls, and check whether your decompiler left any of
-    those calls out.
+    See which functions compiled Lua calls, and catch calls that your decompiler left out.
     <span class="quiet">luad reads the bytecode itself, in the changed formats that many
     routers use as well as the standard one.</span>
   </p>
@@ -99,24 +98,36 @@
   <h2>Find the shell commands in a file</h2>
   <p>
     You have a router's compiled Lua and want to know which commands it runs.
-    <code>luad callees</code> lists every call with the function it goes to. This file is
-    LuCI's <code>nft-qos.lua</code>, built with OpenWrt's compiler and stripped of names:
+    <code>luad callees</code> lists every call and, where it can tell, the function called.
+    This file is LuCI's
+    <a href="https://github.com/dweekly/luad/blob/main/tests/corpus/luci-23.05/applications/luci-app-nft-qos/luasrc/controller/nft-qos.lua"><code>nft-qos.lua</code></a>,
+    built with OpenWrt's compiler and without debug information:
   </p>
 <pre><span class="c">$</span> luad callees nft-qos.luac | grep popen
 proto:0/1:pc:13 CALL     R(2) <span class="k">GlobalLabel:io.popen</span> [proto:0/1:pc:7, proto:0/1:pc:8]
 proto:0/1:pc:22 CALL     R(2) <span class="k">GlobalLabel:io.popen</span> [proto:0/1:pc:16, proto:0/1:pc:17]</pre>
   <p>
-    <code>luad origins</code> shows what each call is given:
+    <code>proto:0/1:pc:13</code> is the place: instruction 13 of the main code's second
+    function. <code>luad origins</code> shows what each call is given:
   </p>
 <pre><span class="c">$</span> luad origins nft-qos.luac | grep -A 1 'proto:0/1:pc:13 '
 proto:0/1:pc:13 CALL     R(2)
   arg[0] R(3) &lt;- <span class="k">CONCAT("nft list chain inet nft-qos-monitor ", proto:0/1:parameter[1], " 2&gt;/dev/null")</span></pre>
   <p>
     The command includes <code>parameter[1]</code>, the second parameter of the function
-    making the call. So the next question is who calls that function, and with what.
+    making the call. So who calls that function, and with what?
+  </p>
+<pre><span class="c">$</span> luad callers nft-qos.luac --proto 0/1
+Callers of proto:0/1
+  Cross-artifact callers were not searched (no --link-convention).
+  nft-qos.luac proto:0/2:pc:11 [call_relation:unique-global-store] (field, <span class="k">"upload"</span>)
+  nft-qos.luac proto:0/2:pc:15 [call_relation:unique-global-store] (field, <span class="k">"download"</span>)
+<span class="c">…</span></pre>
+  <p>
+    In this file, always with a fixed word.
   </p>
   <p class="dim">
-    Both commands work on Lua 5.1. When luad can't tell which function is called, or where a
+    These commands work on Lua 5.1. When luad can't tell which function is called, or where a
     value comes from, it says so and gives the reason.
   </p>
 </section>
@@ -125,7 +136,8 @@ proto:0/1:pc:13 CALL     R(2)
   <h2>Check what a decompiler left out</h2>
   <p>
     Decompiled source can compile and look right, and still be missing something. We
-    compiled this function, and this is what one decompiler gave back:
+    compiled this function, and this is what unluac-rs 2.0.0 gave back, without its header
+    comments:
   </p>
   <div class="compare">
 <pre><span class="c">-- original</span>
@@ -146,17 +158,18 @@ function apply(a)
 end</pre>
   </div>
   <p>
-    The call to <code>save</code> is gone, and <code>check</code> is given nothing. To catch
+    The call to <code>save</code> is gone, and <code>check</code> is given <code>nil</code>. To catch
     that, compile the decompiled source again and compare the calls in both files:
   </p>
-<pre><span class="c">$</span> luac5.1 -s -o rebuilt.luac decompiled.lua
-<span class="c">$</span> calls() { luad callees "$1" | sed -E 's/.* R\([0-9]+\) //; s/ \[.*//' | sort; }
-<span class="c">$</span> diff &lt;(calls apply.luac) &lt;(calls rebuilt.luac) | grep '^&lt;'
+<pre><span class="c">$</span> calls() { luad callees "$1" | sed -E 's/.* R\([0-9]+\) //; s/ \[.*//' | sort; }
+<span class="c">$</span> luac5.1 -s -o rebuilt.luac decompiled.lua &amp;&amp;
+    diff &lt;(calls apply.luac) &lt;(calls rebuilt.luac) | grep '^&lt;'
 <span class="e">&lt; GlobalLabel:save</span></pre>
   <p>
     Each line is a call in the original with no match in the decompiled source. In 811 Lua
-    files from six router firmware images, that decompiler lost a call like this in 13 and
-    left out whole functions in 104. The
+    files from six router firmware images, it lost a call like this in 13 and
+    left out whole functions in 104. No output doesn't prove
+    that nothing was lost. The
     <a href="https://github.com/dweekly/luad/blob/main/docs/examples/RECIPES.md#14-check-a-decompilers-source-against-the-original">recipe</a>
     explains what the check misses, and the
     <a href="https://github.com/dweekly/luad/blob/main/docs/PRIOR-ART-AND-CORPORA.md#decompiling-openwrt-lua-2026-12-24">comparison</a>
@@ -251,7 +264,7 @@ constants and debug data match the original.
     <a href="https://github.com/openwrt/openwrt/tree/main/package/utils/lua/patches">its compiler</a>
     writes 32-bit sizes even on a 64-bit machine.
   </p>
-  <p>Ask luad what a file is, and it reads the layout from the header:</p>
+  <p>Ask luad what a file is, and it reads the layout from the header. The first lines are:</p>
 <pre><span class="c">$</span> luad inspect config.luac
 <span class="c">=== Chunk Overview ===</span>
 SHA-256:           8376be37ec3042d3b0a87aa39db7d7396fb54ae390abe346d885e1527d23e353
@@ -272,6 +285,7 @@ Verdict:           ValidForParser</pre>
   </p>
 <pre><span class="c">$</span> luad callers sys.luac --proto 0/28
 Callers of proto:0/28
+  Cross-artifact callers were not searched (no --link-convention).
   sys.luac proto:0/29:pc:3 [call_relation:closure-value] (<span class="k">"enabled"</span>, param#0)
   sys.luac proto:0/30:pc:3 [call_relation:closure-value] (<span class="k">"enable"</span>, param#0)
   sys.luac proto:0/31:pc:3 [call_relation:closure-value] (<span class="k">"disable"</span>, param#0)

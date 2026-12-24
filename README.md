@@ -14,10 +14,10 @@
 </p>
 
 `luad` answers two questions about a compiled Lua file: which functions does it
-call, and did your decompiler leave any of those calls out? It reads the bytecode itself, in the
+call, and which calls did your decompiler leave out? It reads the bytecode itself, in the
 standard format and in the changed formats that many routers use.
 
-- **Find calls.** `luad callees` lists every call with the function it goes to, and
+- **Find calls.** `luad callees` lists every call and, where it can tell, the function called.
   `luad origins` shows what each call is given. See
   [Find the commands a file runs](#find-the-commands-a-file-runs).
 - **Check decompiled source.** Compile the source again and compare its calls with the
@@ -133,7 +133,8 @@ luad diagnostics L51-REG-SPAN-001           # look up a diagnostic code
 
 ### Find the commands a file runs
 
-This is LuCI's `nft-qos.lua`, built with OpenWrt's compiler and stripped of names:
+This is LuCI's [`nft-qos.lua`](tests/corpus/luci-23.05/applications/luci-app-nft-qos/luasrc/controller/nft-qos.lua),
+built with OpenWrt's compiler and without debug information:
 
 ```console
 $ luad callees nft-qos.luac | grep popen
@@ -144,8 +145,9 @@ proto:0/1:pc:13 CALL     R(2)
   arg[0] R(3) <- CONCAT("nft list chain inet nft-qos-monitor ", proto:0/1:parameter[1], " 2>/dev/null")
 ```
 
-`parameter[1]` is the second parameter of the function making the call. When `luad` can't tell
-which function is called, or where a value comes from, it gives the reason. Both commands work
+`proto:0/1:pc:13` is instruction 13 of the main code's second function, and `parameter[1]` is
+that function's second parameter. `luad callers nft-qos.luac --proto 0/1` shows who calls it. When `luad` can't tell
+which function is called, or where a value comes from, it gives the reason. These commands work
 on Lua 5.1 only.
 
 ### Check what a decompiler left out
@@ -154,13 +156,13 @@ Decompilers can drop code without saying so. To check one, compile its source an
 calls of the original that have no match in it:
 
 ```bash
-luac5.1 -s -o rebuilt.luac decompiled.lua
 calls() { luad callees "$1" | sed -E 's/.* R\([0-9]+\) //; s/ \[.*//' | sort; }
-diff <(calls original.luac) <(calls rebuilt.luac) | grep '^<'
+luac5.1 -s -o rebuilt.luac decompiled.lua &&
+  diff <(calls original.luac) <(calls rebuilt.luac) | grep '^<'
 ```
 
 [This recipe](docs/examples/RECIPES.md#14-check-a-decompilers-source-against-the-original) has
-an example and says what the check misses. A script over `luac -l` can do the same for files
+an example and says what the check misses, so no output isn't proof. A script over `luac -l` can do the same for files
 that ordinary `luac` reads.
 
 ### Decompile a router's Lua
