@@ -19,8 +19,8 @@ sits in the original bytes. It's a Rust command-line tool and library, written w
 `unsafe` code, and it handles the nonstandard Lua chunks that turn up in router and other
 embedded firmware.
 
-It doesn't decompile. If you want source code back, `luad` tells you exactly which
-profile the chunk uses, so you can give it to a decompiler that reads that profile.
+It doesn't decompile. If you want source code back from a router's Lua and your decompiler
+refuses the file, `luad convert` can usually write a standard copy for it to read.
 
 ## Status: 0.5.0, experimental
 
@@ -120,6 +120,7 @@ luad validate chunk.luac --strict           # structural and VM-invariant checks
 luad explain chunk.luac 'proto:0:pc:3'      # explain one field or instruction
 luad export firmware/*.lua --format jsonl   # deterministic batch export
 luad calls rootfs/ --to os.execute          # every call to a function, with its arguments
+luad convert chunk.luac -o copy.luac        # a copy that decompilers can read
 luad diagnostics L51-REG-SPAN-001           # look up a diagnostic code
 ```
 
@@ -135,6 +136,25 @@ $ luad calls rootfs/ --to os.execute --to io.popen --to exec
 
 `param[1]` is the second parameter of the function making the call. The text is a
 description of the bytecode, not recovered source. `calls` only works on Lua 5.1 for now.
+
+### Decompile a router's Lua
+
+Decompilers expect the format that ordinary `luac` writes, and many routers use another
+one. Convert the file first, then decompile the copy with the tool you already use, such as
+[unluac](https://sourceforge.net/projects/unluac/):
+
+```console
+$ java -jar unluac.jar util.luac
+… The input chunk reports an invalid code for lua number integrality: 4
+$ luad convert util.luac -o util-standard.luac
+Wrote util-standard.luac (lua5.1-lnum32 to lua5.1, 8-byte size_t). Instructions, constants and debug data match the original.
+$ java -jar unluac.jar util-standard.luac > util.lua
+```
+
+We built 13 LuCI files with OpenWrt's compiler to test this. unluac 1.3.0 read none of them
+directly and all 13 after conversion. `convert` only works on Lua 5.1, and only on formats
+luad reads itself. The [comparison](docs/PRIOR-ART-AND-CORPORA.md#decompiling-openwrt-lua-2026-12-24)
+has the details.
 
 Also available, and more experimental still: `cfg`, `callees`, `callgraph`, `callers`,
 `origins`, `xrefs`, `query` and `diff`. Their output is useful, but its format and
@@ -153,6 +173,7 @@ Not every command supports every output format:
 | `validate` | yes | yes | no |
 | `diagnostics` | yes | yes | no |
 | `calls` | yes | no | yes |
+| `convert` | yes | no | no |
 | `export` | no | no | **jsonl only** |
 
 `export` is the batch interface and only writes JSONL, one record per line.
@@ -190,7 +211,8 @@ luad disasm tests/fixtures/firmware_tree/dispatcher.lua --raw --effects
 # 4. Informed decompiler handoff:
 # system_service.luac declares stock Lua 5.1 (sizet=8, integral_flag=0).
 # dispatcher.lua declares LNUM32 (sizet=4, integral_flag=4).
-# Choose a decompiler that accepts the exact profile; compatibility is tool-specific.
+# Most decompilers read only the first. Convert the other one for them:
+luad convert tests/fixtures/firmware_tree/dispatcher.lua -o dispatcher-standard.luac
 ```
 
 [docs/examples/RECIPES.md](docs/examples/RECIPES.md#13-reproducible-firmware-investigation-walkthrough)
@@ -355,7 +377,7 @@ delete the document in the same change and update this index.
 | [`examples/export_reader/README.md`](examples/export_reader/README.md) | Bounded capture and schema/context/completion verification before consuming corpus facts. | 2026-10-23 | Reader behavior, bundle format, dependencies, limits, verified profiles, or commands change. |
 | [`tests/corpus/luci-23.05/NOTICE.md`](tests/corpus/luci-23.05/NOTICE.md) | Provenance, license and per-file SHA-256 of the unmodified LuCI subset used for source-checked caller answers. | 2026-10-23 | A vendored file, the upstream commit or the license changes, or the corpus is retired. |
 | [`tests/corpus/luci-22.03/NOTICE.md`](tests/corpus/luci-22.03/NOTICE.md) | Provenance, license and SHA-256 of the unmodified LuCI 22.03 `util.lua` used to test release comparison. | 2026-10-23 | The vendored file, its upstream commit or the license changes, or the comparison corpus is retired. |
-| [`docs/examples/RECIPES.md`](docs/examples/RECIPES.md) | Practical command-line and composition recipes for consuming machine JSON and JSONL output. | 2026-10-23 | Machine interface envelopes, export records, CLI subcommands, or external handoff guidance change. |
+| [`docs/examples/RECIPES.md`](docs/examples/RECIPES.md) | Practical command-line and composition recipes for consuming machine JSON and JSONL output. | 2026-12-24 | Machine interface envelopes, export records, CLI subcommands, or external handoff guidance change. |
 | [`docs/reviews/2026-08-25-roadmap-review.md`](docs/reviews/2026-08-25-roadmap-review.md) | Archived point-in-time roadmap and release-readiness critique retained as planning provenance, not current status. | 2026-08-27 | Delete only when its planning provenance is intentionally retired; never revalidate it as current release evidence. |
 
 ## Contributing

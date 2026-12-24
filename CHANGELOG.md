@@ -29,6 +29,11 @@ is promoted to a supported tier and no interface carries a compatibility promise
   missed method calls on the table (`t:clear()`), closures that capture it, references kept
   in another table, and any call made while a global or upvalue holds it. The same goes for
   a table inside a field, and a write with an unknown key now drops the fields before it.
+- `convert FILE -o COPY` writes a standard Lua 5.1 copy of a vendor chunk, for tools
+  that only read the standard format, such as many decompilers. It works on every Lua 5.1
+  profile luad reads that stores 8-byte floating-point numbers, including TP-Link Archer
+  files with renumbered opcodes. Before anything is written, instructions, constants and debug data are
+  compared with the original, and the copy is checked against stock Lua's loading rules.
 - Several kinds of small hostile file no longer make luad use gigabytes of memory: one
   constant used many times, deep nesting, many tiny blocks, long chains of copies, calls with
   hundreds of arguments, and many calls to a stored name. A 1 MB file that uses one large
