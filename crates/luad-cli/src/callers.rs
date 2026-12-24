@@ -757,7 +757,15 @@ fn describe_arguments(
     use luad_analysis::CallArgumentWindow;
     let (arguments, open) = match window {
         CallArgumentWindow::Fixed { arguments } => (arguments, None),
-        CallArgumentWindow::Open { reason, arguments } => (arguments, Some(serde_plain(reason))),
+        CallArgumentWindow::Open {
+            reason,
+            arguments,
+            argument_count,
+        } => {
+            let count =
+                argument_count.map_or(String::new(), |count| format!("{count} arguments, "));
+            (arguments, Some(format!("{count}{}", serde_plain(reason))))
+        }
     };
     let mut parts: Vec<String> = arguments
         .iter()

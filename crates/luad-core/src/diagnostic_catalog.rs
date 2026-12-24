@@ -82,8 +82,15 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "ANA-LIMIT-003",
         severity: Severity::Error,
         category: DiagnosticCategory::Analysis,
-        semantics: "A function reached an analysis limit, so accesses to fields of its parameters are missing from its origin facts.",
+        semantics: "A function reached an analysis limit, so accesses to fields of its parameters may be missing from its origin facts.",
         suggested_action: "Treat the parameter field facts of functions marked `parameter_fields_incomplete` as incomplete, and use `luad disasm` to read them.",
+    },
+    StaticDiagnosticDescriptor {
+        code: "ANA-LIMIT-004",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Analysis,
+        semantics: "An analysis limit left some calls without a target, so cross-references or query matches that depend on call targets may be missing.",
+        suggested_action: "List the affected calls with `luad query FILE --where 'call.reason == \"analysis-limit\"'` and read them with `luad disasm`.",
     },
     StaticDiagnosticDescriptor {
         code: "ANA-PRECOND-001",

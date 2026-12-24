@@ -286,13 +286,20 @@ fn test_block_analysis_does_not_need_memory_per_pair_of_blocks() {
 
 #[test]
 fn test_growing_history_of_a_value_stops_at_a_budget() {
-    let commands: [&[&str]; 4] = [
+    let commands: [&[&str]; 3] = [
         &["callees", "-f", "json"],
         &["callgraph", "-f", "json"],
         &["origins", "-f", "json"],
-        &["export"],
     ];
     assert_commands("long-copies.luac", &long_copies(), BUDGET_KIB, 0, &commands);
+    // The one call loses its target, which cross-references cannot show, so export reports it.
+    assert_commands(
+        "long-copies.luac",
+        &long_copies(),
+        BUDGET_KIB,
+        5,
+        &[&["export"]],
+    );
 }
 
 #[test]
@@ -401,4 +408,151 @@ fn test_history_of_a_captured_value_is_not_copied_per_closure_without_limit() {
         0,
         &commands,
     );
+}
+
+/// Runs luad on Lua 5.1 source and returns its exit code and JSON Lines output.
+fn json_lines(source: &str, args: &[&str]) -> (Option<i32>, Vec<serde_json::Value>) {
+    let file = tempfile::NamedTempFile::new().expect("temporary file");
+    let bytes = luad_oracle::compile_source_lua51(source, true).expect("compile");
+    std::fs::write(file.path(), bytes).expect("write chunk");
+    let output = Command::new(luad_oracle::luad_binary_path())
+        .args(args)
+        .arg(file.path())
+        .output()
+        .expect("run luad");
+    let lines = String::from_utf8(output.stdout).expect("UTF-8 output");
+    let records = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("JSON record"))
+        .collect();
+    (output.status.code(), records)
+}
+
+fn swaps(count: usize) -> String {
+    "local f = function() end; local g; ".to_string() + &"g = f; f = g; ".repeat(count)
+}
+
+#[test]
+fn test_a_callee_does_not_depend_on_the_other_facts_exported() {
+    let source = swaps(500) + &"X = f; ".repeat(2_100) + "return function() print(1) end";
+    let callees = |facts: &str| {
+        let (code, records) = json_lines(&source, &["export", "--facts", facts]);
+        assert_eq!(code, Some(0), "{facts}");
+        records
+            .into_iter()
+            .filter(|record| record["record_type"] == "callee")
+            .map(|record| record["data"].clone())
+            .collect::<Vec<_>>()
+    };
+    let alone = callees("callee");
+    assert_eq!(alone.len(), 1);
+    assert_eq!(alone[0]["resolution"]["status"], "resolved-path");
+    assert_eq!(callees("callee,call_relation"), alone);
+}
+
+#[test]
+fn test_every_call_to_a_name_stored_once_has_its_target() {
+    let source = swaps(1_000) + "X = f; " + &"X(); ".repeat(1_000);
+    let (code, records) = json_lines(&source, &["xrefs", "-f", "jsonl", "--to", "proto:0/0"]);
+    assert_eq!(code, Some(0));
+    let calls = records
+        .iter()
+        .filter(|record| record["data"]["relation"] == "calls");
+    assert_eq!(calls.count(), 1_000);
+
+    let (_, relations) = json_lines(&source, &["callgraph", "-f", "jsonl"]);
+    let shortened: Vec<_> = relations
+        .iter()
+        .map(|record| &record["data"]["resolution"])
+        .filter(|resolution| resolution["evidence_incomplete"] == true)
+        .collect();
+    assert!(!shortened.is_empty() && shortened.len() < 1_000);
+    for resolution in shortened {
+        // The load of the name, the call and the store.
+        let evidence = resolution["evidence"].as_array().expect("evidence");
+        assert!(evidence.contains(&"proto:0:pc:2002".into()), "{evidence:?}");
+        assert!(evidence.len() <= 4, "{evidence:?}");
+    }
+}
+
+#[test]
+fn test_calls_missing_from_xrefs_and_queries_are_reported() {
+    let source = swaps(500) + &"f(); ".repeat(2_500);
+    let (_, relations) = json_lines(&source, &["callgraph", "-f", "jsonl"]);
+    let limited: Vec<_> = relations
+        .iter()
+        .filter(|record| record["data"]["resolution"]["reason"] == "analysis-limit")
+        .map(|record| record["data"]["call_id"].as_str().expect("call ID"))
+        .collect();
+    assert!(
+        !limited.is_empty() && limited.len() < 2_500,
+        "{}",
+        limited.len()
+    );
+
+    let target = "call.target == \"proto:0/0\"";
+    for args in [
+        &["xrefs", "-f", "jsonl", "--to", "proto:0/0"][..],
+        &["query", "-f", "jsonl", "--limit", "2000", "--where", target],
+    ] {
+        let (code, records) = json_lines(&source, args);
+        let summary = records.last().expect("summary");
+        assert_eq!(code, Some(5), "{args:?}");
+        assert_eq!(summary["is_truncated"], true, "{args:?}");
+        assert_eq!(summary["diagnostic_count"], 1, "{args:?}");
+    }
+    let (code, export) = json_lines(&source, &["export", "--facts", "xref"]);
+    assert_eq!(code, Some(5));
+    assert!(export
+        .iter()
+        .any(|record| record["data"]["code"] == "ANA-LIMIT-004"));
+
+    // Questions whose answer is complete are not marked.
+    for args in [
+        &["xrefs", "-f", "jsonl", "--from", limited[0]][..],
+        &["xrefs", "-f", "jsonl", "--from", "proto:0:pc:1"],
+        &["xrefs", "-f", "jsonl", "--to-string", "X"],
+        &[
+            "query",
+            "-f",
+            "jsonl",
+            "--where",
+            "call.reason == \"analysis-limit\"",
+        ],
+    ] {
+        let expected = if args.contains(&limited[0]) { 5 } else { 0 };
+        assert_eq!(json_lines(&source, args).0, Some(expected), "{args:?}");
+    }
+}
+
+#[test]
+fn test_every_call_keeps_its_number_of_arguments() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let file = dir.path().join("many-arguments.luac");
+    std::fs::write(&file, many_arguments()).expect("write chunk");
+    let output = Command::new(luad_oracle::luad_binary_path())
+        .args(["query", "-f", "json", "--limit", "20000"])
+        .args(["--where", "origin.argument.index == 238"])
+        .arg(&file)
+        .output()
+        .expect("run luad");
+    let document: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("query document");
+    assert_eq!(document["data"]["count"], 12_000);
+
+    let bytes = many_arguments();
+    let mut reader = luad_core::SafeReader::new(&bytes);
+    let chunk = luad_dialect_lua51::decode_chunk_lua51(&mut reader).expect("chunk");
+    let analysis = luad_analysis::analyze_chunk_origins(&chunk);
+    let windows: Vec<_> = analysis.prototypes[0]
+        .calls
+        .iter()
+        .map(|call| &call.argument_window)
+        .collect();
+    assert!(windows
+        .iter()
+        .all(|window| window.argument_count() == Some(239)));
+    assert!(windows
+        .iter()
+        .any(|window| matches!(window, luad_analysis::CallArgumentWindow::Open { .. })));
 }

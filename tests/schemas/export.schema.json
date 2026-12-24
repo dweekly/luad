@@ -477,6 +477,15 @@
             "reason"
           ],
           "properties": {
+            "argument_count": {
+              "description": "How many arguments the instruction passes, when it fixes the number but a limit kept them from being listed. Absent when the number itself is not known.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "minimum": 0.0
+            },
             "arguments": {
               "description": "Arguments at fixed registers before the open tail begins, in position order.\n\nThe window stays open: this is a prefix, never the whole argument list, and is empty when the first argument is already top-dependent. A call such as `sink(cmd, \"flag\", helper())` has two determinable arguments that reporting only the reason discards, and for a call whose first argument is the interesting one that is the entire fact a reader wanted.",
               "type": "array",
@@ -606,6 +615,10 @@
                 "$ref": "#/definitions/StableId"
               }
             },
+            "evidence_incomplete": {
+              "description": "True when a limit kept part of the evidence out of the list. The callee is certain.",
+              "type": "boolean"
+            },
             "status": {
               "type": "string",
               "enum": [
@@ -627,6 +640,10 @@
               "items": {
                 "$ref": "#/definitions/StableId"
               }
+            },
+            "evidence_incomplete": {
+              "description": "True when a limit kept part of the evidence out of the list. The reason is certain.",
+              "type": "boolean"
             },
             "reason": {
               "$ref": "#/definitions/CallRelationUnresolvedReason"
