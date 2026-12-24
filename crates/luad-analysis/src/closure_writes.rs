@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use luad_core::{EffectTarget, ProtoPath, SemanticInstruction, TypedOperand};
 
 use crate::call_frame::invalidation_start;
+use crate::key_loads::KeyLoads;
 use crate::later_writes::IndexSet;
 use crate::ControlFlowGraph;
 
@@ -41,12 +42,14 @@ impl CapturedRegisters {
     }
 }
 
-/// What is known of the variables one function shares with others.
+/// What is known of one function besides the values in its registers.
 pub(crate) struct Captures<'a, T> {
     /// The value of each upvalue of the function.
     pub(crate) upvalues: &'a BTreeMap<u8, T>,
     /// The function's own variables that its calls may change.
     pub(crate) closure_writes: &'a ClosureWrites,
+    /// The lookup keys that the function's instructions couldn't name.
+    pub(crate) key_loads: &'a KeyLoads,
     /// Whether a limit stopped the search for the closures that change variables.
     pub(crate) limited: bool,
 }

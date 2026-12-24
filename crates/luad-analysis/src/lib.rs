@@ -8,6 +8,7 @@ pub mod capture_mutation;
 pub mod cfg;
 mod closure_writes;
 pub mod diff;
+mod key_loads;
 mod later_writes;
 pub mod linking;
 mod merge_tree;

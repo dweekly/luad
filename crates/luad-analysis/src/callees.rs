@@ -13,6 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::closure_writes::{Captures, ClosureWrites};
+use crate::key_loads::KeyLoads;
 use crate::later_writes::LaterWrites;
 use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
 use crate::ControlFlowGraph;
@@ -366,9 +367,11 @@ pub fn analyze_callees(
 ) -> CalleeAnalysis {
     // Nothing tells which captured registers the closures write, so all of them may be.
     let closure_writes = ClosureWrites::new(instructions, cfg, is_closure_binding, |_, _| true);
+    let key_loads = KeyLoads::new(instructions, cfg);
     let captures = Captures {
         upvalues: captures,
         closure_writes: &closure_writes,
+        key_loads: &key_loads,
         limited: false,
     };
     let dataflow = run_dataflow(maxstacksize, instructions, cfg, captures);
@@ -828,8 +831,8 @@ fn transfer(
                 );
             }
         }
-        "GETTABLE" => transfer_table_lookup(inst, &before, state, false),
-        "SELF" => transfer_table_lookup(inst, &before, state, true),
+        "GETTABLE" => transfer_table_lookup(inst, &before, state, captures.key_loads, false),
+        "SELF" => transfer_table_lookup(inst, &before, state, captures.key_loads, true),
         "CALL" => transfer_require(inst, &before, state, frame_size),
         "CLOSURE" => {
             if let (Some(dest), Some(path)) = (register_operand(inst, 0), prototype_operand(inst)) {
@@ -845,6 +848,7 @@ fn transfer_table_lookup(
     inst: &SemanticInstruction,
     before: &RegisterState,
     state: &mut RegisterState,
+    key_loads: &KeyLoads,
     is_self: bool,
 ) {
     let Some(dest) = register_operand(inst, 0) else {
@@ -856,7 +860,12 @@ fn transfer_table_lookup(
     if is_self {
         set_register(state, dest.saturating_add(1), get_register(before, source));
     }
-    let Some(key_val) = constant_operand(inst) else {
+    let loaded = || {
+        let (key, load) = key_loads.at(inst.pc)?;
+        Some((key.clone(), Some(load.clone())))
+    };
+    let named = constant_operand(inst).map(|key| (key, None));
+    let Some((key_val, key_load)) = named.or_else(loaded) else {
         set_register(
             state,
             dest,
@@ -895,6 +904,7 @@ fn transfer_table_lookup(
                 );
             } else {
                 segments.push(segment);
+                evidence.extend(key_load);
                 evidence.insert(inst.id.clone());
                 set_register(
                     state,
@@ -919,7 +929,7 @@ fn transfer_table_lookup(
                         lookup_kind,
                         key: key_val,
                     },
-                    evidence: [inst.id.clone()].into_iter().collect(),
+                    evidence: key_load.into_iter().chain([inst.id.clone()]).collect(),
                 }),
             );
         }
@@ -1517,9 +1527,11 @@ pub(crate) fn analyze_root_global_stores(
         ClosureWrites::new(&instructions, &cfg, is_closure_binding, |child, slot| {
             summary.assigns_slot(child, slot)
         });
+    let key_loads = KeyLoads::new(&instructions, &cfg);
     let captures = Captures {
         upvalues: &CaptureEnvironment::new(),
         closure_writes: &closure_writes,
+        key_loads: &key_loads,
         limited: summary.exhausted,
     };
     let frame_size = proto.maxstacksize as usize;
@@ -1728,9 +1740,11 @@ fn analyze_proto_tree(
         ClosureWrites::new(&instructions, &cfg, is_closure_binding, |child, slot| {
             summary.assigns_slot(child, slot)
         });
+    let key_loads = KeyLoads::new(&instructions, &cfg);
     let captures = Captures {
         upvalues: captures,
         closure_writes: &closure_writes,
+        key_loads: &key_loads,
         limited: summary.exhausted,
     };
     let dataflow = run_dataflow(proto.maxstacksize, &instructions, &cfg, captures);

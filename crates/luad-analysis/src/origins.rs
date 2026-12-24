@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::callees::{exceeds_state_slots, ValueWork};
 use crate::closure_writes::{Captures, ClosureWrites};
+use crate::key_loads::KeyLoads;
 use crate::later_writes::LaterWrites;
 use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
 use crate::ControlFlowGraph;
@@ -498,9 +499,11 @@ fn analyze_proto_tree(
         ClosureWrites::new(&instructions, &cfg, is_closure_binding, |child, slot| {
             summary.assigns_slot(child, slot)
         });
+    let key_loads = KeyLoads::new(&instructions, &cfg);
     let captures = Captures {
         upvalues: captures,
         closure_writes: &closure_writes,
+        key_loads: &key_loads,
         limited: summary.exhausted,
     };
     let dataflow = run_dataflow(proto, &instructions, &cfg, captures);
