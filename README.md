@@ -120,7 +120,7 @@ luad validate chunk.luac --strict           # structural and VM-invariant checks
 luad explain chunk.luac 'proto:0:pc:3'      # explain one field or instruction
 luad export firmware/*.lua --format jsonl   # deterministic batch export
 luad convert chunk.luac -o copy.luac        # a copy that decompilers can read
-luad convert rootfs/ -o copies/             # the same for every compiled file in a folder
+luad convert rootfs/ -o copies/             # the same for every Lua 5.1 file in a folder
 luad diagnostics L51-REG-SPAN-001           # look up a diagnostic code
 ```
 

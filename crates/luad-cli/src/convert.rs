@@ -1,6 +1,6 @@
 //! `luad convert` for a whole folder of Lua 5.1 files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -13,6 +13,23 @@ use crate::folder::{collect, read, report, unreadable, Failure, Input, OtherFile
 /// `args.output`, which must not exist yet. A file that can't be converted is reported and
 /// the others are still written.
 pub(crate) fn convert_folder(args: &ConvertArgs, writer: &mut impl Write) -> io::Result<ExitCode> {
+    // A format luad doesn't know is one mistake, not one for every file.
+    let unknown_format = |report_errors| {
+        let named = args.dialect.as_deref();
+        match super::parse_chunk_detailed(&args.file, &[], false, named, report_errors) {
+            // Every known format goes on to find that the input is too short.
+            Err((code @ (ExitCode::UsageError | ExitCode::UnsupportedFormat), None))
+                if named.is_some() =>
+            {
+                Some(code)
+            }
+            _ => None,
+        }
+    };
+    if let Some(code) = unknown_format(false) {
+        unknown_format(true);
+        return Ok(code);
+    }
     let from = Path::new(&args.file);
     // Without a final `/`, which would create the folder that a dangling link points to.
     let to = &Path::new(&args.output).components().collect::<PathBuf>();
@@ -41,6 +58,7 @@ pub(crate) fn convert_folder(args: &ConvertArgs, writer: &mut impl Write) -> io:
         return Ok(ExitCode::IoError);
     }
 
+    let mut made = BTreeSet::from([to.clone()]);
     let mut converted: BTreeMap<String, usize> = BTreeMap::new();
     let mut first_failure = None;
     let mut failed = 0;
@@ -48,7 +66,7 @@ pub(crate) fn convert_folder(args: &ConvertArgs, writer: &mut impl Write) -> io:
     for input in inputs {
         let (path, result) = match input {
             Input::Found(path) => {
-                let result = convert_one(args, &path, from, to);
+                let result = convert_one(args, &path, from, to, &mut made);
                 (path, result)
             }
             Input::Unreadable(path, error) => (path, Err(unreadable(&error))),
@@ -125,12 +143,37 @@ impl Summary {
     }
 }
 
+/// Create `folder` and the folders above it that this run has not made. One that is already
+/// there was made under another name, which a disk that ignores case takes for the same, and
+/// sharing it would mix the files of two folders.
+fn make_folder(folder: &Path, made: &mut BTreeSet<PathBuf>) -> io::Result<()> {
+    if made.contains(folder) {
+        return Ok(());
+    }
+    if let Some(above) = folder.parent() {
+        make_folder(above, made)?;
+    }
+    fs::create_dir(folder).map_err(|error| match error.kind() {
+        io::ErrorKind::AlreadyExists => io::Error::new(
+            error.kind(),
+            format!(
+                "'{}' already exists; this disk may treat two of the folder names as the same",
+                folder.display()
+            ),
+        ),
+        _ => error,
+    })?;
+    made.insert(folder.to_path_buf());
+    Ok(())
+}
+
 /// Returns the profile the file was read as, and whether bytes after the chunk were left out.
 fn convert_one(
     args: &ConvertArgs,
     path: &Path,
     from: &Path,
     to: &Path,
+    made: &mut BTreeSet<PathBuf>,
 ) -> Result<(String, bool), Failure> {
     let chunk = read(path, args.dialect.as_deref(), "convert")?;
     let dialect = chunk.dialect.clone();
@@ -142,11 +185,36 @@ fn convert_one(
     let output = to.join(path.strip_prefix(from).unwrap_or(path));
     output
         .parent()
-        .map_or(Ok(()), fs::create_dir_all)
+        .map_or(Ok(()), |folder| make_folder(folder, made))
         .and_then(|()| super::write_new_file(&output, &copy))
         .map_err(|error| {
             let message = format!("could not write '{}': {error}", output.display());
             (ExitCode::IoError, message)
         })?;
     Ok((dialect, has_trailing_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On a disk that ignores case, `a` is already there once `A` was made.
+    #[test]
+    fn a_folder_this_run_did_not_make_is_refused() {
+        let dir = std::env::temp_dir().join(format!("luad-make-folder-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut made = BTreeSet::from([dir.clone()]);
+        make_folder(&dir.join("A/b"), &mut made).unwrap();
+        make_folder(&dir.join("A/c"), &mut made).unwrap();
+        fs::create_dir(dir.join("there")).unwrap();
+        let errors = ["there", "there/b"].map(|folder| {
+            make_folder(&dir.join(folder), &mut made)
+                .unwrap_err()
+                .kind()
+        });
+        let inside = dir.join("there/b").exists();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(errors, [io::ErrorKind::AlreadyExists; 2]);
+        assert!(!inside);
+    }
 }

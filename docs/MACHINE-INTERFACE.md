@@ -115,9 +115,9 @@ header is refused even though a nonfinite constant remains readable.
 
 ### Stream lifecycle and early termination
 
-Output writes to stdout are checked across all CLI output formats (incremental text, JSON, streaming JSONL, Graphviz DOT, schema dumps, diagnostic catalogs, and shell completions). When downstream consumers close the receiving pipe early (e.g. `head -n 1`, `grep -q`, or an early-exiting subscriber process), `luad` handles `io::ErrorKind::BrokenPipe` (`EPIPE`) by terminating quietly with exit code 0 (`ExitCode::Success`) without printing backtraces or diagnostics to stderr. Non-pipe output write errors (such as disk full or permission errors) return exit code 3 (`ExitCode::IoError`).
+Output writes to stdout are checked across all CLI output formats (incremental text, JSON, streaming JSONL, Graphviz DOT, schema dumps, diagnostic catalogs, and shell completions). When downstream consumers close the receiving pipe early (e.g. `head -n 1`, `grep -q`, or an early-exiting subscriber process), `luad` handles `io::ErrorKind::BrokenPipe` (`EPIPE`) by terminating quietly with exit code 0 (`ExitCode::Success`) without printing backtraces or diagnostics to stderr. The exception is a command that had finished its work and had only buffered output left to write: it exits with the code for its result. `convert` finishes its work first, so its exit code always says whether a file failed. Non-pipe output write errors (such as disk full or permission errors) return exit code 3 (`ExitCode::IoError`).
 
-Callers consuming streaming JSONL output (e.g. `luad export --format jsonl`) must note that an early-closed or abandoned stream will lack its terminal completion records (`file_end` and/or `export_end`), even though the process terminated cleanly with exit code 0. Consumers that require complete batch verification must assert the presence of terminal records in the stream.
+Callers consuming streaming JSONL output (e.g. `luad export --format jsonl`) must note that an early-closed or abandoned stream will lack its terminal completion records (`file_end` and/or `export_end`), even if the process exited 0. Consumers that require complete batch verification must assert the presence of terminal records in the stream.
 
 Structured disassembly, instruction effects and explanation are available only for the
 known Lua 5.1 profiles and Lua 5.4. On Lua 5.2/5.3/5.5, plain text disassembly without
@@ -138,7 +138,7 @@ corpus immutable during capture.
 
 | Code | Meaning |
 |---:|---|
-| 0 | Command completed successfully, or downstream consumer closed output pipe early |
+| 0 | Command completed successfully, or downstream consumer closed the output pipe before the command had finished |
 | 1 | Input was parsed but failed the requested validity condition |
 | 2 | Usage, selector, schema, or option error |
 | 3 | Input/output failure (file read failure, storage write failure, permission, etc.; non-pipe I/O) |
@@ -156,7 +156,7 @@ The following outcome rules apply at the process boundary:
 | Outcome | Exit | Stdout |
 |---|---:|---|
 | Successful command, including a query with zero matches | 0 | Complete output in the requested format |
-| Downstream closed output pipe early (`BrokenPipe`) | 0 | Truncated output up to pipe close point; no stderr commentary |
+| Downstream closed output pipe before the command had finished (`BrokenPipe`) | 0 | Truncated output up to pipe close point; no stderr commentary |
 | Parsed input with validation findings | 1 | Complete validation result |
 | `inspect`, `disasm` or `explain` on a chunk that fails validation | 1 | Complete output, which may be wrong; one explanatory line on stderr |
 | Parse failure after a format has been recognized, such as a truncated chunk body | 1 | Empty for single-input analysis commands |

@@ -11,6 +11,19 @@ use colored::Colorize;
 use schemars::schema_for;
 use sha2::{Digest, Sha256};
 
+/// The standard `eprintln!` panics when nothing reads stderr, as after `2>&1 | head`, and
+/// takes the command's work and exit code with it. Every message here is commentary, so a
+/// message that can't be written is dropped. Defined before the modules so they use it too.
+macro_rules! eprintln {
+    ($($message:tt)*) => {{
+        let message = ::core::format_args!($($message)*);
+        let _ = ::std::io::Write::write_fmt(
+            &mut ::std::io::stderr(),
+            ::core::format_args!("{message}\n"),
+        );
+    }};
+}
+
 mod args;
 mod callers;
 mod convert;

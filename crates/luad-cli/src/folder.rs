@@ -2,7 +2,7 @@
 
 use std::fmt::Display;
 use std::fs;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 
 use colored::Colorize;
@@ -10,10 +10,9 @@ use luad_core::model::Chunk;
 
 use crate::exit_codes::ExitCode;
 
-/// Name a problem on stderr. The run goes on when nothing reads it, as after `2>&1 | head`,
-/// because the other files still matter.
+/// Name a problem on stderr.
 pub(crate) fn report(problem: impl Display) {
-    let _ = writeln!(io::stderr(), "{}: {problem}", "error".red());
+    eprintln!("{}: {problem}", "error".red());
 }
 
 /// Most files and folders that one run looks at, as for `--input-list`.
@@ -33,7 +32,8 @@ pub(crate) struct OtherFiles {
     pub(crate) named_lua: usize,
 }
 
-/// Whether a file starts like a compiled chunk, with or without a `#!` line before it.
+/// Whether a file starts like a compiled chunk, with or without a `#!` line before it. A line
+/// that reaches the size limit counts too, so that reading the file reports the limit.
 fn starts_like_bytecode(path: &Path) -> io::Result<bool> {
     let limit = luad_core::limits::ResourceLimits::default().max_input_bytes as u64;
     let mut file = io::BufReader::new(fs::File::open(path)?.take(limit));
@@ -41,8 +41,9 @@ fn starts_like_bytecode(path: &Path) -> io::Result<bool> {
         file.skip_until(b'\n')?;
     }
     let mut start = Vec::new();
-    file.take(4).read_to_end(&mut start)?;
-    Ok(start == b"\x1bLua")
+    file.by_ref().take(4).read_to_end(&mut start)?;
+    let at_limit = start.len() < 4 && file.get_ref().limit() == 0;
+    Ok(start == b"\x1bLua" || at_limit)
 }
 
 /// What a folder holds, in reverse name order. Takes as many entries as there is `room` for,

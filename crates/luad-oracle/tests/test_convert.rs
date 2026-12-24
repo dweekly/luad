@@ -515,3 +515,70 @@ fn a_folder_is_not_written_through_a_link() {
     assert!(convert(&from, &to, &[]).status.success());
     assert_eq!(std::fs::read_dir(&to).unwrap().count(), 1);
 }
+
+/// `luad convert … 2>&1 | head` can leave nobody reading either stream. The note that says
+/// which format was found must not stop the copy.
+#[cfg(unix)]
+#[test]
+fn a_file_is_converted_when_nothing_reads_the_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let stock = compile_source_lua51("print('a')", true).unwrap();
+    let input = dir.path().join("in");
+    std::fs::write(&input, vendor_build(&stock, true).0).unwrap();
+    let output = dir.path().join("out");
+    let script = "(sleep 0.5; exec \"$@\") 2>&1 | true; exit ${PIPESTATUS[0]}";
+    let status = Command::new("bash")
+        .args(["-c", script, "bash"])
+        .arg(luad_binary_path())
+        .arg("convert")
+        .args([&input, &std::path::PathBuf::from("-o"), &output])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(std::fs::read(&output).unwrap(), stock);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_reports_an_unknown_format_once_and_an_endless_script_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("in");
+    std::fs::create_dir(&from).unwrap();
+    let stock = compile_source_lua51("print('a')", true).unwrap();
+    std::fs::write(from.join("a"), &stock).unwrap();
+    std::fs::write(from.join("b"), &stock).unwrap();
+
+    let to = dir.path().join("unknown");
+    let result = convert(&from, &to, &["--dialect", "lua5.9"]);
+    let errors = String::from_utf8(result.stderr).unwrap();
+    assert_eq!(result.status.code(), Some(4), "{errors}");
+    assert_eq!(errors.matches("lua5.9").count(), 1, "{errors}");
+    assert!(!to.exists());
+
+    // Compiled Lua after a `#` line that fills the 64 MiB limit, as a file on its own exits 5.
+    let long = std::fs::File::create(from.join("long")).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&long, b"#", 0).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&long, b"\n", 64 << 20).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&long, &stock, (64 << 20) + 1).unwrap();
+    let to = dir.path().join("long");
+    let result = convert(&from, &to, &[]);
+    assert_eq!(result.status.code(), Some(5), "{result:?}");
+    assert_eq!(std::fs::read_dir(&to).unwrap().count(), 2);
+}
+
+/// On a disk that ignores case, two folders whose names differ only in case can't both be
+/// copied. The second is refused rather than mixed into the first.
+#[cfg(target_os = "linux")]
+#[test]
+fn folders_that_differ_in_case_stay_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("in");
+    let stock = compile_source_lua51("print('a')", true).unwrap();
+    for folder in ["A", "a"] {
+        std::fs::create_dir_all(from.join(folder)).unwrap();
+        std::fs::write(from.join(folder).join("x"), &stock).unwrap();
+    }
+    let to = dir.path().join("out");
+    assert!(convert(&from, &to, &[]).status.success());
+    assert!(to.join("A/x").exists() && to.join("a/x").exists());
+}
