@@ -87,3 +87,45 @@ fn a_stripped_function_gives_the_register() {
         );
     }
 }
+
+/// The local that each version links to the only captured one, by its position.
+fn only_capture(source: &str, change: fn(&mut Prototype)) -> [Vec<usize>; 2] {
+    let lua51 = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let lua54 = luad_oracle::compile_and_parse_lua54(source, false).expect("compile");
+    [lua51, lua54].map(|mut chunk| {
+        change(&mut chunk.main_proto);
+        let captures = captures(&chunk).into_iter();
+        let positions = captures.map(|(local, _)| match local {
+            StableId::Local { index, .. } => index,
+            other => panic!("{other:?}"),
+        });
+        positions.collect()
+    })
+}
+
+#[test]
+fn a_function_with_nothing_after_it_captures_itself() {
+    // The debug data gives `f` an empty scope.
+    for source in [
+        "do local function f() return f end end",
+        "local function f() return f() end",
+    ] {
+        assert_eq!(only_capture(source, |_| {}), [[0], [0]], "{source}");
+    }
+}
+
+#[test]
+fn a_variable_missing_from_the_debug_data_has_no_link() {
+    let source = "local a, b = 1, 2; local f = function() return b end; return f";
+    assert_eq!(only_capture(source, |_| {}), [[1], [1]]);
+    // `f` must not take the place of `b` when the scope of `a` is damaged.
+    let damaged = only_capture(source, |main| {
+        let a = &mut main.loc_vars[0];
+        std::mem::swap(&mut a.startpc, &mut a.endpc);
+    });
+    assert_eq!(damaged, [[0; 0]; 2]);
+    assert_eq!(
+        only_capture(source, |main| main.loc_vars.truncate(1)),
+        [[0; 0]; 2]
+    );
+}

@@ -527,13 +527,15 @@ can run up to the stack top, as in `f(a, g())`. The file doesn't say where it en
 counts as covering every register from its start, and `!=` leaves the instruction out for all
 of them.
 
-Capture xrefs support both parent register/upvalue to child upvalue and child upvalue
-back to its binding evidence. A `local` ID there is the variable's position in the debug
-data, as everywhere else. A stripped function has no variables, so there the number is the
-register's. Each Lua 5.1 closure site emits its own closure-owner and descriptor-instruction
-`binds` edges. The descriptor's `reads` edge identifies the site-specific parent local or
-upvalue, including when one child prototype is instantiated more than once. A convenience `upvalues` rendering can be added, but it
-must be a view of the same capture facts rather than a second analysis implementation.
+Capture xrefs support both parent local/upvalue to child upvalue and child upvalue back to
+its binding evidence. A `local` ID there is the variable's position in the debug data, as
+everywhere else. A stripped function has no variables, so there the number is the register's.
+If the debug data has some variables but not the captured one, the parent's entries are left
+out. Each Lua 5.1 closure site emits its own closure-owner and descriptor-instruction `binds`
+edges. The descriptor's `reads` edge identifies the site-specific parent local or upvalue,
+including when one child prototype is instantiated more than once. A convenience `upvalues`
+rendering can be added, but it must be a view of the same capture facts rather than a second
+analysis implementation.
 
 ### `convert`
 
