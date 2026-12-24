@@ -117,10 +117,9 @@ pub fn decode_chunk_lua51_with_profile(
         trailing_bytes,
     };
 
-    let parse_warnings = chunk.diagnostics.clone();
     let (v, d) = validate_chunk_lua51(&chunk);
     chunk.verdict = v;
-    chunk.diagnostics = d;
+    let parse_warnings = std::mem::replace(&mut chunk.diagnostics, d);
     if profile == Lua51Profile::Lnum32 && chunk.verdict == Verdict::Invalid {
         suggest_renumbered_profile(&mut chunk, parse_warnings);
     }

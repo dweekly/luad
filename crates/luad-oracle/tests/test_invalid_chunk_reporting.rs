@@ -629,6 +629,12 @@ fn an_unfinished_check_of_the_other_numbering_is_not_a_failed_one() {
     let message = text(&output.stderr);
     assert!(!message.contains("no known opcode numbering"), "{message}");
     assert!(!message.contains("--dialect"), "{message}");
+
+    // It still counts as a file with this header.
+    let bad = saved(&lnum32_chunk(function(&[63], &[])));
+    let paths = [&good, &bad, &full].map(|file| file.path().to_str().unwrap());
+    let message = text(&export(&paths).0.stderr);
+    assert!(message.contains("1 of 3 files"), "{message}");
 }
 
 #[test]
