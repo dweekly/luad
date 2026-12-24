@@ -13,14 +13,21 @@
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License: MIT OR Apache-2.0"></a>
 </p>
 
-`luad` reads compiled Lua bytecode and tells you what's in it: the exact format it was
-built for, its instructions, constants and closure bindings, and where each of those
-sits in the original bytes. It's a Rust command-line tool and library, written without
-`unsafe` code, and it handles the nonstandard Lua chunks that turn up in router and other
-embedded firmware.
+`luad` answers two questions about a compiled Lua file: which functions does it
+call, and did your decompiler leave any of those calls out? It reads the bytecode itself, in the
+standard format and in the changed formats that many routers use.
 
-It doesn't decompile. If you want source code back from a router's Lua and your decompiler
-refuses the file, `luad convert` can usually write a standard copy for it to read.
+- **Find calls.** `luad callees` lists every call with the function it goes to, and
+  `luad origins` shows what each call is given. See
+  [Find the commands a file runs](#find-the-commands-a-file-runs).
+- **Check decompiled source.** Compile the source again and compare its calls with the
+  original's. See [Check what a decompiler left out](#check-what-a-decompiler-left-out).
+- **Open files your decompiler refuses.** `luad convert` writes a standard copy. See
+  [Decompile a router's Lua](#decompile-a-routers-lua).
+
+For your own scripts, `luad` gives each file's instructions, constants and calls as JSON, with
+where each one sits in the original bytes. It's a Rust command-line tool and library, written
+without `unsafe` code. It doesn't decompile, so you still need a decompiler for source code.
 
 ## Status: 0.6.0, experimental
 
@@ -123,6 +130,38 @@ luad convert chunk.luac -o copy.luac        # a copy that decompilers can read
 luad convert rootfs/ -o copies/             # the same for a whole folder
 luad diagnostics L51-REG-SPAN-001           # look up a diagnostic code
 ```
+
+### Find the commands a file runs
+
+This is LuCI's `nft-qos.lua`, built with OpenWrt's compiler and stripped of names:
+
+```console
+$ luad callees nft-qos.luac | grep popen
+proto:0/1:pc:13 CALL     R(2) GlobalLabel:io.popen [proto:0/1:pc:7, proto:0/1:pc:8]
+proto:0/1:pc:22 CALL     R(2) GlobalLabel:io.popen [proto:0/1:pc:16, proto:0/1:pc:17]
+$ luad origins nft-qos.luac | grep -A 1 'proto:0/1:pc:13 '
+proto:0/1:pc:13 CALL     R(2)
+  arg[0] R(3) <- CONCAT("nft list chain inet nft-qos-monitor ", proto:0/1:parameter[1], " 2>/dev/null")
+```
+
+`parameter[1]` is the second parameter of the function making the call. When `luad` can't tell
+which function is called, or where a value comes from, it gives the reason. Both commands work
+on Lua 5.1 only.
+
+### Check what a decompiler left out
+
+Decompilers can drop code without saying so. To check one, compile its source and list the
+calls of the original that have no match in it:
+
+```bash
+luac5.1 -s -o rebuilt.luac decompiled.lua
+calls() { luad callees "$1" | sed -E 's/.* R\([0-9]+\) //; s/ \[.*//' | sort; }
+diff <(calls original.luac) <(calls rebuilt.luac) | grep '^<'
+```
+
+[This recipe](docs/examples/RECIPES.md#14-check-a-decompilers-source-against-the-original) has
+an example and says what the check misses. A script over `luac -l` can do the same for files
+that ordinary `luac` reads.
 
 ### Decompile a router's Lua
 
