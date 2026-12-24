@@ -46,6 +46,9 @@ const MAX_ARGUMENT_PLACEHOLDERS: usize = 500_000;
 /// do converge.
 const MAX_BLOCK_REVISITS: usize = 8;
 
+/// How many entries of a list each `SETLIST` but the last stores, `LFIELDS_PER_FLUSH` in Lua.
+const LIST_BATCH: usize = 50;
+
 /// A lossless literal suitable for structural equality in an origin graph.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -1158,6 +1161,8 @@ fn transfer(
         }
         "UNM" | "NOT" | "LEN" => transfer_unary(instruction, &before, state),
         "CONCAT" => transfer_concat(instruction, &before, state),
+        // The loop calls its iterator, which can be any function.
+        "TFORLOOP" => invalidate_table_values(state, instruction, captures),
         "CALL" => {
             invalidate_table_values(state, instruction, captures);
             transfer_call_results(instruction, state, frame_size);
@@ -1373,6 +1378,16 @@ fn transfer_concat(
     set_register(state, *destination, FlowValue::origin(result));
 }
 
+/// Whether a table's last entry stands for any number of values.
+fn is_open_tail(entry: &OriginExpression) -> bool {
+    matches!(
+        entry.kind,
+        OriginExpressionKind::Unknown {
+            reason: OriginUnknownReason::OpenResultWindow | OriginUnknownReason::OpenArgumentWindow,
+        }
+    )
+}
+
 fn transfer_setlist(
     instruction: &SemanticInstruction,
     before: &RegisterState,
@@ -1397,8 +1412,16 @@ fn transfer_setlist(
     invalidate_written_table(state, before, instruction, environment);
     let table = origin_from_flow(get_register(before, base));
     let mut table_evidence = table.evidence.clone();
+    let batch = counts.get(1).map_or(0, |(batch, _)| *batch);
     let mut entries = match table.kind {
-        OriginExpressionKind::Table { entries } => entries,
+        // Each write says which positions it fills. Any but the next ones would replace
+        // entries, leave a gap or, after an open list, start at an unknown place.
+        OriginExpressionKind::Table { entries }
+            if batch.checked_sub(1).map(|filled| filled * LIST_BATCH) == Some(entries.len())
+                && !entries.last().is_some_and(is_open_tail) =>
+        {
+            entries
+        }
         _ => {
             set_register(
                 state,
@@ -1826,9 +1849,7 @@ impl NestedTables {
         instruction: &SemanticInstruction,
         value: Option<&OriginExpression>,
     ) {
-        if self.fields.remove(key).is_some() {
-            self.sources.retain(|_, field| field != key);
-        }
+        self.forget(key);
         let Some(TypedOperand::Register { index: source }) = instruction.operands.get(2) else {
             return;
         };
@@ -1852,6 +1873,18 @@ impl NestedTables {
                 shared_at: is_shared.then_some(instruction.pc),
             },
         );
+    }
+
+    fn forget(&mut self, key: &OriginLiteral) {
+        if self.fields.remove(key).is_some() {
+            self.sources.retain(|_, field| field != key);
+        }
+    }
+
+    /// Record that `instruction` stored tables somewhere other than in a known field.
+    fn store_elsewhere(&mut self, instruction: &SemanticInstruction) {
+        self.unshared
+            .retain(|&register| !reads_register(instruction, register));
     }
 
     /// Account for the registers `instruction` replaces. A table built in a register that a
@@ -2056,9 +2089,14 @@ fn reconstruct_table_literal(
                                     Some(value) => Some(origin_from_flow(value.clone())),
                                     None => expression_operand(inst, 2, &[]),
                                 };
-                                if fields.remove(&key).is_some() {
-                                    incomplete = true;
-                                }
+                                fields.retain(|field, _| {
+                                    let is_replaced = is_same_key(field, &key);
+                                    if is_replaced {
+                                        nested.forget(field);
+                                        incomplete = true;
+                                    }
+                                    !is_replaced
+                                });
                                 nested.store(&key, inst, stored.as_ref());
                                 if let Some(val_expr) = stored {
                                     if fields.len() >= MAX_TABLE_FIELDS {
@@ -2080,11 +2118,13 @@ fn reconstruct_table_literal(
                                 }
                             } else {
                                 incomplete = true;
+                                nested.store_elsewhere(inst);
                             }
                         }
                         _ => {
                             incomplete = true;
                             last_unknown_key_pc = Some(pc);
+                            nested.store_elsewhere(inst);
                         }
                     }
                 } else {
@@ -2877,6 +2917,19 @@ fn origin_literal(value: &ConstantValue) -> Option<OriginLiteral> {
             })
         }
     }
+}
+
+/// Whether Lua uses one table slot for both keys. Numbers compare by value, so `0` and `-0`
+/// are one key, and so is a whole number stored as an integer or as a float.
+fn is_same_key(left: &OriginLiteral, right: &OriginLiteral) -> bool {
+    let number = |key: &OriginLiteral| match key {
+        // Integers too large for a float to hold can only look equal, never different.
+        #[allow(clippy::cast_precision_loss)]
+        OriginLiteral::Integer { value, .. } => Some(*value as f64),
+        OriginLiteral::Float { raw_hex, .. } => float_from_raw_hex(raw_hex),
+        _ => None,
+    };
+    left == right || number(left).is_some_and(|left| number(right) == Some(left))
 }
 
 fn string_literal(value: &ConstantValue) -> Option<LuaString> {

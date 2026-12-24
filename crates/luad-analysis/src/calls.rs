@@ -722,9 +722,12 @@ fn match_call(call: &Call<'_>, calls: &Calls<'_>, requested: &[String]) -> Optio
     };
     let any = |path: &str| requested().any(|name| names(path, name));
     let any_last = |key: &str| requested().any(|name| last_part(name) == key);
-    let by_value = || {
-        let names = call.origin.map(|origin| value_names(origin, calls));
-        let is_found = names.is_some_and(|names| names.found.iter().any(|path| any(path)));
+    let values = || {
+        call.origin
+            .map_or_else(ValueNames::none, |origin| value_names(origin, calls))
+    };
+    let by_value = |values: &ValueNames| {
+        let is_found = values.found.iter().any(|path| any(path));
         is_found.then(|| match call.origin.is_some_and(has_choice) {
             true => CallNameMatch::OneOf,
             false => CallNameMatch::Name,
@@ -741,10 +744,14 @@ fn match_call(call: &Call<'_>, calls: &Calls<'_>, requested: &[String]) -> Optio
             key: ConstantValue::ShortString(key) | ConstantValue::LongString(key),
             ..
         } if any_last(&key.display) => {
-            return by_value().or(Some(CallNameMatch::LastPart));
+            let values = values();
+            let matched = by_value(&values);
+            if matched.is_some() || !values.complete {
+                return matched.or(Some(CallNameMatch::LastPart));
+            }
         }
         CalleeResolution::Unresolved { .. } => {
-            if let Some(matched) = by_value() {
+            if let Some(matched) = by_value(&values()) {
                 return Some(matched);
             }
             let options = call.origin.map_or(&[][..], choices);
