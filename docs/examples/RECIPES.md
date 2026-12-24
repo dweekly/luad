@@ -722,7 +722,7 @@ To see where the lost call was, search for it with `luad callees original.luac |
 What to know about the result:
 
 - No output isn't proof that nothing was lost. When `luad` can't tell which function is called, it
-  prints a reason such as `unresolved:Parameter`, and only the number of those is compared.
+  prints a reason such as `unresolved:DynamicKey`, and only the number of those is compared.
 - It compares which functions are called and how often, not their arguments or order, and no
   other code. Compare the two files' `luad origins` output for arguments.
 - A lost call goes unseen if the decompiled source has an extra one with the same name.
