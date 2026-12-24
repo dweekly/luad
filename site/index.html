@@ -124,10 +124,27 @@ end</pre>
     Archer models and 54 from two Netgear Orbi models. unluac opened none of them as
     shipped, and produced source for all of them after conversion.
   </p>
+  <h3>Check the lines that matter</h3>
+  <p>
+    Router files are usually stripped, and decompilers make mistakes on stripped code. We
+    compiled this ourselves with ordinary <code>luac5.1 -s</code>:
+  </p>
+<pre>local env = os
+print("q: " .. (env.getenv("Q") or ""))</pre>
+  <p>
+    unluac 1.3.0 turns the second line into <code>print("q: " .. "")</code>, so the value read
+    from the environment is gone. luad reads the same file and shows both values the
+    argument can have:
+  </p>
+<pre><span class="c">$</span> luad calls q.luac --to print
+q.luac proto:0:pc:10 print("q: " .. &lt;"" | os.getenv("Q")&gt;)</pre>
+  <p>
+    So read the decompiled source to find your way around, then check important calls with
+    <code>luad calls</code>, or instruction by instruction with <code>luad disasm</code>.
+  </p>
   <p class="dim">
     <code>convert</code> works on Lua 5.1, in the formats <a href="#limits">luad reads</a>.
-    It compares the copy with the original before writing anything. How good the source is
-    depends on the decompiler, and stripped files are harder for all of them.
+    It compares the copy with the original before writing anything.
   </p>
 </section>
 

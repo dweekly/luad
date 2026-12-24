@@ -167,7 +167,18 @@ $ java -jar unluac.jar util-standard.luac > util.lua
 
 We tried this on 757 Lua files from four TP-Link Archer models and 54 from two Netgear Orbi
 models. unluac 1.3.0 opened none of them as shipped, and produced source for all of them
-after conversion. How good that source is depends on the decompiler. `convert` only works on Lua 5.1, and only on formats
+after conversion.
+
+Router files are usually stripped, and decompilers make mistakes on stripped code. unluac
+1.3.0 turns `print("q: " .. (env.getenv("Q") or ""))` into `print("q: " .. "")` once
+`luac5.1 -s` has stripped it. Check the calls that matter against the bytecode:
+
+```console
+$ luad calls q.luac --to print
+q.luac proto:0:pc:10 print("q: " .. <"" | os.getenv("Q")>)
+```
+
+`<a | b>` means the value can be either one. `convert` only works on Lua 5.1, and only on formats
 luad reads itself. The [comparison](docs/PRIOR-ART-AND-CORPORA.md#decompiling-openwrt-lua-2026-12-24)
 has the details.
 
