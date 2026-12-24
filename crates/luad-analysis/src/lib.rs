@@ -6,6 +6,7 @@ pub mod callers;
 pub mod callgraph;
 pub mod capture_mutation;
 pub mod cfg;
+mod closure_writes;
 pub mod diff;
 mod later_writes;
 pub mod linking;

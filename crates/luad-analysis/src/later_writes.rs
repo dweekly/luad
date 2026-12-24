@@ -9,10 +9,10 @@ use crate::ControlFlowGraph;
 
 /// A set of `u8` register or upvalue indices.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct IndexSet([u128; 2]);
+pub(crate) struct IndexSet([u128; 2]);
 
 impl IndexSet {
-    fn range(start: u8, end: u8) -> Self {
+    pub(crate) fn range(start: u8, end: u8) -> Self {
         let mut set = Self::default();
         for index in start..=end {
             set.0[usize::from(index >> 7)] |= 1 << (index & 127);
@@ -20,11 +20,20 @@ impl IndexSet {
         set
     }
 
-    fn contains(self, index: u8) -> bool {
+    pub(crate) fn contains(self, index: u8) -> bool {
         self.0[usize::from(index >> 7)] & (1 << (index & 127)) != 0
     }
 
-    fn union(self, other: Self) -> Self {
+    /// The indices of this set that are lower than `end`.
+    pub(crate) fn below(self, end: u8) -> Self {
+        let Some(last) = end.checked_sub(1) else {
+            return Self::default();
+        };
+        let kept = Self::range(0, last);
+        Self([self.0[0] & kept.0[0], self.0[1] & kept.0[1]])
+    }
+
+    pub(crate) fn union(self, other: Self) -> Self {
         Self([self.0[0] | other.0[0], self.0[1] | other.0[1]])
     }
 }

@@ -284,6 +284,122 @@ outer("value")
     )));
 }
 
+/// Compile `source` and describe the first argument of each `sink` call, in program order.
+fn sink_arguments(source: &str) -> Vec<String> {
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile sink case");
+    let callees = luad_analysis::analyze_chunk_callees(&chunk);
+    let sinks: BTreeSet<_> = callees
+        .prototypes
+        .iter()
+        .flat_map(|prototype| &prototype.calls)
+        .filter(|call| format!("{:?}", call.resolution).contains("sink"))
+        .map(|call| call.call_id.clone())
+        .collect();
+    let analysis = analyze_chunk_origins(&chunk);
+    all_facts(&analysis)
+        .into_iter()
+        .filter(|fact| sinks.contains(&fact.call_id))
+        .map(|fact| match &fact.argument_window {
+            CallArgumentWindow::Fixed { arguments } => match &arguments[0].origin.kind {
+                OriginExpressionKind::Literal {
+                    value: OriginLiteral::String { value },
+                    ..
+                } => String::from_utf8_lossy(&value.raw_bytes).into_owned(),
+                OriginExpressionKind::Unknown { reason } => format!("{reason:?}"),
+                other => format!("{other:?}"),
+            },
+            CallArgumentWindow::Open { .. } => "open".to_string(),
+        })
+        .collect()
+}
+
+#[test]
+fn a_call_forgets_a_local_that_a_closure_can_change() {
+    // The closure is called by name, passed on, and called by code that was given it before.
+    for call in ["set()", "pcall(set)", "register(set) run()"] {
+        let source = format!(
+            r#"
+local function outer(parameter)
+  local command = "old"
+  local function set() command = parameter end
+  sink(command)
+  {call}
+  sink(command)
+  command = "new"
+  sink(command)
+  sink(command)
+end
+"#
+        );
+        // `sink` may itself run a closure it was given, so it counts as such a call too.
+        assert_eq!(
+            sink_arguments(&source),
+            ["old", "MutableCapture", "new", "MutableCapture"],
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn a_call_forgets_a_local_that_a_nested_closure_can_change() {
+    let source = r#"
+local command = "old"
+local function outer()
+  return function() command = "changed" end
+end
+outer()()
+sink(command)
+"#;
+    assert_eq!(sink_arguments(source), ["MutableCapture"]);
+}
+
+#[test]
+fn a_call_keeps_locals_that_no_open_closure_can_change() {
+    // `read` only reads its variable. The block that `set` belongs to has ended, and what
+    // follows reuses its register. Before `set` exists, nothing can change `late`.
+    let source = r#"
+local kept = "kept"
+local function read() return kept end
+read()
+sink(kept)
+do
+  local command = "old"
+  local function set() command = "changed" end
+end
+local reused = "reused"
+helper()
+sink(reused)
+local late = "late"
+helper()
+sink(late)
+local function set() late = "changed" end
+"#;
+    assert_eq!(sink_arguments(source), ["kept", "reused", "late"]);
+}
+
+#[test]
+fn a_loop_carries_a_closure_to_the_calls_before_it() {
+    let source = r#"
+local command = "old"
+while more() do
+  sink(command)
+  register(function() command = "changed" end)
+end
+sink(command)
+for index = 1, 3 do
+  local each = "each"
+  sink(each)
+  register(function() each = "changed" end)
+end
+"#;
+    let found = sink_arguments(source);
+    assert_eq!(found.len(), 3);
+    assert_ne!(found[0], "old");
+    assert_ne!(found[1], "old");
+    // Every pass has its own `each`.
+    assert_eq!(found[2], "each");
+}
+
 #[test]
 fn test_every_call_and_fixed_argument_slot_has_exactly_one_fact() {
     fn collect_expected(

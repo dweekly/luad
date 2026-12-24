@@ -21,6 +21,11 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - `origins` treats values that change inside a loop differently: it gives up on one register at
   a time. Among 87,320 arguments in 655 ordinary files, 46 changed: 19 are now described more
   fully, 10 that were partly known are now `unknown`, and 17 have another reason.
+- luad no longer reports the old value of a local variable that an inner function may have
+  changed. After `local cmd = "ls"; local function set() cmd = x end; set()`, 0.6.0 said that
+  `os.execute(cmd)` runs `"ls"`. Any call made once such a function exists now makes the
+  variable `mutable-capture`, until it is assigned again. Targets of calls and links between
+  files had the same fault. Among the same 87,320 arguments, 177 changed.
 - `require` of a name longer than 1,024 bytes is reported as `path-limit`.
 - `disasm` on Lua 5.4 files with line numbers is faster: 0.9 s on a 3.8 MB file, where 0.6.0
   took 4.6 s.

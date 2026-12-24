@@ -625,3 +625,21 @@ fn test_call_frame_ordinary_require_result_and_live_capture_remain_exact() {
         );
     }
 }
+
+#[test]
+fn a_call_forgets_a_function_variable_that_a_closure_can_change() {
+    let source = r#"
+local resolve = net.first
+resolve()
+pcall(function() resolve = net.second end)
+resolve()
+"#;
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let analysis = luad_analysis::analyze_chunk_callees(&chunk);
+    let calls = &analysis.prototypes[0].calls;
+    assert_eq!(calls.len(), 3);
+    let before = format!("{:?}", calls[0].resolution);
+    let after = format!("{:?}", calls[2].resolution);
+    assert!(before.contains("first"), "{before}");
+    assert!(after.contains("MutableCapture"), "{after}");
+}

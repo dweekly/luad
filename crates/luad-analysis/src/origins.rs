@@ -13,6 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::callees::{exceeds_state_slots, ValueWork};
+use crate::closure_writes::{Captures, ClosureWrites};
 use crate::later_writes::LaterWrites;
 use crate::merge_tree::MergeTree;
 use crate::ControlFlowGraph;
@@ -454,6 +455,14 @@ fn analyze_proto_tree(
 ) {
     let instructions = crate::lift_proto_for_dialect(dialect, proto);
     let cfg = ControlFlowGraph::build(proto, &instructions);
+    let closure_writes = ClosureWrites::new(&instructions, &cfg, is_closure_binding, |register| {
+        summary.is_local_register_mutated(&proto.path, register)
+    });
+    let captures = Captures {
+        upvalues: captures,
+        closure_writes: &closure_writes,
+        limited: summary.exhausted,
+    };
     let dataflow = run_dataflow(proto, &instructions, &cfg, captures);
     if dataflow.exhausted {
         budget.stopped.set(true);
@@ -482,7 +491,9 @@ fn analyze_proto_tree(
     };
     // A captured key that a limit left unknown hides the accesses that go through it.
     let parameter_fields_incomplete = (dataflow.exhausted
+        || captures.limited && !closure_writes.is_empty()
         || captures
+            .upvalues
             .values()
             .any(|capture| first_cutoff(capture).is_some()))
         && may_access_parameter_fields(proto, &instructions);
@@ -523,7 +534,7 @@ fn run_dataflow(
     proto: &Prototype,
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
-    captures: &CaptureEnvironment,
+    captures: Captures<OriginExpression>,
 ) -> DataflowResult {
     let frame_size = usize::from(proto.maxstacksize);
     if frame_size > MAX_REGISTER_WINDOW || exceeds_state_slots(cfg, frame_size) {
@@ -794,7 +805,7 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
 fn transfer(
     instruction: &SemanticInstruction,
     state: &mut RegisterState,
-    captures: &CaptureEnvironment,
+    captures: Captures<OriginExpression>,
     frame_size: usize,
 ) {
     if is_closure_binding(instruction) {
@@ -819,6 +830,22 @@ fn transfer(
             OriginUnknownReason::Overwritten,
             [instruction.id.clone()],
         );
+        let reason = if captures.limited {
+            OriginUnknownReason::AnalysisLimit
+        } else {
+            OriginUnknownReason::MutableCapture
+        };
+        let mut changed = captures
+            .closure_writes
+            .registers_changed_by(instruction.pc)
+            .take_while(|register| *register < start)
+            .peekable();
+        if changed.peek().is_some() {
+            let forgotten = FlowValue::origin(unknown(reason, [instruction.id.clone()]));
+            for register in changed {
+                set_register(state, register, forgotten.clone());
+            }
+        }
     }
     match instruction.mnemonic.as_str() {
         "MOVE" => {
@@ -911,7 +938,7 @@ fn transfer(
                 register_operand(instruction, 0),
                 upvalue_operand(instruction),
             ) {
-                let value = captures.get(&index).cloned().unwrap_or_else(|| {
+                let value = captures.upvalues.get(&index).cloned().unwrap_or_else(|| {
                     unknown(
                         OriginUnknownReason::AmbiguousCapture,
                         [instruction.id.clone()],
@@ -1808,7 +1835,7 @@ fn collect_parameter_fields(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     in_states: &[RegisterState],
-    captures: &CaptureEnvironment,
+    captures: Captures<OriginExpression>,
 ) -> Vec<ParameterFieldFact> {
     let frame_size = usize::from(proto.maxstacksize);
     let mut facts = Vec::new();
@@ -1903,7 +1930,7 @@ fn collect_calls(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     in_states: &[RegisterState],
-    captures: &CaptureEnvironment,
+    captures: Captures<OriginExpression>,
     budget: &ArgumentBudget,
 ) -> Vec<CallOriginFact> {
     let mut calls = Vec::new();
@@ -2106,7 +2133,7 @@ fn derive_child_captures(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     dataflow: &DataflowResult,
-    parent_captures: &CaptureEnvironment,
+    parent_captures: Captures<OriginExpression>,
     summary: &crate::capture_mutation::CaptureMutationSummary,
     budget: &ArgumentBudget,
 ) -> BTreeMap<usize, CaptureEnvironment> {
@@ -2221,7 +2248,7 @@ fn capture_from_descriptor(
     descriptor: &SemanticInstruction,
     state: &RegisterState,
     later_writes: &LaterWrites,
-    parent_captures: &CaptureEnvironment,
+    parent_captures: Captures<OriginExpression>,
     summary: &crate::capture_mutation::CaptureMutationSummary,
 ) -> OriginExpression {
     let child_id = StableId::upvalue(child.path.clone(), slot as usize);
@@ -2255,6 +2282,7 @@ fn capture_from_descriptor(
                 unknown(OriginUnknownReason::MutableCapture, [])
             } else {
                 parent_captures
+                    .upvalues
                     .get(index)
                     .cloned()
                     .unwrap_or_else(|| unknown(OriginUnknownReason::AmbiguousCapture, []))
@@ -2282,7 +2310,7 @@ struct StateCursor<'a> {
     cfg: &'a ControlFlowGraph,
     in_states: &'a [RegisterState],
     instructions: &'a [SemanticInstruction],
-    captures: &'a CaptureEnvironment,
+    captures: Captures<'a, OriginExpression>,
     frame_size: usize,
     block: usize,
     /// How many instructions of `block` have been applied to `state`.
@@ -2295,7 +2323,7 @@ impl<'a> StateCursor<'a> {
         cfg: &'a ControlFlowGraph,
         in_states: &'a [RegisterState],
         instructions: &'a [SemanticInstruction],
-        captures: &'a CaptureEnvironment,
+        captures: Captures<'a, OriginExpression>,
         frame_size: usize,
     ) -> Self {
         Self {

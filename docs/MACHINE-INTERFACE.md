@@ -795,6 +795,12 @@ invalidates from A+2. Iterator/state inputs A and A+1 remain available. The sepa
 Lua 5.4 TFORLOOP, which tests A+4 and copies it to A+2 without calling, does not
 acquire this call effect.
 
+A live local below A does not survive the call when a closure that writes it exists by then.
+From the `CLOSURE` that captures the register until a `CLOSE` of it, every CALL, TAILCALL and
+TFORLOOP makes the register `mutable-capture`, whatever the call names, because the closure may
+have been stored or passed on. A new definition after the call is kept until the next call.
+Writes in closures nested inside the captured one count as well.
+
 A capture overlapping a reachable CALL, TFORLOOP or TAILCALL invalidation cannot retain
 its earlier value. Non-executable companion words and unreachable calls do not supply
 writes to that capture. This is analysis lifetime invalidation, not a change to raw

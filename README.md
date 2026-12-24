@@ -256,7 +256,8 @@ The callee and argument-origin analysis throws away a call frame's temporary val
 before it keeps a call's results. It also refuses to use a captured value that might be
 stale across overlapping calls, or a generic `for` loop's control variables. Ordinary
 live locals, new definitions and the results of literal `require` calls keep their
-facts. The [call-frame tests](crates/luad-oracle/tests/test_symbolic_callees_lua51.rs)
+facts, except that a call discards the value of a local that an inner function may have
+changed. The [call-frame tests](crates/luad-oracle/tests/test_symbolic_callees_lua51.rs)
 show the cases. All of these are static facts that hold only under the normal Lua VM
 calling rules and luad's assumptions about name lookup. Changes made from C, through
 reflection or the debug library, and anything a metamethod might do, aren't covered.

@@ -12,6 +12,7 @@ use luad_core::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::closure_writes::{Captures, ClosureWrites};
 use crate::later_writes::LaterWrites;
 use crate::merge_tree::MergeTree;
 use crate::ControlFlowGraph;
@@ -363,6 +364,13 @@ pub fn analyze_callees(
     cfg: &ControlFlowGraph,
     captures: &CaptureEnvironment,
 ) -> CalleeAnalysis {
+    // Nothing tells which captured registers the closures write, so all of them may be.
+    let closure_writes = ClosureWrites::new(instructions, cfg, is_closure_binding, |_| true);
+    let captures = Captures {
+        upvalues: captures,
+        closure_writes: &closure_writes,
+        limited: false,
+    };
     let dataflow = run_dataflow(maxstacksize, instructions, cfg, captures);
     let calls = if dataflow.exhausted {
         enumerate_with_reason(
@@ -392,7 +400,7 @@ fn run_dataflow(
     maxstacksize: u8,
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
-    captures: &CaptureEnvironment,
+    captures: Captures<CaptureValue>,
 ) -> DataflowResult {
     let frame_size = maxstacksize as usize;
     if exceeds_state_slots(cfg, frame_size) {
@@ -732,7 +740,7 @@ fn flow_limit(value: &FlowValue) -> Option<CalleeUnresolvedReason> {
 fn transfer(
     inst: &SemanticInstruction,
     state: &mut RegisterState,
-    captures: &CaptureEnvironment,
+    captures: Captures<CaptureValue>,
     frame_size: usize,
 ) {
     if is_closure_binding(inst) {
@@ -748,6 +756,16 @@ fn transfer(
             frame_size,
             CalleeUnresolvedReason::Overwritten,
         );
+        let reason = if captures.limited {
+            CalleeUnresolvedReason::AnalysisLimit
+        } else {
+            CalleeUnresolvedReason::MutableCapture
+        };
+        for register in captures.closure_writes.registers_changed_by(inst.pc) {
+            if register < start {
+                set_register(state, register, FlowValue::Unknown(reason));
+            }
+        }
     }
 
     match inst.mnemonic.as_str() {
@@ -790,6 +808,7 @@ fn transfer(
                     state,
                     dest,
                     captures
+                        .upvalues
                         .get(&index)
                         .map(flow_from_capture)
                         .unwrap_or(FlowValue::Unknown(CalleeUnresolvedReason::AmbiguousCapture)),
@@ -1105,7 +1124,7 @@ fn collect_final_calls(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     in_states: &[RegisterState],
-    captures: &CaptureEnvironment,
+    captures: Captures<CaptureValue>,
     frame_size: usize,
     budget: &EvidenceBudget,
 ) -> Vec<CalleeFact> {
@@ -1476,7 +1495,19 @@ pub(crate) fn analyze_root_global_stores(
 ) -> Result<Vec<GlobalStoreFact>, CalleeUnresolvedReason> {
     let proto = &chunk.main_proto;
     let instructions = crate::lift_proto_for_dialect(&chunk.dialect, proto);
-    let captures = CaptureEnvironment::new();
+    let cfg = ControlFlowGraph::build(proto, &instructions);
+    let summary = crate::capture_mutation::CaptureMutationSummary::build(
+        chunk,
+        DEFAULT_CAPTURE_MUTATION_BUDGET,
+    );
+    let closure_writes = ClosureWrites::new(&instructions, &cfg, is_closure_binding, |register| {
+        summary.is_local_register_mutated(&proto.path, register)
+    });
+    let captures = Captures {
+        upvalues: &CaptureEnvironment::new(),
+        closure_writes: &closure_writes,
+        limited: summary.exhausted,
+    };
     let frame_size = proto.maxstacksize as usize;
     let mut state = vec![FlowValue::Bottom; frame_size];
     let mut stores = Vec::new();
@@ -1508,7 +1539,7 @@ pub(crate) fn analyze_root_global_stores(
                 });
             }
         }
-        transfer(instruction, &mut state, &captures, frame_size);
+        transfer(instruction, &mut state, captures, frame_size);
         // Callee analysis need not retain the type of a non-callable overwrite.
         // Root export absence does: these two instructions prove non-closures.
         if matches!(instruction.mnemonic.as_str(), "LOADNIL" | "LOADBOOL") {
@@ -1537,7 +1568,7 @@ fn collect_global_facts(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     dataflow: &DataflowResult,
-    captures: &CaptureEnvironment,
+    captures: Captures<CaptureValue>,
     budget: &EvidenceBudget,
     globals: &mut GlobalFacts,
 ) {
@@ -1585,7 +1616,7 @@ fn collect_reachable_global_stores(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     in_states: &[RegisterState],
-    captures: &CaptureEnvironment,
+    captures: Captures<CaptureValue>,
     budget: &EvidenceBudget,
     stores: &mut Vec<GlobalStoreFact>,
 ) {
@@ -1679,6 +1710,14 @@ fn analyze_proto_tree(
 ) {
     let instructions = crate::lift_proto_for_dialect(dialect, proto);
     let cfg = ControlFlowGraph::build(proto, &instructions);
+    let closure_writes = ClosureWrites::new(&instructions, &cfg, is_closure_binding, |register| {
+        summary.is_local_register_mutated(&proto.path, register)
+    });
+    let captures = Captures {
+        upvalues: captures,
+        closure_writes: &closure_writes,
+        limited: summary.exhausted,
+    };
     let dataflow = run_dataflow(proto.maxstacksize, &instructions, &cfg, captures);
     if summary.exhausted || dataflow.exhausted {
         budget.stopped.set(true);
@@ -1758,7 +1797,7 @@ fn derive_child_captures(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     dataflow: &DataflowResult,
-    parent_captures: &CaptureEnvironment,
+    parent_captures: Captures<CaptureValue>,
     summary: &crate::capture_mutation::CaptureMutationSummary,
     budget: &EvidenceBudget,
 ) -> BTreeMap<usize, CaptureEnvironment> {
@@ -1858,7 +1897,7 @@ struct StateCursor<'a> {
     cfg: &'a ControlFlowGraph,
     in_states: &'a [RegisterState],
     instructions: &'a [SemanticInstruction],
-    captures: &'a CaptureEnvironment,
+    captures: Captures<'a, CaptureValue>,
     frame_size: usize,
     block: usize,
     /// How many instructions of `block` have been applied to `state`.
@@ -1871,7 +1910,7 @@ impl<'a> StateCursor<'a> {
         cfg: &'a ControlFlowGraph,
         in_states: &'a [RegisterState],
         instructions: &'a [SemanticInstruction],
-        captures: &'a CaptureEnvironment,
+        captures: Captures<'a, CaptureValue>,
         frame_size: usize,
     ) -> Self {
         Self {
@@ -1908,7 +1947,7 @@ struct CaptureDerivation<'a> {
     closure_dest: Option<u8>,
     state: &'a RegisterState,
     later_writes: &'a LaterWrites,
-    parent_captures: &'a CaptureEnvironment,
+    parent_captures: Captures<'a, CaptureValue>,
 }
 
 fn capture_from_descriptor(
@@ -1950,6 +1989,7 @@ fn capture_from_descriptor(
             } else {
                 context
                     .parent_captures
+                    .upvalues
                     .get(index)
                     .cloned()
                     .unwrap_or(CaptureValue::Unknown {
