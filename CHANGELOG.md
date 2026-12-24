@@ -13,6 +13,11 @@ is promoted to a supported tier and no interface carries a compatibility promise
   arguments when a later entry is itself a call, as in `f({a, g(b), c})`. They used to
   report `unsupported-value`, or `open-argument-window` when the last entry was a call. That
   last entry is now `open-result-window` and stands for any number of values.
+- `origins`, `calls`, `callers` and `export` describe the variables of `for` loops as a new
+  `loop-variable` kind that says what the loop goes over, such as the call to `ipairs(t)`, or
+  a numeric loop's start, limit and step. They used to report `overwritten`. A local variable
+  declared without a value at the start of a function is now `nil` instead of
+  `missing-definition`.
 - `origins` no longer reports a list's old contents after a write that reaches it through
   another table, as in `o[1][1] = x` after `o = {list}`.
 - Small hostile files no longer make luad use gigabytes of memory in any way we know of. The

@@ -795,6 +795,18 @@ fn format_origin_expression(expression: &luad_analysis::OriginExpression) -> Str
             call_id,
             result_index,
         } => format!("call-result({call_id}, {result_index})"),
+        OriginExpressionKind::LoopVariable {
+            loop_id,
+            variable_index,
+            over,
+            ..
+        } => format!(
+            "loop-variable({loop_id}, {variable_index}, {})",
+            over.iter()
+                .map(format_origin_expression)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         OriginExpressionKind::Concat { parts } => format!(
             "CONCAT({})",
             parts

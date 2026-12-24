@@ -832,6 +832,7 @@ fn origin_kind_str(k: &OriginExpressionKind) -> &'static str {
         OriginExpressionKind::Global { .. } => "global",
         OriginExpressionKind::Field { .. } => "field",
         OriginExpressionKind::CallResult { .. } => "call-result",
+        OriginExpressionKind::LoopVariable { .. } => "loop-variable",
         OriginExpressionKind::Concat { .. } => "concat",
         OriginExpressionKind::Table { .. } => "table",
         OriginExpressionKind::TableLiteral { .. } => "table-literal",

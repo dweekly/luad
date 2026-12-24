@@ -336,13 +336,93 @@ fn an_argument_is_hidden_only_when_the_method_lookup_supplied_it() {
                 let around = [abc(Op::Test, 0, 0, 0), Raw::encode_iasbx(Op::Jmp, 0, 1)];
                 [&[object][..], &around, &[method, call, ret]].concat()
             },
-            "<os | os.execute>(<os | <missing-definition>>)",
+            "<os | os.execute>(<nil | os>)",
         ),
     ];
     for (code, expected) in cases {
         let found = expressions(&chunk_with(&strings, code));
         assert_eq!(found, [expected]);
     }
+}
+
+#[test]
+fn loop_variables_are_described_by_what_the_loop_goes_over() {
+    for (source, expected) in [
+        (
+            "for _, v in ipairs(t) do sink(v) end",
+            "sink(<item 2 of ipairs(t)>)",
+        ),
+        (
+            "for k, v in pairs(x.y) do g() sink('rm ' .. v) end",
+            r#"sink("rm " .. <item 2 of pairs(x.y)>)"#,
+        ),
+        (
+            "for k in next, t do sink(k) end",
+            "sink(<item 1 of next, t>)",
+        ),
+        (
+            "for i = 1, #t do sink(i) end",
+            "sink(<number from 1.0 to #t>)",
+        ),
+        (
+            "for i = 9, x, -2 do g() sink(i) end",
+            "sink(<number from 9.0 to x by -2.0>)",
+        ),
+        (
+            "for i = 1, 2 do for j = i, 3 do g() end sink(i) end",
+            "sink(<number from 1.0 to 2.0>)",
+        ),
+        (
+            "local v for _, w in ipairs(t) do v = w end sink(v)",
+            "sink(<nil | <item 2 of ipairs(t)>>)",
+        ),
+        // The iterator is called each time round and could change the table.
+        (
+            "local a = {'a'} up = a for v in f do sink(a) end",
+            "sink(<unsupported-value>)",
+        ),
+        (
+            "local x if y then x = 'a' end sink(x)",
+            r#"sink(<nil | "a">)"#,
+        ),
+        // Lua 5.1 puts a table called `arg` after the parameters.
+        (
+            "function f(...) sink(arg) end",
+            "sink(<missing-definition>)",
+        ),
+    ] {
+        assert_eq!(sinks(source), [expected], "{source}");
+    }
+    let listing = list("for _, f in ipairs(t) do f(x) end", &["os.execute"]);
+    let unnamed: Vec<_> = listing.unnamed.into_iter().collect();
+    assert_eq!(unnamed, [("loop-variable".to_string(), 1)]);
+}
+
+/// Only going round again sets a numeric loop's variable.
+#[test]
+fn a_numeric_loop_that_never_runs_leaves_its_variable_alone() {
+    let chunk = chunk_with(&["x", "sink"], |k| {
+        let k = |name| k(name);
+        vec![
+            Raw::encode_iabx(Op::GetGlobal, 0, k("x")),
+            Raw::encode_iabx(Op::GetGlobal, 1, k("x")),
+            Raw::encode_iabx(Op::GetGlobal, 2, k("x")),
+            Raw::encode_iabx(Op::LoadK, 3, k("sink")),
+            Raw::encode_iasbx(Op::ForPrep, 0, 0),
+            Raw::encode_iasbx(Op::ForLoop, 0, 2),
+            Raw::encode_iabx(Op::GetGlobal, 4, k("sink")),
+            Raw::encode_iasbx(Op::Jmp, 0, 2),
+            Raw::encode_iabx(Op::GetGlobal, 4, k("x")),
+            Raw::encode_iasbx(Op::Jmp, 0, 0),
+            Raw::encode_iabc(Op::Move, 5, 3, 0),
+            Raw::encode_iabc(Op::Call, 4, 2, 1),
+            Raw::encode_iabc(Op::Return, 0, 1, 0),
+        ]
+    });
+    assert_eq!(
+        expressions(&chunk),
+        [r#"<sink | x>(<"sink" | <number from x to x by x>>)"#]
+    );
 }
 
 /// Arguments that could not be followed keep their place.

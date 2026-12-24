@@ -64,6 +64,7 @@ fn root_kind(expression: &OriginExpression) -> &'static str {
         OriginExpressionKind::Global { .. } => "global",
         OriginExpressionKind::Field { .. } => "field",
         OriginExpressionKind::CallResult { .. } => "call-result",
+        OriginExpressionKind::LoopVariable { .. } => "loop-variable",
         OriginExpressionKind::Concat { .. } => "concat",
         OriginExpressionKind::Table { .. } => "table",
         OriginExpressionKind::TableLiteral { .. } => "table-literal",
@@ -100,7 +101,8 @@ fn assert_evidence_tree(expression: &OriginExpression) {
             assert_evidence_tree(left);
             assert_evidence_tree(right);
         }
-        OriginExpressionKind::Concat { parts } => {
+        OriginExpressionKind::Concat { parts }
+        | OriginExpressionKind::LoopVariable { over: parts, .. } => {
             parts.iter().for_each(assert_evidence_tree);
         }
         OriginExpressionKind::Table { entries } => {
@@ -1313,8 +1315,8 @@ fn test_testset_skip_edge_does_not_reach_the_edge_that_assigns() {
     // The retained value only reaches the successor on the `ConditionalSkip` edge. Folding
     // both outcomes into one out-state instead puts it on the assigning edge too, where it
     // cannot occur, and it arrives at the join as a third option reading
-    // `unknown:missing-definition` because nothing had written the destination yet. Pinning
-    // the option count and the absence of that reason is what distinguishes the
+    // `nil`, because nothing had written the destination yet. Pinning the option count and the
+    // absence of that value is what distinguishes the
     // edge-sensitive model from the cheaper unsound one.
     for (suffix, expected) in [("0/0", 2usize), ("0/1", 2), ("0/3", 3)] {
         let options = sole_alternatives(&alias_origins_in(&analysis, suffix));
@@ -1327,8 +1329,9 @@ fn test_testset_skip_edge_does_not_reach_the_edge_that_assigns() {
             assert!(
                 !matches!(
                     option.kind,
-                    OriginExpressionKind::Unknown {
-                        reason: OriginUnknownReason::MissingDefinition
+                    OriginExpressionKind::Literal {
+                        value: OriginLiteral::Nil,
+                        ..
                     }
                 ),
                 "{suffix} carries the retained value onto the assigning edge: {options:?}"
