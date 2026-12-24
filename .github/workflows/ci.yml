@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [ "main" ]
 
+# A new push to a pull request replaces the run of the previous one. Runs on main are kept.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -445,6 +450,10 @@ jobs:
             runner_arch: ARM64
             runner_label: luad-macos
 
+    # rust-toolchain.toml would otherwise replace the version this job installs.
+    env:
+      RUSTUP_TOOLCHAIN: 1.85.0
+
     steps:
     - uses: actions/checkout@v4
 
@@ -458,6 +467,10 @@ jobs:
       uses: dtolnay/rust-toolchain@stable
       with:
         toolchain: 1.85.0
+
+    - name: Confirm MSRV
+      shell: bash
+      run: rustc --version | grep -F 'rustc 1.85.0 '
 
     - name: Build Locked Workspace
       run: cargo build --workspace --locked

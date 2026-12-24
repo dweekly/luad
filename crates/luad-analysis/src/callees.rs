@@ -1,7 +1,7 @@
 //! Bounded symbolic callee analysis over the normalized instruction and CFG facts.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 use std::sync::Arc;
 
@@ -12,7 +12,6 @@ use luad_core::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::cfg::reverse_postorder;
 use crate::later_writes::LaterWrites;
 use crate::merge_tree::MergeTree;
 use crate::ControlFlowGraph;
@@ -59,6 +58,8 @@ const MAX_KEPT_EVIDENCE: usize = 2_000_000;
 pub(crate) struct EvidenceBudget {
     values: Cell<usize>,
     stores: Cell<usize>,
+    /// Whether any limit on the work for a function or the file was reached.
+    stopped: Cell<bool>,
 }
 
 impl EvidenceBudget {
@@ -66,24 +67,26 @@ impl EvidenceBudget {
         Self {
             values: Cell::new(MAX_KEPT_EVIDENCE),
             stores: Cell::new(MAX_KEPT_EVIDENCE),
+            stopped: Cell::new(false),
         }
     }
 
     /// Whether `count` more IDs fit for a call or a capture.
     fn keep(&self, count: usize) -> bool {
-        Self::charge(&self.values, count)
+        self.charge(&self.values, count)
     }
 
     /// Whether `count` more IDs fit for a global store.
     fn keep_store(&self, count: usize) -> bool {
-        Self::charge(&self.stores, count)
+        self.charge(&self.stores, count)
     }
 
     /// Once something does not fit, nothing later does, so a result does not depend on the
     /// sizes of what follows.
-    fn charge(remaining: &Cell<usize>, count: usize) -> bool {
+    fn charge(&self, remaining: &Cell<usize>, count: usize) -> bool {
         let left = remaining.get().checked_sub(count);
         remaining.set(left.unwrap_or(0));
+        self.stopped.set(self.stopped.get() || left.is_none());
         left.is_some()
     }
 }
@@ -199,21 +202,25 @@ pub struct CalleeAnalysis {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ChunkCalleeAnalysis {
     pub prototypes: Vec<CalleeAnalysis>,
+    /// True when a limit on the work for a function or the file was reached, so that any call
+    /// without a target could have one.
+    #[serde(skip)]
+    pub stopped: bool,
 }
 
 impl ChunkCalleeAnalysis {
-    /// Says that call targets are missing because of a limit, for output that lists only the
-    /// calls whose target is known.
-    pub(crate) fn limit_diagnostic(&self) -> Option<Diagnostic> {
+    /// Says that call targets may be missing because of a limit, for output that lists only
+    /// the calls whose target is known.
+    #[must_use]
+    pub fn limit_diagnostic(&self) -> Option<Diagnostic> {
         crate::callgraph::missing_targets(
             self.prototypes
                 .iter()
                 .flat_map(|prototype| &prototype.calls)
-                .filter(|call| {
-                    matches!(
-                        call.resolution,
-                        CalleeResolution::Unresolved { reason } if reason.is_limit()
-                    )
+                .filter(|call| match call.resolution {
+                    CalleeResolution::Unresolved { reason } => self.stopped || reason.is_limit(),
+                    CalleeResolution::LookupLabel { .. } => self.stopped,
+                    _ => false,
                 })
                 .map(|call| &call.call_id),
         )
@@ -403,14 +410,20 @@ fn run_dataflow(
         in_states[entry] = unknown_entry;
     }
 
-    let mut worklist: VecDeque<usize> = reverse_postorder(cfg).into();
-    let mut queued: BTreeSet<usize> = worklist.iter().copied().collect();
+    // The lowest block goes first. Compiled code puts a loop body before what follows the
+    // loop, so each loop settles before its results travel on. In any other order a chain of
+    // loops is walked again for every loop in it.
+    let mut worklist: BTreeSet<usize> = cfg
+        .blocks
+        .iter()
+        .position(|block| block.is_entry)
+        .into_iter()
+        .collect();
     let mut steps = 0usize;
     let mut exhausted = false;
     let mut work = ValueWork::default();
 
-    while let Some(block_idx) = worklist.pop_front() {
-        queued.remove(&block_idx);
+    while let Some(block_idx) = worklist.pop_first() {
         let block = &cfg.blocks[block_idx];
         if !block.is_reachable {
             continue;
@@ -453,8 +466,8 @@ fn run_dataflow(
         if !register_states_equal(&state, &out_states[block_idx]) {
             out_states[block_idx] = state;
             for edge in &block.successors {
-                if cfg.blocks[edge.to_block].is_reachable && queued.insert(edge.to_block) {
-                    worklist.push_back(edge.to_block);
+                if cfg.blocks[edge.to_block].is_reachable {
+                    worklist.insert(edge.to_block);
                 }
             }
         }
@@ -934,7 +947,11 @@ fn transfer_require(
                     }
                 })
                 .collect();
-            if segments.is_empty() || segments.len() > MAX_PATH_SEGMENTS {
+            if segments.is_empty() && !too_long {
+                // A name such as "" or "." has no path, which is not a limit.
+                let reason = CalleeUnresolvedReason::UnsupportedValue;
+                set_register(state, base, FlowValue::Unknown(reason));
+            } else if too_long || segments.len() > MAX_PATH_SEGMENTS {
                 set_register(
                     state,
                     base,
@@ -1392,16 +1409,20 @@ pub fn analyze_chunk_callees_with_mutation_budget(
 ) -> ChunkCalleeAnalysis {
     let summary = crate::capture_mutation::CaptureMutationSummary::build(chunk, budget);
     let mut prototypes = Vec::new();
+    let evidence = EvidenceBudget::new();
     analyze_proto_tree(
         &chunk.dialect,
         &chunk.main_proto,
         &CaptureEnvironment::new(),
         &summary,
-        &EvidenceBudget::new(),
+        &evidence,
         &mut prototypes,
         None,
     );
-    ChunkCalleeAnalysis { prototypes }
+    ChunkCalleeAnalysis {
+        prototypes,
+        stopped: evidence.stopped.get(),
+    }
 }
 
 /// The global names one chunk loads and stores, found while its callees are analyzed.
@@ -1422,19 +1443,24 @@ pub(crate) fn analyze_chunk_callees_and_globals(
     );
     let mut prototypes = Vec::new();
     let mut globals = GlobalFacts::default();
+    let evidence = EvidenceBudget::new();
     analyze_proto_tree(
         &chunk.dialect,
         &chunk.main_proto,
         &CaptureEnvironment::new(),
         &summary,
-        &EvidenceBudget::new(),
+        &evidence,
         &mut prototypes,
         Some(&mut globals),
     );
     globals
         .stores
         .sort_by(|left, right| left.store_id.cmp(&right.store_id));
-    (ChunkCalleeAnalysis { prototypes }, globals)
+    let callees = ChunkCalleeAnalysis {
+        prototypes,
+        stopped: evidence.stopped.get(),
+    };
+    (callees, globals)
 }
 
 /// Analyze every prototype in structural order with conservative closure captures.
@@ -1525,9 +1551,11 @@ fn collect_global_facts(
         }
     }
     if dataflow.exhausted {
+        let reachable = cfg.blocks.iter().filter(|block| block.is_reachable);
         globals.stores.extend(
-            instructions
-                .iter()
+            reachable
+                .flat_map(|block| &block.instruction_pcs)
+                .filter_map(|&pc| instructions.get(pc))
                 .filter(|instruction| instruction.mnemonic == "SETGLOBAL")
                 .filter_map(|instruction| {
                     lua_string_operand(instruction).map(|name| GlobalStoreFact {
@@ -1652,6 +1680,9 @@ fn analyze_proto_tree(
     let instructions = crate::lift_proto_for_dialect(dialect, proto);
     let cfg = ControlFlowGraph::build(proto, &instructions);
     let dataflow = run_dataflow(proto.maxstacksize, &instructions, &cfg, captures);
+    if summary.exhausted || dataflow.exhausted {
+        budget.stopped.set(true);
+    }
     let analysis = if summary.exhausted || dataflow.exhausted {
         CalleeAnalysis {
             proto_id: proto.id.clone(),

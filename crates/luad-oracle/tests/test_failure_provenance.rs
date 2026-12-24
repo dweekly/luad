@@ -532,7 +532,7 @@ fn stock_constant_tag_and_count_have_distinct_exit_codes() {
         assert!(inspect(&bytes).status.success());
 
         let mut invalid_tag = bytes.clone();
-        invalid_tag[tag_offset] = 5;
+        invalid_tag[tag_offset] = 7; // no version, nor OpenTX, has a constant tagged 7
         let mut over_limit = bytes;
         over_limit.splice(count_offset..tag_offset, excessive.iter().copied());
         for (input, code, offset, detail) in [

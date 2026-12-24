@@ -10,6 +10,13 @@ use luad_core::scalar::render_constant;
 
 use crate::opcodes::{Opcode55, RawInstruction55};
 
+/// The last register of a range: `a + count - less`, or 255 where a damaged file goes past
+/// the last register there is.
+fn range_end(a: u8, count: u8, less: u16) -> u8 {
+    let end = (u16::from(a) + u16::from(count)).saturating_sub(less);
+    end.min(255) as u8
+}
+
 /// Lift all physical instructions of a Lua 5.5 prototype into normalized semantic IR.
 pub fn lift_proto_lua55(proto: &Prototype) -> Vec<SemanticInstruction> {
     let mut lifted = Vec::with_capacity(proto.instructions.len());
@@ -187,10 +194,10 @@ fn lift_instruction_55(
             explanation = format!("Set R({}) to true", raw.a);
         }
         Opcode55::Loadnil => {
-            let end_reg = raw.a + raw.b;
+            let end_reg = range_end(raw.a, raw.b, 0);
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Count {
-                value: (raw.b + 1) as usize,
+                value: raw.b as usize + 1,
                 is_variable: false,
             });
             writes.push(EffectTarget::RegisterRange {
@@ -381,14 +388,16 @@ fn lift_instruction_55(
             operands.push(TypedOperand::Register { index: raw.b });
             reads.push(EffectTarget::Register { index: raw.b });
             writes.push(EffectTarget::Register { index: raw.a });
-            writes.push(EffectTarget::Register { index: raw.a + 1 });
+            writes.push(EffectTarget::Register {
+                index: raw.a.saturating_add(1),
+            });
             metamethod_fallbacks.push("__index".to_string());
             explanation = format!(
                 "R({}) := R({})[K[{}]]; R({}) := R({}) (method lookup)",
                 raw.a,
                 raw.b,
                 raw.c,
-                raw.a + 1,
+                raw.a.saturating_add(1),
                 raw.b
             );
         }
@@ -400,14 +409,11 @@ fn lift_instruction_55(
             });
             reads.push(EffectTarget::Register { index: raw.b });
             writes.push(EffectTarget::Register { index: raw.a });
-            let op_sym = if op == Opcode55::Addi {
-                "+"
-            } else if op == Opcode55::Shri {
-                ">>"
-            } else {
-                "<<"
+            explanation = match op {
+                Opcode55::Addi => format!("R({}) := R({}) + {}", raw.a, raw.b, raw.sc),
+                Opcode55::Shri => format!("R({}) := R({}) >> {}", raw.a, raw.b, raw.sc),
+                _ => format!("R({}) := {} << R({})", raw.a, raw.sc, raw.b),
             };
-            explanation = format!("R({}) := R({}) {op_sym} {}", raw.a, raw.b, raw.sc);
         }
         Opcode55::Addk
         | Opcode55::Subk
@@ -481,7 +487,7 @@ fn lift_instruction_55(
             explanation = format!("R({}) := {} R({})", raw.a, op.name(), raw.b);
         }
         Opcode55::Concat => {
-            let end_reg = raw.a.saturating_add(raw.b).saturating_sub(1);
+            let end_reg = range_end(raw.a, raw.b, 1);
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Count {
                 value: raw.b as usize,
@@ -606,16 +612,17 @@ fn lift_instruction_55(
             );
         }
         Opcode55::Forprep => {
-            let jump_dest = pc + 1 + raw.bx as usize;
+            // An empty loop is skipped entirely: execution continues after the FORLOOP.
+            let exit_pc = pc + 2 + raw.bx as usize;
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Jump {
-                offset: raw.bx as i32,
-                target_pc: jump_dest,
-                target_id: StableId::instruction(proto.path.clone(), jump_dest),
+                offset: raw.bx as i32 + 1,
+                target_pc: exit_pc,
+                target_id: StableId::instruction(proto.path.clone(), exit_pc),
             });
-            jump_target = Some(jump_dest);
+            jump_target = Some(exit_pc);
             explanation = format!(
-                "Initialize numeric for-loop at R({}) and jump to PC {jump_dest}",
+                "Initialize numeric for-loop at R({}) and jump to PC {exit_pc} if it runs zero times",
                 raw.a
             );
         }

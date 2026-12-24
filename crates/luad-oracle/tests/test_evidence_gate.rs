@@ -120,6 +120,15 @@ fn test_lua53_evidence_file_integrity() {
 }
 
 #[test]
+fn test_lua53_32bit_evidence_file_integrity() {
+    verify_manifest_dialect(
+        "lua53_32bit",
+        3,
+        "fc5fd69bb8736323f026672b1b7235da613d7177e72558893a0bdcd320466d60",
+    );
+}
+
+#[test]
 fn test_lua54_evidence_file_integrity() {
     verify_manifest_dialect(
         "lua54",

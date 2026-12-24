@@ -27,8 +27,8 @@ fn test_fixtures_provenance_manifest_integrity() {
         .expect("fixtures array in MANIFEST.json");
     assert_eq!(
         fixtures.len(),
-        50,
-        "Expected 50 precompiled fixture entries in manifest"
+        53,
+        "Expected 53 precompiled fixture entries in manifest"
     );
 
     for entry in fixtures {

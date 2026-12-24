@@ -96,7 +96,12 @@ fn listed_calls(file: &str, command: &str) -> Vec<Value> {
         }
     }
     let (code, lines) = luad(&[command, "-f", "jsonl", file]);
-    assert_eq!(code, Some(0), "{command}");
+    // `origins` also lists field accesses, and exits 5 when some of those may be missing.
+    let may_exit_5 = command == "origins";
+    assert!(
+        code == Some(0) || may_exit_5 && code == Some(5),
+        "{command}"
+    );
     records(&lines)
         .into_iter()
         .map(|mut record| record["data"].take())
@@ -423,5 +428,99 @@ fn test_every_call_keeps_its_number_of_arguments() {
         let (code, records) = json_lines(&source, &args);
         assert_eq!(code, Some(0));
         assert_eq!(records.last().expect("summary")["total_records"], matches);
+    }
+}
+
+/// Code that the analysis of one function stops in, after `count` swaps.
+fn stopping(count: usize) -> String {
+    "local x = 1 local y ".to_string() + &"y = x x = y ".repeat(count)
+}
+
+#[test]
+fn test_a_table_read_by_a_captured_key_is_missing_only_with_a_warning() {
+    let source = |count| {
+        stopping(count)
+            + "local k = 'dir' return function(p) sink(p[k]) p[k].mode = 4 return p[k].opts end"
+    };
+    let fields = |count| {
+        let (code, records) = json_lines(&source(count), &["origins", "-f", "jsonl"]);
+        let fields = records
+            .iter()
+            .filter(|record| record["record_type"] == "parameter_field")
+            .count();
+        (code, fields)
+    };
+    assert_eq!(fields(1), (Some(0), 2));
+    assert_eq!(fields(1_500), (Some(5), 0));
+    let query = [
+        "query",
+        "-f",
+        "jsonl",
+        "--where",
+        "origin.kind == \"field\"",
+    ];
+    for (count, code, matches) in [(1, 0, 1), (1_500, 5, 0)] {
+        let (exit, records) = json_lines(&source(count), &query);
+        assert_eq!(exit, Some(code));
+        assert_eq!(records.last().expect("summary")["total_records"], matches);
+    }
+}
+
+#[test]
+fn test_a_store_that_never_runs_is_not_counted_after_a_limit() {
+    for count in [1, 1_500] {
+        let source = format!(
+            "X = function() end local function a() {} do return end X = 1 end X()",
+            stopping(count)
+        );
+        let query = [
+            "query",
+            "-f",
+            "jsonl",
+            "--where",
+            "call.target == \"proto:0/0\"",
+        ];
+        let (code, records) = json_lines(&source, &query);
+        assert_eq!(code, Some(0), "{count}");
+        assert_eq!(records.last().expect("summary")["total_records"], 1);
+    }
+}
+
+#[test]
+fn test_a_module_name_without_a_path_is_not_a_limit() {
+    for name in ["", "..."] {
+        let source = format!("local m = require('{name}') m.run() m()");
+        let query = [
+            "query",
+            "-f",
+            "jsonl",
+            "--where",
+            "callee.lookup.key == \"run\"",
+        ];
+        let (code, records) = json_lines(&source, &query);
+        assert_eq!(code, Some(0));
+        assert_eq!(records.last().expect("summary")["total_records"], 1);
+    }
+}
+
+#[test]
+fn test_a_stop_in_one_function_marks_the_unknown_arguments_of_the_file() {
+    let choices: String = (1..=8)
+        .map(|index| format!("if a{index} then v = {index} end "))
+        .collect();
+    let query = [
+        "query",
+        "-f",
+        "jsonl",
+        "--where",
+        "origin.kind == \"literal\"",
+    ];
+    // Nine possible values are too many to describe, which alone is not a limit.
+    for (count, code) in [(1, 0), (1_500, 5)] {
+        let source = format!(
+            "local function other() {} end local v = 0 {choices} sink(v)",
+            stopping(count)
+        );
+        assert_eq!(json_lines(&source, &query).0, Some(code));
     }
 }

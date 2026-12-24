@@ -274,8 +274,13 @@ fn test_lua54_comprehensive_opcodes_operands_and_effects() {
 
         let a = 1u8;
         let b = 2u8;
-        let c = 3u8;
-        let raw_word = luad_dialect_lua54::RawInstruction54::encode_iabc(op, a, b, c, 0);
+        let c = 6u8; // The `__add` event, for MMBIN and its variants.
+        let raw_word = if op == luad_dialect_lua54::Opcode54::Jmp {
+            // To itself, the one PC this function has.
+            luad_dialect_lua54::RawInstruction54::encode_isj(op, -1)
+        } else {
+            luad_dialect_lua54::RawInstruction54::encode_iabc(op, a, b, c, 0)
+        };
 
         let dummy_proto = create_dummy_proto("lua5.4");
         let inst = InstructionWord {

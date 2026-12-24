@@ -65,6 +65,9 @@ pub struct XrefIndex {
 
 impl XrefIndex {
     /// Build a complete cross-reference index from a parsed chunk.
+    ///
+    /// Validate an untrusted chunk first. One that repeats closures with many captures is
+    /// refused there, and its index would take gigabytes.
     #[must_use]
     pub fn build(chunk: &Chunk) -> Self {
         let relations = luad_dialect_lua51::is_lua51_profile(&chunk.dialect)

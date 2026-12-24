@@ -2340,3 +2340,30 @@ fn test_a_loop_that_sends_a_buffer_in_pieces_settles() {
         .expect("serialize")
         .contains("analysis-limit"));
 }
+
+#[test]
+fn test_a_long_row_of_loops_is_analyzed_to_the_end() {
+    let source = format!(
+        "return function(p) local n = 0; {} use(p.last, n) end",
+        "while f() do n = n + 1 end; ".repeat(600)
+    );
+    let chunk = luad_oracle::compile_and_parse_lua51(&source, true).expect("chunk");
+    let analysis = luad_analysis::analyze_chunk_origins(&chunk);
+    let function = &analysis.prototypes[1];
+    assert!(!function.parameter_fields_incomplete);
+    let CallArgumentWindow::Fixed { arguments } =
+        &function.calls.last().expect("calls").argument_window
+    else {
+        panic!("the last call passes two arguments");
+    };
+    assert!(matches!(
+        arguments[0].origin.kind,
+        OriginExpressionKind::Field { .. }
+    ));
+    assert!(matches!(
+        arguments[1].origin.kind,
+        OriginExpressionKind::Unknown {
+            reason: OriginUnknownReason::ControlFlowConflict
+        }
+    ));
+}

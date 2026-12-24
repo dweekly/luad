@@ -270,7 +270,7 @@ fn test_batch_export_jsonl_record_structure_and_discriminators() {
             ("instruction".to_string(), 10),
             ("prototype".to_string(), 1),
             ("upvalue".to_string(), 1),
-            ("xref".to_string(), 3),
+            ("xref".to_string(), 4),
         ])
     );
 }

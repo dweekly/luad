@@ -5,48 +5,109 @@ is promoted to a supported tier and no interface carries a compatibility promise
 
 ## Unreleased
 
-- Several kinds of small hostile file no longer make luad use gigabytes of memory: one
-  constant used many times, deep nesting, many tiny blocks, long chains of copies, calls with
-  hundreds of arguments, and many calls to a stored name. A 1 MB file that uses one large
-  string 4,000 times peaked at 7.8 GB in 0.5.0 `disasm` and now peaks at 11 MB. A 1 MB file
-  of nested functions went from 2.8 GB to 50 MB in `inspect -f json`. An 80 KB file of 20,000
-  blocks ran `cfg` out of memory at 4 GB and now peaks at 38 MB. Memory is still a large
-  multiple of the size of some files: a 4 MB file of a million calls takes 1.4 GB in
-  `callees` and `origins`.
-- Lua 5.1 analysis is 5 to 14 times faster on LuCI's 15 KB `luci.util`: `export` takes 28 ms
-  instead of 345 ms, and `origins` 16 ms instead of 170 ms. On our largest ordinary file
-  `export` went from 5.1 s to 0.17 s. Files with thousands of closures, of calls that
-  receive the same table, or of stores to one global name gain the most.
-- New limits keep the memory of Lua 5.1 analysis bounded: 4 million register values for one
-  function; and for one file, 2 million evidence IDs each for callees and for global stores,
-  2 million argument nodes, 20 million steps of looking back for a table's fields, and
-  500,000 evidence IDs copied from stores of global names. The largest use among 3,282
-  ordinary files is 3.2% of a limit. Past a limit:
-  - `callees` and `origins` report `analysis-limit` for the value they could not follow.
-  - A call always keeps its number of arguments. After 500,000 of them without an origin,
-    its `argument_window` is `open` and gives the number as `argument_count`.
-  - `callgraph` and `callers` keep the target of a call to a name stored once, but shorten
-    the evidence and set `evidence_incomplete`.
-  - `origins`, `xrefs`, `query` and `export` exit 5 when a limit may have left facts out.
-    `ANA-LIMIT-003` says so for the parameter fields a function accesses, `ANA-LIMIT-004`
-    for call targets and `ANA-LIMIT-005` for the origins of arguments. `origins` marks the
-    function `parameter_fields_incomplete`.
-  - Everything that depends on the missing value is reported as `analysis-limit` or
-    `path-limit` too, also in nested functions. Some of it used to read `lookup-label`,
-    `ambiguous-capture`, `mutable-capture` or `control-flow-conflict`.
-- `require` of a name longer than 1,024 bytes, counted with its escapes, is reported as
-  `path-limit`.
-- `origins` no longer gives up on some loops that assign two locals from each other. It used to
-  report `analysis-limit` for every call in such a function, for example the one that writes
-  the output buffer in LuCI's `json.lua`.
+- The commands that follow values through Lua 5.1 code (`callees`, `callgraph`, `origins`,
+  `xrefs`, `callers`, `query` and `export`) are faster. `export` takes 0.03 s on LuCI's
+  `util.lua`, where 0.6.0 took 0.2 s, and 0.1 s on a 166 KB file that took 3.4 s. The gain
+  grows with the number of functions: on a file of 4,000 small ones, `export` went from 24 s
+  to 0.3 s. `origins` on 250 loops in a row went from 17 s to 0.2 s.
+- The same commands need far less memory on small hostile files. On a 400 KB file of 100,000
+  tiny blocks, `origins` went from 2.6 GB to about 150 MB. On a 96 KB file that stores and
+  calls one global name 8,000 times, `export` went from 2 GB to about 60 MB.
+- They now stop at new limits instead of using ever more memory. Past a limit, a value that
+  luad could not follow is reported as `analysis-limit`. When a limit may have left something
+  out of a list, the command says so and exits 5: `ANA-LIMIT-003` for parameter fields,
+  `ANA-LIMIT-004` for calls with a known target, and `ANA-LIMIT-005` for `query` on
+  `origin.kind`. No limit was reached by the ordinary files we tried.
+- `require` of a name longer than 1,024 bytes is reported as `path-limit`.
+- `disasm` on Lua 5.4 files with line numbers is faster: 0.9 s on a 3.8 MB file, where 0.6.0
+  took 4.6 s.
+- Comments in Lua 5.4 `disasm` cut upvalue names over 64 bytes and give the length, as they
+  do for strings. JSON operands keep the whole name.
+
+## 0.6.0 — 2026-12-24
+
+- `luad convert FILE -o COPY` writes a standard Lua 5.1 copy of a router's compiled Lua, for
+  decompilers and other tools that read only the standard format. Given a folder, it converts
+  every compiled Lua 5.1 file in it and keeps the layout. Before it writes a copy, luad
+  compares its instructions, constants and debug data with the original and checks it against
+  stock Lua's loading rules. It works on every Lua 5.1 format luad reads that stores 8-byte
+  floating-point numbers, including TP-Link Archer files with renumbered opcodes.
+  - We tried it on 811 files from four TP-Link Archer and two Netgear Orbi images. The
+    decompiler unluac 1.3.0 gave source for none of them as shipped, and for all of them after
+    conversion. That source isn't always right: 364 of the 811 results compile as Lua 5.1.
+    [The comparison](https://github.com/dweekly/luad/blob/v0.6.0/docs/PRIOR-ART-AND-CORPORA.md#decompiling-openwrt-lua-2026-12-24) has the
+    details, including a second decompiler whose results all compile.
+- luad no longer crashes when it has a message for stderr and nothing reads it, as in
+  `luad … 2>&1 | head -1`. If only the last of the output can't be delivered because the
+  reader has gone, luad now exits with the command's usual code instead of 0. If it finds that
+  out while still working, it stops and exits 0, as before, except that `convert` finishes
+  first.
+- luad reads compiled Lua from EdgeTX and OpenTX radios and from GL.iNet routers' Lua 5.3
+  and 5.4 packages. Release 0.5.0 refuses every one of the 549 files we collected. They are
+  the `lua5.2`, `lua5.3` and `lua5.4` dialects with a different file layout, so no option is
+  needed; `interpretation.validated_layout` says which layout was found.
+- On Lua 5.4, `xrefs` now finds names read through `GETTABUP` and written through
+  `SETTABUP`, the instructions that ordinary global accesses compile to. Reads recorded the
+  name as a register, so `luad xrefs FILE --to-string print` reported no matches in a file
+  that calls `print`. Writes did too unless they assigned a constant.
+- Lua 5.4 instruction effects were checked against `lvm.c` and corrected. Comparisons,
+  tests, tail calls, loops, `VARARG`, `SETLIST` and the metamethod companions now report
+  what they read and write; many reported nothing. Constant operands selected by the `k`
+  bit are no longer reported as registers. Source citations name the opcode's case in
+  `lvm.c`; the line numbers they gave before were wrong.
+- Two Lua 5.4 loop targets were off by one. The control-flow graph sent a numeric `for`
+  that runs zero times to its `FORLOOP` instead of past it, and disassembly sent a
+  generic `for` past its `TFORCALL` instead of to it.
+- Lua 5.4 text disassembly prints jump targets in the same zero-based numbering as its
+  own instruction column. They were one higher, following `luac`. In JSON
+  disassembly, `jump_target` was already zero-based, so only its `TFORPREP` values changed;
+  the targets in `comment` were one higher and are now zero-based too. `explain` and `xrefs`
+  also give new targets for `FORPREP`.
+- Lua 5.4 disassembly shows a new table's array size as `luac` does: 3 for `{1, 2, 3}`, where
+  it showed 4.
+- Lua 5.4 validation now rejects constant operands past the end of the constant table, and
+  companion words that are missing, stand alone or name an event that isn't arithmetic
+  (`L54-VAL-COMPANION-001`). It also rejects loops that jump outside the function, table
+  sizes Lua can't allocate (`L54-VAL-TABLE-001`), captures of variables that don't exist and
+  string constants without a value (`L54-CONST-003`). `disasm` warns about a damaged file and
+  no longer shows jump targets or upvalues that don't exist.
+- Lua 5.2 string constants over 40 bytes are reported as long strings, as Lua treats them.
+  They were all reported as short.
+- Lua 5.5 validation, and Lua 5.4 validation under `--strict`, no longer reject some files
+  that the official compiler writes: an empty `RETURN` just past the last register, and on
+  5.5 a generic `for` with four or more variables. In a sample of 391 public scripts
+  compiled with 5.5.0, luad 0.5.0 wrongly called 4 invalid.
+- Lua 5.5 listings no longer swap `SHLI` and `SHRI`, and they print operands the way
+  `luac` 5.5 does, including table sizes, signed immediates and constant flags.
+- `cfg`, `xrefs`, `query`, `explain` and `disasm --effects` refuse Lua 5.4 files whose
+  repeated closures capture more than 100,000 variables, with `CORE-LIMIT-005`. A plain
+  `export` marks such a file as failed and writes no facts for it. `export --facts prototype,constant,upvalue`
+  still writes those facts and marks the file as succeeded. Both
+  report `CORE-LIMIT-005` and exit 5. In the Rust library, `validate_chunk_lua54` checks this
+  limit, and `validate_for_analysis` passes the diagnostic on.
+- Text `explain` shows the number of a Lua 5.4 upvalue that has no name in the file. It
+  could call such an upvalue `_ENV`.
+- On a damaged Lua 5.2, 5.3 or 5.5 file, a register range that runs past R(255) no longer
+  wraps around to R(0) in `validate` messages. Debug builds stopped with a panic instead.
+  In the Rust library, the lifters for these versions now end such a range at 255.
+- A small hostile file can no longer make `disasm`, `inspect` and `cfg` use gigabytes of
+  memory by using one constant many times, nesting functions deeply, or splitting its code
+  into many tiny blocks. A 1 MB file that uses one large string 4,000 times peaked at over
+  7 GB in 0.5.0 `disasm` and now peaks at about 10 MB. A 1 MB file of nested functions went
+  from over 2 GB to about 50 MB in `inspect -f json`. An 80 KB file of 20,000 blocks ran `cfg`
+  out of memory at 4 GB and now peaks at about 40 MB.
+- Still open: `callees`, `callgraph`, `origins`, `xrefs`, `callers`, `query` and `export` can
+  need far more memory and time than the size of a Lua 5.1 file suggests. A 400 KB file of
+  100,000 tiny blocks takes 2 GB in `callees` and 2.6 GB in `origins`; 0.5.0 ran past 8 GB.
+  `export` takes 2 GB on a 96 KB file that stores and calls one global name 8,000 times.
+  Keep a memory and time limit on files you don't trust.
+- `cfg` no longer shows a fallthrough edge after four instructions that never fall through:
+  `FORPREP` and `LOADBOOL` with a nonzero C in Lua 5.1, and `TFORPREP` and `LFALSESKIP` in
+  Lua 5.4. `explain -f json` marks them with a new field, `always_transfers: true`. On Lua
+  5.1, `origins` and the origin facts in `export` no longer list argument values, or
+  evidence for them, that only such an edge allowed.
 - `explain` and `query` on Lua 5.4 `LOADK` show the constant as Lua text, cut to 64 bytes,
   instead of an internal Rust dump of every byte. The Rust lifter for 5.5 does the same.
-- `cfg` no longer shows a fallthrough edge after an instruction that always sends control
-  elsewhere: Lua 5.1 `FORPREP`, `LOADBOOL` with a nonzero C, and Lua 5.4 `TFORPREP` and
-  `LFALSESKIP`. Their one edge is now an `UnconditionalJump`, and dominators change to match.
-  `origins`, `callers` and `export` drop values that only the false edge allowed. In
-  `explain -f json` these instructions have a new field, `always_transfers: true`.
-- `callees` no longer treats two table keys that are NaN as the same key.
 - `disasm -f json` lists at most 10,000 instruction problems per file in the `diagnostics`
   of its prototypes, then a `CORE-LIMIT-003` entry. Each instruction still carries its own.
 - Rust API: strings, byte strings and paths in the chunk model, disassembly and analysis

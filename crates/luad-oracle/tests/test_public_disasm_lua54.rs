@@ -34,7 +34,7 @@ const LUA54_FIXTURES: [&str; 10] = [
 ];
 
 const PINNED_DISASM_SCHEMA_SHA256: &str =
-    "8d8ff7488b06cc23278b69bff5ac7dd03042fed8825c8e18b94872816682dbf7";
+    "b64e2de2eb83165fffd05b94f45a61cadeb2ce79a6786656ea7425988699cd72";
 
 fn load_fixture(rel_path: &str) -> (Vec<u8>, Chunk, LuacDump) {
     let root = find_workspace_root();
@@ -199,12 +199,12 @@ fn test_exact_signed_immediate_and_control_flow_goldens() {
         OperandKind::ImmediateSigned { value: 0 }
     );
 
-    // PC 18: JMP 5 ; to 25
+    // PC 18: JMP 5 ; to 24
     let pc18 = &prod.instructions[18];
     assert_eq!(pc18.mnemonic, "JMP");
     assert_eq!(pc18.encoded_operands.sj, 5);
     assert_eq!(pc18.jump_target, Some(24));
-    assert_eq!(pc18.comment.as_deref(), Some("to 25"));
+    assert_eq!(pc18.comment.as_deref(), Some("to 24"));
 
     // PC 19: ADDI 1 1 -5
     let pc19 = &prod.instructions[19];
@@ -767,5 +767,34 @@ fn test_cli_explain_never_reports_static_effects_as_fact() {
                 "luad explain at PC {pc} for {fixture} must report reviewed confidence: got {confidence}"
             );
         }
+    }
+}
+
+#[test]
+fn test_comments_cut_long_upvalue_names_that_operands_keep_whole() {
+    let (_, chunk, _) = load_fixture("tests/fixtures/precompiled/lua54/hello.luac");
+    for (length, comment) in [
+        (64, "x".repeat(64)),
+        (65, format!("\"{}...\" (65 bytes)", "x".repeat(64))),
+    ] {
+        let name = "x".repeat(length);
+        let mut proto = chunk.main_proto.clone();
+        let upvalue = proto.upvalues[0].name.as_mut().expect("_ENV");
+        upvalue.raw_bytes = name.as_bytes().into();
+        upvalue.display = name.as_str().into();
+        let disassembly = disassemble_proto_lua54(&proto);
+        let global = disassembly
+            .instructions
+            .iter()
+            .find(|instruction| instruction.mnemonic == "GETTABUP")
+            .expect("a global read");
+        assert_eq!(
+            global.comment.as_deref(),
+            Some(format!("{comment} \"print\"").as_str())
+        );
+        assert!(global.operands.iter().any(|operand| matches!(
+            &operand.resolved,
+            Some(ResolvedFact::Upvalue { name: Some(whole), .. }) if **whole == *name
+        )));
     }
 }

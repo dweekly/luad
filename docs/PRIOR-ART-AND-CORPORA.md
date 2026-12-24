@@ -62,6 +62,73 @@ matches for the other marker. Pandoc parsed the matching marker as a
 The application check establishes the marker's meaning. This was an internal
 trial with a locally compiled reader. [Pandoc custom readers](https://pandoc.org/custom-readers.html)
 
+### Decompiling OpenWrt Lua, 2026-12-24
+
+Inputs are the 13 vendored LuCI 23.05 sources, compiled and stripped with OpenWrt's LNUM32
+compiler. The table counts files for which the tool produced source. This was an internal
+run, and it doesn't measure how good the source is.
+
+| Tool | Files as built | After `luad convert` |
+|---|---:|---:|
+| unluac 1.3.0 (Java) | 0 of 13: `invalid code for lua number integrality: 4` | 13 of 13 |
+| unluac 2.0.0 (crates.io) | 1 of 13: `invalid constant tag 9` on the rest | 13 of 13 |
+
+Each converted file was byte for byte what official `luac` 5.1.5 writes from the same
+source. Neither tool's output is always valid Lua 5.1: for 10 of the 13 files, the Java tool
+printed `goto` labels, which Lua 5.1 doesn't have. unluac's `--opmap` and `--typemap` options
+were not tried. [unluac](https://sourceforge.net/projects/unluac/)
+
+The same check on files as routers ship them: 757 Lua files from four TP-Link Archer images
+and 54 from two Netgear Orbi images. The files stay private.
+
+| Files | unluac 1.3.0 (Java) | unluac-rs 2.0.0 |
+|---|---:|---:|
+| Source from the file as shipped | 0 of 811 | 2 of 811 |
+| Source after `luad convert` | 811 | 811 |
+| That source compiles as Lua 5.1 | 364 | 811 |
+| Compiled, it does the same operations on the same values | 238 | 590 |
+
+The last row comes from our own checker, which ignores register numbers and copies. A file it
+doesn't count isn't always wrong: many differences are harmless, such as a changed order of
+lookups. For the Java tool, six of the eight such files we read did something different.
+
+**Check what matters against the bytecode.** Every one of these files is stripped, and both
+tools make mistakes on stripped files that ordinary `luac5.1 -s` writes:
+
+- unluac 1.3.0 turns `print("q: " .. (env.getenv("Q") or ""))` into `print("q: " .. "")`.
+- unluac-rs 2.0.0 leaves out functions that nothing uses, even one that calls `os.execute`,
+  and doesn't say so. `unluac-cli --list-protos` does list them. Its source has fewer
+  functions than the original in 104 of the 811 files. The checker above counts 47 of them
+  as the same.
+- In 13 more of the 811 files, unluac-rs 2.0.0 declares a variable but leaves out the call that
+  gives it its value, so later code uses `nil`. It turns
+  `if a then local b = c() if d(b) then e() end end` into
+  `local value if a and d(value) then e() end`.
+
+With variable names kept, the Java tool's source for 12 of the 13 LuCI files above compiles to
+the same instructions.
+
+Other tools aim at TP-Link's files too:
+
+- [tp-link-lua-decompile](https://github.com/boyatoid/tp-link-lua-decompile) converts them for
+  unluac, as `luad convert` does. We ran version `091c800` with the opcode order it includes.
+  Both tools converted all 757 Archer files, and with `--size-t 4` luad's copies are the same
+  byte for byte. It left the 54 Orbi files unconverted, because each has an extra first line.
+  It can also work out an opcode order it hasn't seen, by
+  comparing a library in the firmware with its public source, and luad can't. luad works out
+  the format of each file itself, and by default its copies load in an ordinary 64-bit Lua.
+- Rizin's disassembler has a `tp-link-5.1` option.
+
+People already do this conversion by hand. Published accounts, read on 2026-12-24 and not
+reproduced here:
+
+- Forescout [wrote a normalizer script](https://www.forescout.com/blog/new-tp-link-router-vulnerabilities-a-primer-on-rooting-routers/)
+  for TP-Link's Lua, whose numbers used tag 9, before luadec could read it.
+- hackyboiz [patched luadec](https://hackyboiz.github.io/2025/10/04/newp1ayer48/lua/en) to
+  accept constant type 9.
+- jhalon published [a script that builds luadec](https://gist.github.com/jhalon/97d5d14aa4554bb7df555e6261ef867c)
+  with the opcode order from TP-Link's source release.
+
 ### Cache, toolchain and release-artifact trials, 2026-11-22
 
 The trials used the published macOS ARM64 0.4.1 binary. The local CLI at
@@ -190,7 +257,7 @@ to remain deficient. Source availability is not proof of a tested decompiler han
 | Project | What it is | Ships `.luac`? | Verdict for `luad` |
 |---|---|---|---|
 | [bartholomort/lua-obfuscator-corpus](https://huggingface.co/datasets/bartholomort/lua-obfuscator-corpus) (Hugging Face; there is no GitHub repository of that name) | 26,357 obfuscated Lua/Luau **source** files across 16 obfuscator families with per-version and per-preset labels, plus 1,244 unobfuscated baselines. CC BY-SA 4.0, gated, "research purposes only". | No. Extension census of the full file manifest: 26,275 `.lua`, 82 `.luau`, zero `.luac`. | **Influence, do not vendor.** Useful as a compile-then-analyze benchmark for CFG and dominator behaviour under control-flow flattening, with a monotonic preset-difficulty axis (Weak/Medium/Strong, Minimal/Default/Maximum). The share-alike license and the unclear copyright of "decompiled Roblox scripts" keep it out of this tree. Regenerate labeled samples instead with [Prometheus](https://github.com/prometheus-lua/Prometheus) over this repository's own MIT sources. |
-| [EdgeTX/edgetx-sdcard](https://github.com/EdgeTX/edgetx-sdcard) | SD-card contents for EdgeTX radio firmware: 379 `.lua` scripts, no repository-level license (spot-checked files carry "Copyright (C) EdgeTX, License GPLv2" headers; others carry none). | No `.luac` in the repository. The **radio** compiles these scripts to `.luac` on the SD card, and upstream EdgeTX ships a host compiler for the same dialect (section 4). | **Candidate corpus and profile.** The dated matrix below records the earlier reader experiment; current `luad` refuses unsupported numeric layouts and has no EdgeTX profile. Recheck the exact compiler/layout before choosing work. |
+| [EdgeTX/edgetx-sdcard](https://github.com/EdgeTX/edgetx-sdcard) | SD-card contents for EdgeTX radio firmware: 379 `.lua` scripts, no repository-level license (spot-checked files carry "Copyright (C) EdgeTX, License GPLv2" headers; others carry none). | No `.luac` in the repository. The **radio** compiles these scripts to `.luac` on the SD card, and upstream EdgeTX ships a host compiler for the same dialect (section 4). | **Candidate corpus and profile.** The dated matrix below records the earlier reader experiment. `luad` now reads what the radio writes; [the machine interface](MACHINE-INTERFACE.md) says which desktop-compiled files it can't. |
 
 ## 2. Prior art the PRD table does not cover
 
@@ -413,7 +480,7 @@ moonscript, argparse.
 |---|---|---|---|---|
 | **EdgeTX ≥ 2.11** ([edgetx](https://github.com/EdgeTX/edgetx), GPLv2) | Lua 5.3.6 (NodeMCU-derived tree), `LUA_32BITS` unconditional in `radio/src/thirdparty/Lua/src/luaconf.h`: `lua_Integer` = int32, `lua_Number` = float32; `ldump.c` writes `sizeof(int)` into the `size_t` header slot ("for radio compatability"); debug info stripped unless the load mode contains `d` | **Verified by build and run** (section 5). On-radio `luaU_dump` in `radio/src/lua/interface.cpp`; `LUA_COMPILER` defaults ON | `cmake -S radio/src/thirdparty/Lua -B build-luac && cmake --build build-luac` yields `edgetx-luac`; a WASM build script exists | 4-byte `lua_Number` in 5.3; header slot that does not describe the body; a header-versus-body width inconsistency for long strings |
 | **EdgeTX ≤ 2.10.6** | Lua 5.2.2, stock header with endianness byte and integral flag; `size_t` = 4 and `lua_Number` = 8 on the ARM target | Verified from source (same compiler path; stock 5.2 `ldump`); not built here | Same repository at tag `v2.10.6` | Still deployed; a `(5.2, LE, 4,4,4,8, integral 0)` tuple a desktop `luac5.2` never emits |
-| **OpenTX** ([opentx](https://github.com/opentx/opentx), GPLv2) | Lua 5.2.2, `LUA_NUMBER double`, `LUA_INTEGER int`, unpatched `ldump`/`lundump` | Verified from source; not built here | Build from source | Same tuple as the row above, from the predecessor firmware |
+| **OpenTX** ([opentx](https://github.com/opentx/opentx), GPLv2) | Lua 5.2.2, `LUA_NUMBER double`, `LUA_INTEGER int`, stock `ldump`; `lua.h` inserts two types, so number constants carry tag 5 and strings tag 6 | **Verified by build and run** at `794b55ea`: its `luac` lists all 35 published chunks collected, and `luad` reads the same content | Build from source | Same tuple as the row above, from the predecessor firmware |
 | **NodeMCU** ([nodemcu-firmware](https://github.com/nodemcu/nodemcu-firmware), MIT) | Lua 5.1 with optional `LUA_NUMBER_INTEGRAL`; Lua 5.3 branch with `LUA_32BITS`; `app/lua/ldump.c` has `luaU_dump_crosscompile` with a `DumpTargetInfo{little_endian, sizeof_int, sizeof_strsize_t, sizeof_lua_Number, lua_Number_integral, is_arm_fpa}` | Verified from source; not built here | Build `luac.cross` | **A retargetable dumper under MIT.** It emits the stock integral-number layout that this repository's pinned compilers cannot, plus byte-swapped and ARM-FPA mixed-endian doubles. LFS images (`luac.cross -f`/`-a`) are a multi-prototype flash container, not a chunk. |
 | **Playdate** (Panic) | Lua 5.4.3 with `LUA_32BITS`, three appended opcodes (`OP_LOADFALSE`, `OP_LFALSESKIP`, `OP_LOADTRUE`), non-standard version byte in SDKs before 1.8.0, per [playdate-reverse-engineering](https://github.com/cranksters/playdate-reverse-engineering/blob/main/formats/luac.md) | Unverified here (documented by a third party) | Free Playdate SDK `pdc`; `.pdz` container documented in the same repository | 32-bit Lua 5.4 with a non-standard opcode table and version byte |
 | **TP-Link Archer AX1800 V5.6** | Lua 5.1 + OpenWrt patches + reordered opcode enum, `BinOpr`, `UnOpr` ([write-up](https://jhalon.github.io/side-channel/tplink-opcode-shuffle/)) | Unverified here (documented by a third party) | Vendor GPL drop at `static.tp-link.com/upload/gpl-code/2025/202510/20251021/GPL_AX1800v5.tar.gz` | A differently shuffled sibling of the private corpus, obtainable under GPL |
@@ -636,14 +703,8 @@ the glue sizes.
 
 Stated as present constraints on the tool, each traceable to a source above.
 
-- Lua 5.4 is the model: a header declaring a 4-byte `lua_Number` is refused with a
-  diagnostic that names the field and the width. Lua 5.2 ignores the declared
-  `lua_Number` width and Lua 5.3 ignores the declared `size_t` width, each reporting
-  the stock width and a valid verdict with no diagnostic. Lua 5.3 and 5.5 accept 4-byte
-  `lua_Integer` and `lua_Number` widths at the header and then fail inside the body.
-  Every dialect must either honour a declared width end to end (`LUAC_NUM` checked as
-  an f32, `0x43b94000`, and float constants decoded at 4 bytes) or refuse it the way
-  5.4 does.
+- Lua 5.2, 5.4 and 5.5 refuse a header that declares a 4-byte `lua_Number`, with a
+  diagnostic that names the field and the width. Lua 5.1 and 5.3 are read with 4-byte floats.
 - A body parse failure caused by a layout mismatch is reported at offset 0 with the
   first downstream symptom. The diagnostic should name the header field that the body
   contradicts and the offset at which the contradiction was observed, as unluac-rs
@@ -687,11 +748,11 @@ publish a compact valid/hostile corpus, and fix silent declared-layout substitut
 every exposed parser. Document a compatible decompiler handoff and share useful public
 reproducers upstream.
 
-EdgeTX 5.3 32-bit, stock 5.4.9, NodeMCU authority expansion, opcode/type maps, a general
+Stock 5.4.9, NodeMCU authority expansion, opcode/type maps, a general
 layout re-emitter, chunk mutation frameworks, Prometheus stress matrices, an all-version
 dataset, and editor/platform integrations are post-1.0 candidates. A concrete researcher
-workflow and a bounded evidence need must justify each. Correct EdgeTX interpretation
-and evidence-based consistency diagnostics remain candidate requirements; improvements
+workflow and a bounded evidence need must justify each. Evidence-based
+consistency diagnostics remain a candidate requirement; improvements
 in other tools are welcome and cannot invalidate acceptance.
 
 ## 8. Out of scope

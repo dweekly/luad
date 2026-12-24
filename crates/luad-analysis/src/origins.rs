@@ -1,7 +1,7 @@
 //! Bounded, evidence-linked Lua 5.1 call-argument origin analysis.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use luad_core::diagnostic::{Diagnostic, DiagnosticCategory};
@@ -13,7 +13,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::callees::{exceeds_state_slots, ValueWork};
-use crate::cfg::reverse_postorder;
 use crate::later_writes::LaterWrites;
 use crate::merge_tree::MergeTree;
 use crate::ControlFlowGraph;
@@ -33,17 +32,17 @@ const MAX_ARGUMENT_NODES: usize = 2_000_000;
 /// Most arguments of one chunk listed as `analysis-limit` after [`MAX_ARGUMENT_NODES`], so that
 /// a call still lists its arguments. Calls past this report only how many there are.
 const MAX_ARGUMENT_PLACEHOLDERS: usize = 500_000;
-/// How many times a block's outgoing state may change before its still-moving slots are
-/// widened to `Unknown`.
+
+/// How many times one register's value at the end of a block may change before it is widened
+/// to `Unknown`.
 ///
 /// The origin lattice has unbounded height: a loop-carried `i = i + 1` merges to
 /// `Alternatives[0, ADD(0, 1)]`, whose transfer yields `ADD(Alternatives[..], 1)`, which
 /// the next merge adds as a further option. Each pass is strictly larger than the last, so
-/// the worklist never reaches a fixpoint and terminates only by exhausting its step budget,
-/// which reports every call in the prototype as `analysis-limit`. Widening bounds the
-/// iteration instead, so a prototype containing a loop still resolves the expressions that
-/// do converge.
-const MAX_BLOCK_REVISITS: usize = 8;
+/// without widening the worklist never reaches a fixpoint and every call in the prototype
+/// ends as `analysis-limit`. Registers are counted one by one, so a value that settles late
+/// is not given up because its neighbors keep changing.
+const MAX_SLOT_CHANGES: u8 = 4;
 
 /// A lossless literal suitable for structural equality in an origin graph.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
@@ -290,8 +289,9 @@ pub struct OriginAnalysis {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ChunkOriginAnalysis {
     pub prototypes: Vec<OriginAnalysis>,
-    /// True when a limit on the work for a function or the file was reached. False when a
-    /// value is only too large to describe, which is a property of that value.
+    /// True when a limit on the work for a function or the file was reached, so that any
+    /// unknown argument could have an origin. False when a value is only too large to
+    /// describe, which is a property of that value.
     #[serde(skip)]
     pub(crate) stopped: bool,
 }
@@ -329,10 +329,7 @@ impl ChunkOriginAnalysis {
             .flat_map(|prototype| &prototype.calls)
             .filter(|call| match &call.argument_window {
                 CallArgumentWindow::Fixed { arguments } => arguments.iter().any(|argument| {
-                    matches!(
-                        argument.origin.kind,
-                        OriginExpressionKind::Unknown { reason } if reason.is_limit()
-                    )
+                    matches!(argument.origin.kind, OriginExpressionKind::Unknown { .. })
                 }),
                 CallArgumentWindow::Open { argument_count, .. } => {
                     argument_count.is_some_and(|count| count > 0)
@@ -344,7 +341,7 @@ impl ChunkOriginAnalysis {
             "ANA-LIMIT-005",
             DiagnosticCategory::Analysis,
             first.call_id.clone(),
-            format!("Argument origins are missing: {count} call(s) reached an analysis limit"),
+            format!("Argument origins may be missing: an analysis limit may have affected {count} call(s)"),
         ))
     }
 }
@@ -483,8 +480,12 @@ fn analyze_proto_tree(
     } else {
         collect_parameter_fields(proto, &instructions, &cfg, &dataflow.in_states, captures)
     };
-    let parameter_fields_incomplete =
-        dataflow.exhausted && may_access_parameter_fields(proto, &instructions);
+    // A captured key that a limit left unknown hides the accesses that go through it.
+    let parameter_fields_incomplete = (dataflow.exhausted
+        || captures
+            .values()
+            .any(|capture| first_cutoff(capture).is_some()))
+        && may_access_parameter_fields(proto, &instructions);
     results.push(OriginAnalysis {
         proto_id: proto.id.clone(),
         calls,
@@ -557,14 +558,20 @@ fn run_dataflow(
         in_states[entry_index] = entry;
     }
 
-    let mut worklist: VecDeque<usize> = reverse_postorder(cfg).into();
-    let mut queued: BTreeSet<usize> = worklist.iter().copied().collect();
+    // The lowest block goes first. Compiled code puts a loop body before what follows the
+    // loop, so each loop settles before its results travel on. In any other order a chain of
+    // loops is walked again for every loop in it.
+    let mut worklist: BTreeSet<usize> = cfg
+        .blocks
+        .iter()
+        .position(|block| block.is_entry)
+        .into_iter()
+        .collect();
     let mut steps = 0usize;
     let mut exhausted = false;
     let mut work = ValueWork::default();
-    let mut revisits = vec![0usize; cfg.blocks.len()];
-    while let Some(block_index) = worklist.pop_front() {
-        queued.remove(&block_index);
+    let mut changes_by_block: Vec<Option<Vec<u8>>> = vec![None; cfg.blocks.len()];
+    while let Some(block_index) = worklist.pop_first() {
         let block = &cfg.blocks[block_index];
         if !block.is_reachable {
             continue;
@@ -607,30 +614,34 @@ fn run_dataflow(
             break;
         }
         if state != out_states[block_index] || skip_state != skip_states[block_index] {
-            revisits[block_index] = revisits[block_index].saturating_add(1);
-            if revisits[block_index] > MAX_BLOCK_REVISITS {
-                // Widen: every slot still moving at this point is loop-carried and is not
-                // going to settle, so raise it to the top of the lattice. Slots that have
-                // already converged keep their exact expression.
-                for (slot, previous) in state.iter_mut().zip(out_states[block_index].iter()) {
-                    if slot != previous {
-                        let evidence = match (&slot, previous) {
-                            (FlowValue::Origin(next), FlowValue::Origin(prior)) => next
-                                .evidence
-                                .iter()
-                                .chain(prior.evidence.iter())
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                            (FlowValue::Origin(next), _) => next.evidence.clone(),
-                            (_, FlowValue::Origin(prior)) => prior.evidence.clone(),
-                            _ => Vec::new(),
-                        };
-                        *slot = FlowValue::origin(unknown(
-                            OriginUnknownReason::ControlFlowConflict,
-                            evidence,
-                        ));
-                    }
+            let changes = changes_by_block[block_index].get_or_insert_with(|| vec![0; state.len()]);
+            for ((slot, previous), changes) in
+                state.iter_mut().zip(&out_states[block_index]).zip(changes)
+            {
+                if slot == previous {
+                    continue;
                 }
+                *changes += 1;
+                if *changes <= MAX_SLOT_CHANGES {
+                    continue;
+                }
+                // Widen: a value that is still changing is carried by a loop and is not going
+                // to settle, so raise it to the top of the lattice. The others keep their
+                // exact expression.
+                let evidence = match (&slot, previous) {
+                    (FlowValue::Origin(next), FlowValue::Origin(prior)) => next
+                        .evidence
+                        .iter()
+                        .chain(prior.evidence.iter())
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    (FlowValue::Origin(next), _) => next.evidence.clone(),
+                    (_, FlowValue::Origin(prior)) => prior.evidence.clone(),
+                    _ => Vec::new(),
+                };
+                *changes -= 1;
+                *slot =
+                    FlowValue::origin(unknown(OriginUnknownReason::ControlFlowConflict, evidence));
             }
             // Widening can restore the state already stored, and then nothing has changed.
             if state == out_states[block_index] && skip_state == skip_states[block_index] {
@@ -639,8 +650,8 @@ fn run_dataflow(
             out_states[block_index] = state;
             skip_states[block_index] = skip_state;
             for edge in &block.successors {
-                if cfg.blocks[edge.to_block].is_reachable && queued.insert(edge.to_block) {
-                    worklist.push_back(edge.to_block);
+                if cfg.blocks[edge.to_block].is_reachable {
+                    worklist.insert(edge.to_block);
                 }
             }
         }
@@ -708,7 +719,7 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
                 ));
             }
             // `ControlFlowConflict` is the top of the lattice and absorbs the join. It is the
-            // marker the loop widening at `MAX_BLOCK_REVISITS` writes, and termination depends
+            // marker the loop widening at `MAX_SLOT_CHANGES` writes, and termination depends
             // on it absorbing: a widened slot that instead became one option of a set would
             // feed a strictly larger set on every pass, so the worklist would never reach a
             // fixpoint and would stop by exhausting its step budget, reporting every call in
@@ -884,18 +895,15 @@ fn transfer(
             }
         }
         "LOADNIL" => {
+            let nil = FlowValue::origin(expression(
+                OriginExpressionKind::Literal {
+                    constant_id: None,
+                    value: OriginLiteral::Nil,
+                },
+                [instruction.id.clone()],
+            ));
             for target in written_registers(instruction, frame_size) {
-                set_register(
-                    state,
-                    target,
-                    FlowValue::origin(expression(
-                        OriginExpressionKind::Literal {
-                            constant_id: None,
-                            value: OriginLiteral::Nil,
-                        },
-                        [instruction.id.clone()],
-                    )),
-                );
+                set_register(state, target, nil.clone());
             }
         }
         "GETUPVAL" => {
@@ -1035,7 +1043,10 @@ fn transfer_gettable(
             destination,
             FlowValue::origin(resolved.unwrap_or_else(|| {
                 unknown(
-                    OriginUnknownReason::DynamicKey,
+                    key_origin
+                        .as_ref()
+                        .and_then(first_cutoff)
+                        .unwrap_or(OriginUnknownReason::DynamicKey),
                     key_origin
                         .iter()
                         .flat_map(|key| key.evidence.iter().cloned())
@@ -1487,15 +1498,12 @@ fn invalidate_writes(
                 )),
             ),
             EffectTarget::RegisterRange { start, end } => {
+                let overwritten = FlowValue::origin(unknown(
+                    OriginUnknownReason::Overwritten,
+                    [instruction.id.clone()],
+                ));
                 for register in *start..=*end {
-                    set_register(
-                        state,
-                        register,
-                        FlowValue::origin(unknown(
-                            OriginUnknownReason::Overwritten,
-                            [instruction.id.clone()],
-                        )),
-                    );
+                    set_register(state, register, overwritten.clone());
                 }
             }
             EffectTarget::RegisterRangeToTop { start } => invalidate_from(
@@ -2438,12 +2446,16 @@ fn expression(
 ) -> OriginExpression {
     OriginExpression {
         kind,
-        evidence: evidence
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect(),
+        evidence: normalized(evidence),
     }
+}
+
+/// Evidence sorted and without repeats, as every expression keeps it.
+fn normalized(evidence: impl IntoIterator<Item = StableId>) -> Vec<StableId> {
+    let mut evidence: Vec<_> = evidence.into_iter().collect();
+    evidence.sort_unstable();
+    evidence.dedup();
+    evidence
 }
 
 fn unknown(
@@ -2730,14 +2742,7 @@ fn contains_table(expression: &OriginExpression) -> bool {
 }
 
 fn union_expression_evidence(left: &mut OriginExpression, right: &OriginExpression) {
-    left.evidence = left
-        .evidence
-        .iter()
-        .chain(&right.evidence)
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    left.evidence = normalized(left.evidence.iter().chain(&right.evidence).cloned());
     match (&mut left.kind, &right.kind) {
         (
             OriginExpressionKind::Field { base: left, .. },
@@ -2821,13 +2826,7 @@ fn add_expression_evidence(
     mut expression: OriginExpression,
     evidence: impl IntoIterator<Item = StableId>,
 ) -> OriginExpression {
-    expression.evidence = expression
-        .evidence
-        .into_iter()
-        .chain(evidence)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    expression.evidence = normalized(expression.evidence.into_iter().chain(evidence));
     expression
 }
 
@@ -3163,7 +3162,7 @@ mod tests {
 
     #[test]
     fn control_flow_conflict_absorbs_a_join() {
-        // Termination depends on this. The loop widening at `MAX_BLOCK_REVISITS` writes a
+        // Termination depends on this. The loop widening at `MAX_SLOT_CHANGES` writes a
         // conflict, and if that became one option of a set instead of absorbing, every pass
         // would build a strictly larger set, the worklist would never reach a fixpoint, and it
         // would stop only by exhausting its step budget.

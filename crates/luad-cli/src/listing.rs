@@ -24,19 +24,26 @@ pub struct ProtoListing<'a> {
     proto: &'a Prototype,
     /// Present for Lua 5.1, whose companion words need the whole function to recognize.
     roles: Option<Lua51RoleMap>,
+    /// Present for Lua 5.4, whose line table can only be read from its start.
+    lines: Vec<usize>,
 }
 
 impl<'a> ProtoListing<'a> {
     /// `None` when `dialect` has no structured disassembly.
     pub fn new(dialect: &str, proto: &'a Prototype) -> Option<Self> {
-        let roles = if luad_dialect_lua51::is_lua51_profile(dialect) {
-            Some(luad_dialect_lua51::discover_roles_lua51(proto))
+        let (roles, lines) = if luad_dialect_lua51::is_lua51_profile(dialect) {
+            let roles = luad_dialect_lua51::discover_roles_lua51(proto);
+            (Some(roles), Vec::new())
         } else if dialect == "lua5.4" {
-            None
+            (None, proto.line_numbers())
         } else {
             return None;
         };
-        Some(Self { proto, roles })
+        Some(Self {
+            proto,
+            roles,
+            lines,
+        })
     }
 
     pub fn instruction(&self, pc: usize) -> Option<DisassembledInstruction> {
@@ -50,7 +57,11 @@ impl<'a> ProtoListing<'a> {
                     roles.get(pc),
                 ))
             }
-            None => luad_dialect_lua54::disassemble_instruction_at_lua54(self.proto, pc),
+            None => luad_dialect_lua54::disassemble_instruction_at_lua54(
+                self.proto,
+                pc,
+                *self.lines.get(pc)?,
+            ),
         }
     }
 
