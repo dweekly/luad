@@ -46,7 +46,10 @@ is promoted to a supported tier and no interface carries a compatibility promise
   more, so keep a memory limit on files you don't trust. On Lua 5.4, `cfg` and `xrefs` now
   also repeat the names of globals and fields, and strings that a value is compared with.
 - Text `explain` shows the number of a Lua 5.4 upvalue that has no name in the file. It
-  called every such upvalue `_ENV`.
+  could call such an upvalue `_ENV`.
+- On a damaged Lua 5.2, 5.3 or 5.5 file, a register range that runs past R(255) no longer
+  wraps around to R(0) in `validate` messages. Debug builds stopped with a panic instead.
+  In the Rust library, the lifters for these versions now end such a range at 255.
 
 ## 0.5.0 — 2026-12-24
 

@@ -7,6 +7,13 @@ use luad_core::provenance::Confidence;
 
 use crate::opcodes::{Opcode55, RawInstruction55};
 
+/// The last register of a range: `a + count - less`, or 255 where a damaged file goes past
+/// the last register there is.
+fn range_end(a: u8, count: u8, less: u16) -> u8 {
+    let end = (u16::from(a) + u16::from(count)).saturating_sub(less);
+    end.min(255) as u8
+}
+
 /// Lift all physical instructions of a Lua 5.5 prototype into normalized semantic IR.
 pub fn lift_proto_lua55(proto: &Prototype) -> Vec<SemanticInstruction> {
     let mut lifted = Vec::with_capacity(proto.instructions.len());
@@ -177,10 +184,10 @@ fn lift_instruction_55(
             explanation = format!("Set R({}) to true", raw.a);
         }
         Opcode55::Loadnil => {
-            let end_reg = raw.a + raw.b;
+            let end_reg = range_end(raw.a, raw.b, 0);
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Count {
-                value: (raw.b + 1) as usize,
+                value: raw.b as usize + 1,
                 is_variable: false,
             });
             writes.push(EffectTarget::RegisterRange {
@@ -371,14 +378,16 @@ fn lift_instruction_55(
             operands.push(TypedOperand::Register { index: raw.b });
             reads.push(EffectTarget::Register { index: raw.b });
             writes.push(EffectTarget::Register { index: raw.a });
-            writes.push(EffectTarget::Register { index: raw.a + 1 });
+            writes.push(EffectTarget::Register {
+                index: raw.a.saturating_add(1),
+            });
             metamethod_fallbacks.push("__index".to_string());
             explanation = format!(
                 "R({}) := R({})[K[{}]]; R({}) := R({}) (method lookup)",
                 raw.a,
                 raw.b,
                 raw.c,
-                raw.a + 1,
+                raw.a.saturating_add(1),
                 raw.b
             );
         }
@@ -468,7 +477,7 @@ fn lift_instruction_55(
             explanation = format!("R({}) := {} R({})", raw.a, op.name(), raw.b);
         }
         Opcode55::Concat => {
-            let end_reg = raw.a.saturating_add(raw.b).saturating_sub(1);
+            let end_reg = range_end(raw.a, raw.b, 1);
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Count {
                 value: raw.b as usize,

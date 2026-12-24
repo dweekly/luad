@@ -549,7 +549,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                             inst_id.clone(),
                             format!(
                                 "SELF target register span R({})..R({}) exceeds maxstacksize {} at PC {pc}",
-                                raw.a, raw.a + 1, proto.maxstacksize
+                                raw.a, raw.a as u16 + 1, proto.maxstacksize
                             ),
                         )
                         .with_source(inst.source.clone()),
@@ -567,7 +567,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                                 inst_id.clone(),
                                 format!(
                                     "CALL argument register span R({})..R({}) exceeds maxstacksize {} at PC {pc}",
-                                    raw.a + 1, arg_end, proto.maxstacksize
+                                    raw.a as u16 + 1, arg_end, proto.maxstacksize
                                 ),
                             )
                             .with_source(inst.source.clone()),
@@ -620,7 +620,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                             inst_id.clone(),
                             format!(
                                 "FOR loop register span R({})..R({}) exceeds maxstacksize {} at PC {pc}",
-                                raw.a, raw.a + 2, proto.maxstacksize
+                                raw.a, raw.a as u16 + 2, proto.maxstacksize
                             ),
                         )
                         .with_source(inst.source.clone()),
