@@ -18,6 +18,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
   out of a list, the command says so and exits 5: `ANA-LIMIT-003` for parameter fields,
   `ANA-LIMIT-004` for calls with a known target, and `ANA-LIMIT-005` for `query` on
   `origin.kind`. No limit was reached by the ordinary files we tried.
+- `origins` treats values that change inside a loop differently: it gives up on one register at
+  a time. Among 87,320 arguments in 655 ordinary files, 46 changed: 19 are now described more
+  fully, 10 that were partly known are now `unknown`, and 17 have another reason.
 - `require` of a name longer than 1,024 bytes is reported as `path-limit`.
 - `disasm` on Lua 5.4 files with line numbers is faster: 0.9 s on a 3.8 MB file, where 0.6.0
   took 4.6 s.
