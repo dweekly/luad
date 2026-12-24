@@ -1300,7 +1300,7 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "PARSE-SOURCE-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Parse,
-        semantics: "The input is plain Lua source rather than compiled bytecode accepted by this command.",
+        semantics: "The input looks like plain text, such as Lua source, rather than compiled bytecode accepted by this command.",
         suggested_action: "Compile trusted source explicitly or provide a compiled Lua chunk.",
     },
     StaticDiagnosticDescriptor {
