@@ -45,6 +45,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - `origins` and `export` exit 5 with `ANA-LIMIT-003` when a limit stopped them from finding
   every parameter field a function accesses, and `origins` marks the function
   `parameter_fields_incomplete`.
+- `origins` no longer gives up on some loops that assign two locals from each other. It used to
+  report `analysis-limit` for every call in such a function, for example the one that writes
+  the output buffer in LuCI's `json.lua`.
 - `explain` and `query` on Lua 5.4 `LOADK` show the constant as Lua text, cut to 64 bytes,
   instead of an internal Rust dump of every byte. The Rust lifter for 5.5 does the same.
 - `cfg` no longer shows a fallthrough edge after an instruction that always sends control

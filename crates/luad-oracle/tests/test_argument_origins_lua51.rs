@@ -2307,3 +2307,28 @@ fn test_calls_past_the_argument_limit_keep_their_number_of_arguments() {
     }
     assert!(limited > 0 && limited < calls.len(), "{limited}");
 }
+
+#[test]
+fn test_a_loop_that_sends_a_buffer_in_pieces_settles() {
+    // Two locals are assigned from each other in the loop. Once both are widened the state
+    // stops changing, and the analysis must stop with it instead of running into its limit.
+    let source = "return function(p, c)\n\
+                    local done, stop = 0, p.size\n\
+                    send(done + 1, stop)\n\
+                    done = stop\n\
+                    while #c - done > p.size do\n\
+                      stop = done + p.size\n\
+                      send(c:sub(done + 1, stop))\n\
+                      done = stop\n\
+                    end\n\
+                    p.buffer = c:sub(done + 1)\n\
+                  end";
+    let chunk = luad_oracle::compile_and_parse_lua51(source, true).expect("chunk");
+    let analysis = luad_analysis::analyze_chunk_origins(&chunk);
+    let function = &analysis.prototypes[1];
+    assert!(!function.parameter_fields_incomplete);
+    assert_eq!(function.parameter_fields.len(), 6);
+    assert!(!serde_json::to_string(&function.calls)
+        .expect("serialize")
+        .contains("analysis-limit"));
+}
