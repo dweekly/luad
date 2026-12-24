@@ -282,7 +282,7 @@ fn compiled_functions_with_a_full_frame_are_valid() {
         names.join(", ")
     };
     let sources = [
-        // Lua 5.4 closes the block's variables at the label. The others do it before that.
+        // Lua 5.4 writes a CLOSE at the label, for the register after the last local.
         (
             "5.2",
             "do local a; g(function() return a end) goto L end local x, y, z, w, v ::L::".into(),
