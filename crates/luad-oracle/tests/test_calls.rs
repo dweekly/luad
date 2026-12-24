@@ -290,7 +290,7 @@ fn an_argument_is_hidden_only_when_the_method_lookup_supplied_it() {
         ]
     };
     let call = abc(Op::Call, 0, 2, 1);
-    let cases: [(Code<'_>, &str); 6] = [
+    let cases: [(Code<'_>, &str); 8] = [
         (
             &|k| [&lookup(k, "execute")[..], &[call, ret]].concat(),
             "os:execute()",
@@ -337,6 +337,29 @@ fn an_argument_is_hidden_only_when_the_method_lookup_supplied_it() {
                 [&[object][..], &around, &[method, call, ret]].concat()
             },
             "<os | os.execute>(<nil | os>)",
+        ),
+        // The same on an object without a name.
+        (
+            &|k| {
+                let object = abc(Op::Move, 0, 5, 0);
+                let method = abc(Op::SelfOp, 0, 0, 256 + k("a b") as u16);
+                vec![object, method, call, ret]
+            },
+            r#"<missing-definition>["a b"](<missing-definition>)"#,
+        ),
+        (
+            &|k| {
+                let object = abc(Op::Move, 0, 5, 0);
+                let method = abc(Op::SelfOp, 0, 0, 256 + k("execute") as u16);
+                let copied = [
+                    abc(Op::Move, 2, 0, 0),
+                    abx(Op::LoadK, 3, k("id")),
+                    abc(Op::Call, 2, 2, 1),
+                    ret,
+                ];
+                [&[object, method][..], &copied].concat()
+            },
+            r#"<missing-definition>.execute("id")"#,
         ),
     ];
     for (code, expected) in cases {
@@ -450,6 +473,39 @@ fn an_open_argument_list_keeps_its_fixed_arguments() {
         expressions(&chunk),
         ["f()", r#"sink("x", <open-result-window>)"#]
     );
+
+    // The same after a list has taken all of them.
+    let chunk = chunk_with(&["sink", "f", "x"], |k| {
+        vec![
+            Raw::encode_iabc(Op::NewTable, 0, 0, 0),
+            Raw::encode_iabx(Op::GetGlobal, 1, k("f")),
+            Raw::encode_iabc(Op::Call, 1, 1, 0),
+            Raw::encode_iabc(Op::SetList, 0, 0, 1),
+            Raw::encode_iabx(Op::GetGlobal, 0, k("sink")),
+            Raw::encode_iabx(Op::LoadK, 1, k("x")),
+            Raw::encode_iabc(Op::Call, 0, 3, 1),
+            Raw::encode_iabc(Op::Return, 0, 1, 0),
+        ]
+    });
+    assert_eq!(
+        expressions(&chunk),
+        ["f()", r#"sink("x", <open-result-window>)"#]
+    );
+
+    // A jump reaches the call without running the instruction before it.
+    let chunk = chunk_with(&["sink", "f"], |k| {
+        vec![
+            Raw::encode_iabx(Op::GetGlobal, 0, k("sink")),
+            Raw::encode_iabx(Op::GetGlobal, 1, k("f")),
+            Raw::encode_iabc(Op::VarArg, 2, 0, 0),
+            Raw::encode_iasbx(Op::Jmp, 0, 1),
+            Raw::encode_iabc(Op::Call, 1, 1, 0),
+            Raw::encode_iabc(Op::Call, 0, 0, 1),
+            Raw::encode_iabc(Op::Return, 0, 1, 0),
+        ]
+    });
+    let last = expressions(&chunk).pop().unwrap();
+    assert!(!last.contains("f())") && last.contains('<'), "{last}");
 }
 
 #[test]
@@ -526,10 +582,34 @@ fn no_call_without_a_name_goes_uncounted() {
         row("local f = c and os.execute or print pcall(f, x)"),
         (vec![CallNameMatch::Argument], vec![])
     );
+    // The branch can also choose the table.
+    assert_eq!(
+        row("local m = c and os or io pcall(m.execute, x)"),
+        (vec![CallNameMatch::Argument], vec![])
+    );
+    assert_eq!(
+        row("local k = 'execute' local m = c and os or io m[k](x)"),
+        (vec![CallNameMatch::OneOf], vec![])
+    );
+    // A name too long to show still ends in the one asked for.
+    let long = "a".repeat(1_995);
+    for source in [
+        format!("{long}.os.execute(x)"),
+        format!("local k = 'execute' {long}.os[k](x)"),
+        format!("local m = require '{long}' m.os.execute(x)"),
+    ] {
+        assert_eq!(row(&source), (vec![CallNameMatch::Name], vec![]));
+    }
     // Only the global `require` is known to return the module it is given.
     assert_eq!(
         row("local r = require 'require' local m = r 'os' pcall(m.execute, x)"),
         (vec![], vec![])
+    );
+    // A key is escaped once.
+    let key = r#"x["a\nb\""](1)"#;
+    assert_eq!(
+        expressions(&compile_and_parse_lua51(key, true).unwrap()),
+        [r#"x["a\nb\""](1.0)"#]
     );
     let both = "local m = c and a.exec or b.exec m(1)";
     assert_eq!(

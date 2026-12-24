@@ -21,6 +21,8 @@ use crate::{
 
 /// Longest description in bytes. A cut description ends in `…`.
 const MAX_EXPRESSION: usize = 2_000;
+/// Longest name in bytes that calls can be selected by.
+pub const MAX_CALL_NAME: usize = 1_000;
 /// How deeply results of other calls are described inside an argument.
 const MAX_NESTING: usize = 12;
 
@@ -240,47 +242,85 @@ fn arguments(window: &CallArgumentWindow) -> impl Iterator<Item = &OriginExpress
     arguments.iter().map(|argument| &argument.origin)
 }
 
-/// The dotted name an expression reads, such as `luci.sys.exec`.
-fn value_name(expression: &OriginExpression, calls: &Calls<'_>) -> Option<String> {
-    // Longer names are left unnamed rather than copied for every call.
-    let short = |text: &str| (text.len() <= MAX_EXPRESSION).then(|| text.to_string());
+/// The dotted names, such as `luci.sys.exec`, of the values an expression can have.
+struct ValueNames {
+    found: Vec<String>,
+    /// Whether every value has a name.
+    complete: bool,
+}
+
+fn value_names(expression: &OriginExpression, calls: &Calls<'_>) -> ValueNames {
+    let named = |name: String| ValueNames {
+        found: vec![name],
+        complete: true,
+    };
     match &expression.kind {
-        OriginExpressionKind::Global { name } => short(&name.display),
+        OriginExpressionKind::Global { name } => named(dotted(&[&name.display])),
         OriginExpressionKind::Field {
             base,
             key: OriginLiteral::String { value },
             ..
-        } => short(&format!(
-            "{}.{}",
-            value_name(base, calls)?,
-            short(&value.display)?
-        )),
+        } => {
+            let mut names = value_names(base, calls);
+            for name in &mut names.found {
+                *name = dotted(&[name.as_str(), &value.display]);
+            }
+            names
+        }
+        OriginExpressionKind::Alternatives { options } => {
+            let options: Vec<_> = options.iter().map(|o| value_names(o, calls)).collect();
+            ValueNames {
+                complete: options.iter().all(|names| names.complete),
+                found: options.into_iter().flat_map(|names| names.found).collect(),
+            }
+        }
         // `require` returns the module it names.
         OriginExpressionKind::CallResult {
             call_id,
             result_index: 0,
-        } => {
-            let call = calls.get(call_id)?;
-            let CalleeResolution::ResolvedPath {
-                basis: SymbolicPathBasis::GlobalLabel,
-                segments,
-                ..
-            } = call.callee
-            else {
-                return None;
-            };
-            let OriginExpressionKind::Literal {
-                value: OriginLiteral::String { value },
-                ..
-            } = &arguments(call.window).next()?.kind
-            else {
-                return None;
-            };
-            (segments.len() == 1 && *segments[0] == *"require")
-                .then(|| short(&value.display))
-                .flatten()
+        } => calls
+            .get(call_id)
+            .and_then(required_module)
+            .map_or_else(ValueNames::none, |module| named(dotted(&[&module.display]))),
+        _ => ValueNames::none(),
+    }
+}
+
+impl ValueNames {
+    fn none() -> Self {
+        Self {
+            found: Vec::new(),
+            complete: false,
         }
-        _ => None,
+    }
+}
+
+/// The module that a call to the global `require` loads.
+fn required_module<'a>(call: &Call<'a>) -> Option<&'a LuaString> {
+    let CalleeResolution::ResolvedPath {
+        basis: SymbolicPathBasis::GlobalLabel,
+        segments,
+        ..
+    } = call.callee
+    else {
+        return None;
+    };
+    let OriginExpressionKind::Literal {
+        value: OriginLiteral::String { value },
+        ..
+    } = &arguments(call.window).next()?.kind
+    else {
+        return None;
+    };
+    (segments.len() == 1 && *segments[0] == *"require").then_some(value)
+}
+
+/// Whether a branch chooses the value, or the table it is read from.
+fn has_choice(expression: &OriginExpression) -> bool {
+    match &expression.kind {
+        OriginExpressionKind::Alternatives { .. } => true,
+        OriginExpressionKind::Field { base, .. } => has_choice(base),
+        _ => false,
     }
 }
 
@@ -293,9 +333,22 @@ fn is_constant(expression: &OriginExpression) -> bool {
     }
 }
 
-fn dotted(segments: &[std::sync::Arc<str>]) -> Option<String> {
-    let length: usize = segments.iter().map(|segment| segment.len()).sum();
-    (length <= MAX_EXPRESSION).then(|| segments.join("."))
+/// Joins the parts of a name. A name that is too long loses its start, which leaves the parts
+/// that a requested name is compared with.
+fn dotted(parts: &[&str]) -> String {
+    let mut room = MAX_CALL_NAME + 1;
+    let mut kept = Vec::new();
+    for part in parts.iter().rev() {
+        if part.len() > room {
+            let start = (part.len() - room..=part.len()).find(|&at| part.is_char_boundary(at));
+            kept.push(format!("…{}", &part[start.unwrap_or(part.len())..]));
+            break;
+        }
+        kept.push((*part).to_string());
+        room = room.saturating_sub(part.len() + 1);
+    }
+    kept.reverse();
+    kept.join(".")
 }
 
 /// The serialized name of a fieldless reason.
@@ -375,9 +428,8 @@ impl Describer<'_> {
             } else if is_name(segment) {
                 self.push(&format!(".{segment}"));
             } else {
-                self.push("[");
-                self.quoted(&LuaString::from_bytes(prefix(segment).as_bytes()));
-                self.push("]");
+                // A segment is already escaped.
+                self.push(&format!("[\"{}\"]", prefix(segment)));
             }
         }
     }
@@ -675,7 +727,7 @@ fn unnamed_reason(call: &Call<'_>, calls: &Calls<'_>) -> Option<String> {
             ..
         } => None,
         Kind::Field { .. } => Some("numbered-field".to_string()),
-        _ if value_name(option, calls).is_some() => None,
+        _ if value_names(option, calls).complete => None,
         Kind::Parameter { .. } => Some("parameter".to_string()),
         Kind::Upvalue { .. } => Some("upvalue".to_string()),
         Kind::CallResult { .. } => Some("call-result".to_string()),
@@ -689,30 +741,31 @@ fn match_call(call: &Call<'_>, calls: &Calls<'_>, requested: &[String]) -> Optio
     let any = |path: &str| requested.iter().any(|name| names(path, name));
     let any_last = |key: &str| requested.iter().any(|name| last_part(name) == key);
     match call.callee {
-        CalleeResolution::ResolvedPath { segments, .. }
-            if dotted(segments).is_some_and(|path| any(&path)) =>
-        {
-            return Some(CallNameMatch::Name);
+        CalleeResolution::ResolvedPath { segments, .. } => {
+            let segments: Vec<&str> = segments.iter().map(|segment| &**segment).collect();
+            if any(&dotted(&segments)) {
+                return Some(CallNameMatch::Name);
+            }
         }
         CalleeResolution::LookupLabel {
             key: ConstantValue::ShortString(key) | ConstantValue::LongString(key),
             ..
         } if any_last(&key.display) => return Some(CallNameMatch::LastPart),
         CalleeResolution::Unresolved { .. } => {
-            let options = call.origin.map_or(&[][..], choices);
-            let mut paths = options.iter().filter_map(|o| value_name(o, calls));
-            if paths.any(|path| any(&path)) {
-                return Some(match options {
-                    [_] => CallNameMatch::Name,
-                    _ => CallNameMatch::OneOf,
+            let names = call.origin.map(|origin| value_names(origin, calls));
+            if names.is_some_and(|names| names.found.iter().any(|path| any(path))) {
+                return Some(match call.origin.is_some_and(has_choice) {
+                    true => CallNameMatch::OneOf,
+                    false => CallNameMatch::Name,
                 });
             }
+            let options = call.origin.map_or(&[][..], choices);
             let last_part = options.iter().any(|option| match &option.kind {
                 OriginExpressionKind::Field {
                     base,
                     key: OriginLiteral::String { value },
                     ..
-                } => value_name(base, calls).is_none() && any_last(&value.display),
+                } => any_last(&value.display) && !value_names(base, calls).complete,
                 _ => false,
             });
             if last_part {
@@ -722,8 +775,7 @@ fn match_call(call: &Call<'_>, calls: &Calls<'_>, requested: &[String]) -> Optio
         _ => {}
     }
     arguments(call.window)
-        .flat_map(choices)
-        .filter_map(|argument| value_name(argument, calls))
+        .flat_map(|argument| value_names(argument, calls).found)
         .any(|path| any(&path))
         .then_some(CallNameMatch::Argument)
 }
@@ -731,7 +783,8 @@ fn match_call(call: &Call<'_>, calls: &Calls<'_>, requested: &[String]) -> Optio
 /// List the calls of a validated Lua 5.1 chunk to any of `requested`, or every call when it
 /// is empty. `unnamed` adds the calls whose function has no known name.
 ///
-/// A name such as `exec` or `sys.exec` also selects longer paths that end in it.
+/// A name such as `exec` or `sys.exec` also selects longer paths that end in it. A name longer
+/// than [`MAX_CALL_NAME`] selects nothing.
 #[must_use]
 pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallListing {
     let callees = analyze_chunk_callees(chunk);
