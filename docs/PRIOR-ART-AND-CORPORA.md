@@ -62,6 +62,73 @@ matches for the other marker. Pandoc parsed the matching marker as a
 The application check establishes the marker's meaning. This was an internal
 trial with a locally compiled reader. [Pandoc custom readers](https://pandoc.org/custom-readers.html)
 
+### Decompiling OpenWrt Lua, 2026-12-24
+
+Inputs are the 13 vendored LuCI 23.05 sources, compiled and stripped with OpenWrt's LNUM32
+compiler. The table counts files for which the tool produced source. This was an internal
+run, and it doesn't measure how good the source is.
+
+| Tool | Files as built | After `luad convert` |
+|---|---:|---:|
+| unluac 1.3.0 (Java) | 0 of 13: `invalid code for lua number integrality: 4` | 13 of 13 |
+| unluac 2.0.0 (crates.io) | 1 of 13: `invalid constant tag 9` on the rest | 13 of 13 |
+
+Each converted file was byte for byte what official `luac` 5.1.5 writes from the same
+source. Neither tool's output is always valid Lua 5.1: for 10 of the 13 files, the Java tool
+printed `goto` labels, which Lua 5.1 doesn't have. unluac's `--opmap` and `--typemap` options
+were not tried. [unluac](https://sourceforge.net/projects/unluac/)
+
+The same check on files as routers ship them: 757 Lua files from four TP-Link Archer images
+and 54 from two Netgear Orbi images. The files stay private.
+
+| Files | unluac 1.3.0 (Java) | unluac-rs 2.0.0 |
+|---|---:|---:|
+| Source from the file as shipped | 0 of 811 | 2 of 811 |
+| Source after `luad convert` | 811 | 811 |
+| That source compiles as Lua 5.1 | 364 | 811 |
+| Compiled, it does the same operations on the same values | 238 | 590 |
+
+The last row comes from our own checker, which ignores register numbers and copies. A file it
+doesn't count isn't always wrong: many differences are harmless, such as a changed order of
+lookups. For the Java tool, six of the eight such files we read did something different.
+
+**Check what matters against the bytecode.** Every one of these files is stripped, and both
+tools make mistakes on stripped files that ordinary `luac5.1 -s` writes:
+
+- unluac 1.3.0 turns `print("q: " .. (env.getenv("Q") or ""))` into `print("q: " .. "")`.
+- unluac-rs 2.0.0 leaves out functions that nothing uses, even one that calls `os.execute`,
+  and doesn't say so. `unluac-cli --list-protos` does list them. Its source has fewer
+  functions than the original in 104 of the 811 files. The checker above still counts such a
+  file as the same.
+- In 13 more of the 811 files, unluac-rs 2.0.0 declares a variable but leaves out the call that
+  gives it its value, so later code uses `nil`. It turns
+  `if a then local b = c() if d(b) then e() end end` into
+  `local value if a and d(value) then e() end`.
+
+With variable names kept, the Java tool's source for 12 of the 13 LuCI files above compiles to
+the same instructions.
+
+Other tools aim at TP-Link's files too:
+
+- [tp-link-lua-decompile](https://github.com/boyatoid/tp-link-lua-decompile) converts them for
+  unluac, as `luad convert` does. We ran version `091c800` with the opcode order it includes.
+  Both tools converted all 757 Archer files, and with `--size-t 4` luad's copies are the same
+  byte for byte. It left the 54 Orbi files unconverted, because each has an extra first line.
+  It takes a whole folder at once. It can also work out an opcode order it hasn't seen, by
+  comparing a library in the firmware with its public source, and luad can't. luad works out
+  the format of each file itself, and by default its copies load in an ordinary 64-bit Lua.
+- Rizin's disassembler has a `tp-link-5.1` option.
+
+People already do this conversion by hand. Published accounts, read on 2026-12-24 and not
+reproduced here:
+
+- Forescout [wrote a normalizer script](https://www.forescout.com/blog/new-tp-link-router-vulnerabilities-a-primer-on-rooting-routers/)
+  for TP-Link's Lua, whose numbers used tag 9, before luadec could read it.
+- hackyboiz [patched luadec](https://hackyboiz.github.io/2025/10/04/newp1ayer48/lua/en) to
+  accept constant type 9.
+- jhalon published [a script that builds luadec](https://gist.github.com/jhalon/97d5d14aa4554bb7df555e6261ef867c)
+  with the opcode order from TP-Link's source release.
+
 ### Cache, toolchain and release-artifact trials, 2026-11-22
 
 The trials used the published macOS ARM64 0.4.1 binary. The local CLI at

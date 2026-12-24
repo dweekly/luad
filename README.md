@@ -19,8 +19,8 @@ sits in the original bytes. It's a Rust command-line tool and library, written w
 `unsafe` code, and it handles the nonstandard Lua chunks that turn up in router and other
 embedded firmware.
 
-It doesn't decompile. If you want source code back, `luad` tells you exactly which
-profile the chunk uses, so you can give it to a decompiler that reads that profile.
+It doesn't decompile. If you want source code back from a router's Lua and your decompiler
+refuses the file, `luad convert` can usually write a standard copy for it to read.
 
 ## Status: 0.5.0, experimental
 
@@ -119,8 +119,28 @@ luad disasm chunk.luac --raw --effects      # faithful listing with byte provena
 luad validate chunk.luac --strict           # structural and VM-invariant checks
 luad explain chunk.luac 'proto:0:pc:3'      # explain one field or instruction
 luad export firmware/*.lua --format jsonl   # deterministic batch export
+luad convert chunk.luac -o copy.luac        # a copy that decompilers can read
 luad diagnostics L51-REG-SPAN-001           # look up a diagnostic code
 ```
+
+### Decompile a router's Lua
+
+Decompilers expect the format that ordinary `luac` writes, and many routers use another
+one. Convert the file first, then decompile the copy with the tool you already use, such as
+[unluac](https://sourceforge.net/projects/unluac/):
+
+```console
+$ java -jar unluac.jar util.luac
+… The input chunk reports an invalid code for lua number integrality: 4
+$ luad convert util.luac -o util-standard.luac
+Wrote util-standard.luac (lua5.1-lnum32 to lua5.1, 8-byte size_t). Instructions, constants and debug data match the original.
+$ java -jar unluac.jar util-standard.luac > util.lua
+```
+
+We built 13 LuCI files with OpenWrt's compiler to test this. unluac 1.3.0 read none of them
+directly and all 13 after conversion. `convert` only works on Lua 5.1, and only on formats
+luad reads itself. The [comparison](docs/PRIOR-ART-AND-CORPORA.md#decompiling-openwrt-lua-2026-12-24)
+has the details.
 
 Also available, and more experimental still: `cfg`, `callees`, `callgraph`, `callers`,
 `origins`, `xrefs`, `query` and `diff`. Their output is useful, but its format and
@@ -138,6 +158,7 @@ Not every command supports every output format:
 | `cfg`, `xrefs`, `query`, `diff` | yes | yes | yes |
 | `validate` | yes | yes | no |
 | `diagnostics` | yes | yes | no |
+| `convert` | yes | no | no |
 | `export` | no | no | **jsonl only** |
 
 `export` is the batch interface and only writes JSONL, one record per line.
@@ -175,7 +196,8 @@ luad disasm tests/fixtures/firmware_tree/dispatcher.lua --raw --effects
 # 4. Informed decompiler handoff:
 # system_service.luac declares stock Lua 5.1 (sizet=8, integral_flag=0).
 # dispatcher.lua declares LNUM32 (sizet=4, integral_flag=4).
-# Choose a decompiler that accepts the exact profile; compatibility is tool-specific.
+# Most decompilers read only the first. Convert the other one for them:
+luad convert tests/fixtures/firmware_tree/dispatcher.lua -o dispatcher-standard.luac
 ```
 
 [docs/examples/RECIPES.md](docs/examples/RECIPES.md#13-reproducible-firmware-investigation-walkthrough)
@@ -334,7 +356,7 @@ delete the document in the same change and update this index.
 | [`docs/NEXT-SPRINT.md`](docs/NEXT-SPRINT.md) | Current sprint checkpoint or active implementation contract. | 2026-12-24 | A new claim is selected or its acceptance changes. |
 | [`docs/EMBEDDED-FIRMWARE-REQUIREMENTS.md`](docs/EMBEDDED-FIRMWARE-REQUIREMENTS.md) | Present factual-tool requirements derived from the TP-Link/OpenWrt reverse-engineering use case. | 2026-10-20 | New corpus evidence changes target authority, fact boundaries, or workflows, or all unique requirements move into the PRD. |
 | [`docs/TRIALS.md`](docs/TRIALS.md) | Outside-trial kit: participant roles, inputs to hand over, pre-registered questions with hashed answer keys, and what to record. | 2026-11-22 | A trial is run, the trial inputs or questions change, or roadmap D closes. |
-| [`docs/PRIOR-ART-AND-CORPORA.md`](docs/PRIOR-ART-AND-CORPORA.md) | Dated executed comparisons and source observations, corpus candidates, provenance, and research leads. | 2026-11-22 | A comparison is executed, a cited project/profile changes, or a candidate corpus is selected; source checks do not refresh older experiments. |
+| [`docs/PRIOR-ART-AND-CORPORA.md`](docs/PRIOR-ART-AND-CORPORA.md) | Dated executed comparisons and source observations, corpus candidates, provenance, and research leads. | 2026-12-24 | A comparison is executed, a cited project/profile changes, or a candidate corpus is selected; source checks do not refresh older experiments. |
 | [`docs/MACHINE-INTERFACE.md`](docs/MACHINE-INTERFACE.md) | Machine formats, identities, schemas, limits, completion, current analysis caveats, and exit behavior. | 2026-12-24 | Public commands, schemas, known limitations, identities, diagnostics, or completion/exit contracts change. |
 | [`docs/TPLINK-ARCHER-PROFILE.md`](docs/TPLINK-ARCHER-PROFILE.md) | TP-Link Archer opcode order, its published source and hashes, and what the profile changes in output. | 2026-12-24 | The profile changes, TP-Link publishes a different order, or the profile is retired. |
 | [`docs/RELEASING.md`](docs/RELEASING.md) | Release policy, packaging, publication, release posts, and rollback. | 2026-11-23 | Release targets, qualification lifecycle, package platforms, publication or blog procedure, compatibility, signing/checksum policy, ownership, or rollback changes. |
@@ -342,7 +364,7 @@ delete the document in the same change and update this index.
 | [`examples/export_reader/README.md`](examples/export_reader/README.md) | Bounded capture and schema/context/completion verification before consuming corpus facts. | 2026-10-23 | Reader behavior, bundle format, dependencies, limits, verified profiles, or commands change. |
 | [`tests/corpus/luci-23.05/NOTICE.md`](tests/corpus/luci-23.05/NOTICE.md) | Provenance, license and per-file SHA-256 of the unmodified LuCI subset used for source-checked caller answers. | 2026-10-23 | A vendored file, the upstream commit or the license changes, or the corpus is retired. |
 | [`tests/corpus/luci-22.03/NOTICE.md`](tests/corpus/luci-22.03/NOTICE.md) | Provenance, license and SHA-256 of the unmodified LuCI 22.03 `util.lua` used to test release comparison. | 2026-10-23 | The vendored file, its upstream commit or the license changes, or the comparison corpus is retired. |
-| [`docs/examples/RECIPES.md`](docs/examples/RECIPES.md) | Practical command-line and composition recipes for consuming machine JSON and JSONL output. | 2026-10-23 | Machine interface envelopes, export records, CLI subcommands, or external handoff guidance change. |
+| [`docs/examples/RECIPES.md`](docs/examples/RECIPES.md) | Practical command-line and composition recipes for consuming machine JSON and JSONL output. | 2026-12-24 | Machine interface envelopes, export records, CLI subcommands, or external handoff guidance change. |
 | [`docs/reviews/2026-08-25-roadmap-review.md`](docs/reviews/2026-08-25-roadmap-review.md) | Archived point-in-time roadmap and release-readiness critique retained as planning provenance, not current status. | 2026-08-27 | Delete only when its planning provenance is intentionally retired; never revalidate it as current release evidence. |
 
 ## Contributing

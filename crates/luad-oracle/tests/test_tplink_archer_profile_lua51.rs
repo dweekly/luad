@@ -23,54 +23,16 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
+#[path = "common/tplink_order.rs"]
+mod tplink_order;
+use tplink_order::PUBLISHED_ORDER;
+
 const FIXTURES: [&str; 3] = [
     "tests/fixtures/authority/lua51-openwrt-lnum32/authority_lnum32.luac",
     "tests/fixtures/authority/lua51-openwrt-lnum32/authority_lnum32_stripped.luac",
     "tests/fixtures/firmware_tree/dispatcher.lua",
 ];
 const PROFILE: &str = "lua5.1-lnum32-tplink";
-
-/// `enum OpCode` in TP-Link's `lopcodes.h`, in source order.
-const PUBLISHED_ORDER: [&str; 38] = [
-    "GETTABLE",
-    "GETGLOBAL",
-    "SETGLOBAL",
-    "SETUPVAL",
-    "SETTABLE",
-    "NEWTABLE",
-    "SELF",
-    "LOADNIL",
-    "LOADK",
-    "LOADBOOL",
-    "GETUPVAL",
-    "LT",
-    "LE",
-    "EQ",
-    "DIV",
-    "MUL",
-    "SUB",
-    "ADD",
-    "MOD",
-    "POW",
-    "UNM",
-    "NOT",
-    "LEN",
-    "CONCAT",
-    "JMP",
-    "TEST",
-    "TESTSET",
-    "MOVE",
-    "FORLOOP",
-    "FORPREP",
-    "TFORLOOP",
-    "SETLIST",
-    "CLOSE",
-    "CLOSURE",
-    "CALL",
-    "RETURN",
-    "TAILCALL",
-    "VARARG",
-];
 
 fn fixture(path: &str) -> Vec<u8> {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../");

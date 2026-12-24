@@ -5,6 +5,12 @@ is promoted to a supported tier and no interface carries a compatibility promise
 
 ## Unreleased
 
+- `convert FILE -o COPY` writes a standard Lua 5.1 copy of a vendor chunk, for tools
+  that only read the standard format, such as many decompilers. It works on every Lua 5.1
+  profile luad reads that stores 8-byte floating-point numbers, including TP-Link Archer
+  files with renumbered opcodes. Before anything is written, instructions, constants and
+  debug data are compared with the original, and the copy is checked against stock Lua's
+  loading rules.
 - A small hostile file can no longer make luad use gigabytes of memory by using one constant
   many times, nesting functions deeply, or splitting its code into many tiny blocks. A 1 MB
   file that uses one large string 4,000 times peaked at 7.8 GB in 0.5.0 `disasm` and now
