@@ -20,17 +20,25 @@ is promoted to a supported tier and no interface carries a compatibility promise
   `callees` and `origins`.
 - Lua 5.1 analysis is 5 to 14 times faster on LuCI's 15 KB `luci.util`: `export` takes 28 ms
   instead of 345 ms, and `origins` 16 ms instead of 170 ms. On our largest ordinary file
-  `export` went from 5.1 s to 0.17 s. Closures, tables passed to many calls and repeated
-  global stores no longer take quadratic time.
-- `callees`, `callgraph` and `origins` have new limits, and report `analysis-limit` past them:
-  4 million register values for one function; and for one file, 2 million evidence IDs for
-  callees, 2 million argument nodes, 20 million steps of looking back for a table's fields,
-  and 500,000 evidence IDs copied from stores of global names. The largest use among 3,282
-  ordinary files is 3.2% of a limit. A call past the argument limit keeps its number of
-  arguments, for up to 500,000 arguments; after that its `argument_window` is `open`.
-- `origins` and `export` exit 5 with `ANA-LIMIT-003` when a limit stopped them from finding
-  every parameter field a function accesses, and `origins` marks the function
-  `parameter_fields_incomplete`.
+  `export` went from 5.1 s to 0.17 s. Files with thousands of closures, of calls that
+  receive the same table, or of stores to one global name gain the most.
+- New limits keep the memory of Lua 5.1 analysis bounded: 4 million register values for one
+  function; and for one file, 2 million evidence IDs each for callees and for global stores,
+  2 million argument nodes, 20 million steps of looking back for a table's fields, and
+  500,000 evidence IDs copied from stores of global names. The largest use among 3,282
+  ordinary files is 3.2% of a limit. Past a limit:
+  - `callees` and `origins` report `analysis-limit` for the value they could not follow.
+  - A call always keeps its number of arguments. After 500,000 of them without an origin,
+    its `argument_window` is `open` and gives the number as `argument_count`.
+  - `callgraph` and `callers` keep the target of a call to a name stored once, but shorten
+    the evidence and set `evidence_incomplete`.
+  - `origins`, `xrefs`, `query` and `export` exit 5 when a limit may have left facts out.
+    `ANA-LIMIT-003` says so for the parameter fields a function accesses, `ANA-LIMIT-004`
+    for call targets. `origins` marks the function `parameter_fields_incomplete`.
+- `require` of a name longer than 1,024 bytes is reported as `path-limit`.
+- `origins` no longer gives up on some loops that assign two locals from each other. It used to
+  report `analysis-limit` for every call in such a function, for example the one that writes
+  the output buffer in LuCI's `json.lua`.
 - `explain` and `query` on Lua 5.4 `LOADK` show the constant as Lua text, cut to 64 bytes,
   instead of an internal Rust dump of every byte. The Rust lifter for 5.5 does the same.
 - `cfg` no longer shows a fallthrough edge after an instruction that always sends control

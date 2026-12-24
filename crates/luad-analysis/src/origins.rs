@@ -31,7 +31,7 @@ const MAX_TABLE_LOOKBACK_STEPS: usize = 20_000_000;
 const MAX_ARGUMENT_NODES: usize = 2_000_000;
 
 /// Most arguments of one chunk listed as `analysis-limit` after [`MAX_ARGUMENT_NODES`], so that
-/// a call keeps its known number of arguments. Calls past this report an open window.
+/// a call still lists its arguments. Calls past this report only how many there are.
 const MAX_ARGUMENT_PLACEHOLDERS: usize = 500_000;
 /// How many times a block's outgoing state may change before its still-moving slots are
 /// widened to `Unknown`.
@@ -197,7 +197,22 @@ pub enum CallArgumentWindow {
         /// the reason discards, and for a call whose first argument is the interesting one
         /// that is the entire fact a reader wanted.
         arguments: Vec<FixedArgumentOrigin>,
+        /// How many arguments the instruction passes, when it fixes the number but a limit
+        /// kept them from being listed. Absent when the number itself is not known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        argument_count: Option<usize>,
     },
+}
+
+impl CallArgumentWindow {
+    /// How many arguments the call passes, or `None` when the bytecode does not fix it.
+    #[must_use]
+    pub fn argument_count(&self) -> Option<usize> {
+        match self {
+            Self::Fixed { arguments } => Some(arguments.len()),
+            Self::Open { argument_count, .. } => *argument_count,
+        }
+    }
 }
 
 /// Auditable origins for one physical `CALL` or `TAILCALL` instruction.
@@ -264,8 +279,8 @@ pub struct ChunkOriginAnalysis {
 }
 
 impl ChunkOriginAnalysis {
-    /// Says that parameter field accesses are missing, if a limit left any function without
-    /// them. Unlike a call, an access that is not listed leaves nothing to carry the reason.
+    /// Says that parameter field accesses may be missing, if a limit ended the search for them
+    /// in any function. Unlike a call, an access that is not listed leaves nothing to carry the reason.
     #[must_use]
     pub fn limit_diagnostic(&self) -> Option<Diagnostic> {
         let mut incomplete = self
@@ -279,7 +294,7 @@ impl ChunkOriginAnalysis {
             DiagnosticCategory::Analysis,
             first.proto_id.clone(),
             format!(
-                "Some parameter field accesses are missing: {count} function(s) reached an analysis limit"
+                "Parameter field accesses may be missing: {count} function(s) reached an analysis limit"
             ),
         ))
     }
@@ -549,6 +564,10 @@ fn run_dataflow(
                         ));
                     }
                 }
+            }
+            // Widening can restore the state already stored, and then nothing has changed.
+            if state == out_states[block_index] && skip_state == skip_states[block_index] {
+                continue;
             }
             out_states[block_index] = state;
             skip_states[block_index] = skip_state;
@@ -1963,31 +1982,38 @@ fn call_fact(
         })
     };
     // Every argument or none: a shorter list would read as a call with fewer arguments.
-    let over_budget = CallArgumentWindow::Open {
+    let over_budget = |argument_count| CallArgumentWindow::Open {
         reason: OriginUnknownReason::AnalysisLimit,
         arguments: Vec::new(),
+        argument_count,
     };
     let argument_window = match argument_count {
         Some((_, true)) => determinable_prefix_length(state, base, frame_size)
             .map(fixed_argument)
             .collect::<Option<Vec<_>>>()
-            .map_or(over_budget, |arguments| CallArgumentWindow::Open {
-                reason: context
-                    .err()
-                    .unwrap_or(OriginUnknownReason::OpenArgumentWindow),
-                arguments,
-            }),
+            .map_or_else(
+                || over_budget(None),
+                |arguments| CallArgumentWindow::Open {
+                    reason: context
+                        .err()
+                        .unwrap_or(OriginUnknownReason::OpenArgumentWindow),
+                    arguments,
+                    argument_count: None,
+                },
+            ),
         Some((count, false)) => (0..count.saturating_sub(1))
             .map(fixed_argument)
             .collect::<Option<Vec<_>>>()
-            .map_or(over_budget, |arguments| CallArgumentWindow::Fixed {
-                arguments,
-            }),
+            .map_or_else(
+                || over_budget(Some(count.saturating_sub(1))),
+                |arguments| CallArgumentWindow::Fixed { arguments },
+            ),
         None => CallArgumentWindow::Open {
             reason: context
                 .err()
                 .unwrap_or(OriginUnknownReason::UnsupportedInstruction),
             arguments: Vec::new(),
+            argument_count: None,
         },
     };
     CallOriginFact {

@@ -1392,7 +1392,10 @@ fn open_window_in(
         .flat_map(|prototype| &prototype.calls)
         .find(|fact| matches!(fact.argument_window, CallArgumentWindow::Open { .. }))
         .unwrap_or_else(|| panic!("{proto_suffix} must have an open argument window"));
-    let CallArgumentWindow::Open { reason, arguments } = &fact.argument_window else {
+    let CallArgumentWindow::Open {
+        reason, arguments, ..
+    } = &fact.argument_window
+    else {
         unreachable!("filtered above")
     };
     (*reason, arguments.clone(), fact.callee_register)
@@ -2273,7 +2276,7 @@ fn test_parameter_fields_missing_after_a_limit_are_reported() {
     assert!(export.contains("ANA-LIMIT-003"));
     let (_, warning) = run(&["origins"]);
     assert!(
-        warning.contains("parameter field accesses are missing"),
+        warning.contains("Parameter field accesses may be missing"),
         "{warning}"
     );
 }
@@ -2303,4 +2306,37 @@ fn test_calls_past_the_argument_limit_keep_their_number_of_arguments() {
         ));
     }
     assert!(limited > 0 && limited < calls.len(), "{limited}");
+}
+
+#[test]
+fn test_a_loop_that_sends_a_buffer_in_pieces_settles() {
+    // Two locals are assigned from each other in the loop. Once both are widened the state
+    // stops changing, and the analysis must stop with it instead of running into its limit.
+    let source = "return function(p, c)\n\
+                    local done, stop = 0, p.size\n\
+                    send(done + 1, stop)\n\
+                    done = stop\n\
+                    while #c - done > p.size do\n\
+                      stop = done + p.size\n\
+                      send(c:sub(done + 1, stop))\n\
+                      done = stop\n\
+                    end\n\
+                    p.buffer = c:sub(done + 1)\n\
+                  end";
+    let chunk = luad_oracle::compile_and_parse_lua51(source, true).expect("chunk");
+    let analysis = luad_analysis::analyze_chunk_origins(&chunk);
+    let function = &analysis.prototypes[1];
+    assert!(!function.parameter_fields_incomplete);
+    assert_eq!(function.parameter_fields.len(), 6);
+    assert_eq!(function.calls.len(), 4);
+    let CallArgumentWindow::Fixed { arguments } = &function.calls[0].argument_window else {
+        panic!("the first call passes two arguments");
+    };
+    assert!(matches!(
+        arguments[1].origin.kind,
+        OriginExpressionKind::Field { .. }
+    ));
+    assert!(!serde_json::to_string(&function.calls)
+        .expect("serialize")
+        .contains("analysis-limit"));
 }

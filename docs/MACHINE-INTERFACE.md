@@ -558,6 +558,15 @@ closure-valued store in the analyzed chunk using the register value present at t
 store instruction. Multiple stores, non-closure values, conflicts, mutable captures,
 open windows, unsupported boundaries, and limits remain explicit.
 
+Relations through global stores share a budget for the evidence they copy from those stores.
+A relation past the budget keeps its result and is marked `evidence_incomplete: true`; it cites
+the one store without the instructions behind the stored value, or none of several stores.
+
+`xrefs`, `call.target` and `callee` queries, and the `xref` export family list only calls whose
+target is known. If an analysis limit left the target of any call unknown, they carry an
+`ANA-LIMIT-004` diagnostic, set `is_truncated: true` where the format has it, and exit 5. A
+lookup that calls cannot answer, such as `xrefs --to-string`, is not affected.
+
 Resolved records also appear as `calls` xrefs from the call instruction to the child
 prototype. JSON uses the `callgraph` schema. JSONL and recursive export use
 `call_relation` records. These bytecode-local relations do not assert runtime
@@ -679,13 +688,14 @@ they belong to the `origin` fact family.
 A limit can stop the analysis of a function before its accesses are found. The prototype then
 has `parameter_fields_incomplete: true`, and the output carries one `ANA-LIMIT-003` diagnostic
 that says how many functions are affected. `origins` and `export` exit 5, and the `origins`
-summary record and the `export` `file_end` record have `is_truncated: true`. The flag is
-absent when the list is complete, and a function that cannot access a field of a parameter
-never sets it.
+summary record and the `export` `file_end` record have `is_truncated: true`. The flag means
+that accesses may be missing: it is set for a function that has a parameter and reads or writes
+any table by a constant key, even if that table did not come from the parameter.
 
-One file also has a budget for the arguments it reports. A call past that budget keeps its
-number of arguments, each `unknown` with the reason `analysis-limit`. Past another 500,000
-such arguments the `argument_window` is `open` with the same reason.
+One file also has a budget for the arguments it reports. A call past that budget still lists
+its arguments, each `unknown` with the reason `analysis-limit`. Past another 500,000 such
+arguments the `argument_window` is `open` with the same reason and no list, and
+`argument_count` gives the number of arguments. `origin.argument.index` queries use that number.
 
 A conditional register write is resolved per edge rather than per instruction. `TESTSET` is
 the only Lua 5.1 instruction whose sole effect is a write that one outgoing edge skips, and

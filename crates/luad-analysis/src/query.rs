@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use luad_core::diagnostic::Diagnostic;
 use luad_core::id::StableId;
 use luad_core::ir::{EffectTarget, SemanticInstruction};
 use luad_core::model::{Chunk, Constant, ConstantValue, Prototype};
@@ -77,6 +78,10 @@ pub struct QueryResponse {
     pub next_cursor: Option<String>,
     /// Whether results were truncated by the limit ceiling.
     pub is_truncated: bool,
+    /// Set when the filter asks for call targets and an analysis limit left some unknown, so
+    /// matches may be missing. Output carries it as one of the document's diagnostics.
+    #[serde(skip)]
+    pub limit_diagnostic: Option<Diagnostic>,
 }
 
 /// Query target fields.
@@ -1022,6 +1027,26 @@ pub fn execute_query_with_total(
         }
     }
 
+    let limit_diagnostic = call_relation_analysis
+        .as_ref()
+        .filter(|_| expr_uses(parsed_ast.as_ref(), |field| field == QueryField::CallTarget))
+        .and_then(|analysis| analysis.limit_diagnostic())
+        .or_else(|| {
+            callee_analysis
+                .as_ref()
+                .filter(|_| {
+                    expr_uses(parsed_ast.as_ref(), |field| {
+                        matches!(
+                            field,
+                            QueryField::CalleePath
+                                | QueryField::CalleeLookupKind
+                                | QueryField::CalleeLookupKey
+                        )
+                    })
+                })
+                .and_then(|analysis| analysis.limit_diagnostic())
+        });
+
     let ctx = QueryContext {
         dialect: &chunk.dialect,
         callees,
@@ -1098,6 +1123,7 @@ pub fn execute_query_with_total(
             count: returned_count,
             next_cursor,
             is_truncated,
+            limit_diagnostic,
         },
         total_matches,
     ))
@@ -1407,10 +1433,16 @@ fn eval_instruction_expr(
                 }
                 QueryField::OriginKind => {
                     if let Some(of) = origin {
-                        if let CallArgumentWindow::Fixed { arguments } = &of.argument_window {
-                            let has = arguments
-                                .iter()
-                                .any(|arg| origin_kind_str(&arg.origin.kind) == value.as_str());
+                        if let Some(count) = of.argument_window.argument_count() {
+                            // Arguments that a limit left unlisted are unknown ones.
+                            let has = match &of.argument_window {
+                                CallArgumentWindow::Fixed { arguments } => arguments
+                                    .iter()
+                                    .any(|arg| origin_kind_str(&arg.origin.kind) == value.as_str()),
+                                CallArgumentWindow::Open { .. } => {
+                                    count > 0 && value.as_str() == "unknown"
+                                }
+                            };
                             match op {
                                 QueryOp::Equals => has,
                                 QueryOp::NotEquals => !has,
@@ -1425,9 +1457,9 @@ fn eval_instruction_expr(
                 }
                 QueryField::OriginArgumentIndex => {
                     if let Some(of) = origin {
-                        if let CallArgumentWindow::Fixed { arguments } = &of.argument_window {
+                        if let Some(count) = of.argument_window.argument_count() {
                             if let Ok(idx) = value.as_str().parse::<usize>() {
-                                let has = arguments.iter().any(|arg| arg.argument_index == idx);
+                                let has = idx < count;
                                 match op {
                                     QueryOp::Equals => has,
                                     QueryOp::NotEquals => !has,
