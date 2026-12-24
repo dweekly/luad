@@ -19,14 +19,20 @@ is promoted to a supported tier and no interface carries a compatibility promise
   `ANA-LIMIT-004` for calls with a known target, and `ANA-LIMIT-005` for `query` on
   `origin.kind`. No limit was reached by the ordinary files we tried.
 - `origins` treats values that change inside a loop differently: it gives up on one register at
-  a time. Among 87,320 arguments in 655 ordinary files, 46 changed: 19 are now described more
-  fully, 10 that were partly known are now `unknown`, and 17 have another reason.
+  a time, and never because a loop passes one value around several variables. Among 87,320
+  arguments in 655 ordinary files, 57 changed: 28 are now described more fully, 10 that were
+  partly known are now `unknown`, and 19 differ in the reason or in detail.
 - luad no longer reports the old value of a local variable that an inner function may have
   changed. After `local cmd = "ls"; local function set() cmd = x end; set()`, 0.6.0 said that
   `os.execute(cmd)` runs `"ls"`. Any call made once such a function exists now makes the
   variable `mutable-capture`, until it is assigned again. Targets of calls and links between
   files had the same fault. Among the same 87,320 arguments, 177 changed.
-- `require` of a name longer than 1,024 bytes is reported as `path-limit`.
+- When a function starts with a loop, `origins` now covers the values that later passes bring,
+  not only those of the first.
+- A chain of more than 24 field names, such as `p.a.b.c`, now gives `ANA-LIMIT-003` in `origins`
+  and `export` when it starts at a parameter. The rest of the chain was left out silently.
+- `require` of a name longer than 1,024 bytes, counted with its escapes, no longer gives its
+  module a name; functions called from it are reported as `path-limit`.
 - `disasm` on Lua 5.4 files with line numbers is faster: 0.9 s on a 3.8 MB file, where 0.6.0
   took 4.6 s.
 - Comments in Lua 5.4 `disasm` cut upvalue names over 64 bytes and give the length, as they

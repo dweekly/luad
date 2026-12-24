@@ -163,6 +163,7 @@ The following outcome rules apply at the process boundary:
 | Invalid predicate, selector, option, schema major, or command | 2 | Empty |
 | Input/output failure | 3 | Empty, except a framed batch export described below |
 | Unsupported, unrecognized, or ambiguous input format | 4 | Empty, except a framed batch export described below |
+| Analysis limit that may have left something out (`ANA-LIMIT-003` to `ANA-LIMIT-005`) | 5 | Complete output of what was found, with a warning on stderr |
 | Resource ceiling reached | 5 | Empty, except a bounded export that reports truncation, and `inspect`, `disasm`, `explain` or `validate` when only validation hit its diagnostic limit. After `CORE-LIMIT-005`, `explain` and `disasm --effects` print nothing |
 | Internal defect | 6 | No result may be trusted |
 
@@ -604,7 +605,9 @@ functions nested inside. `callees`, `callgraph` and `origins` give the reason wi
 is `analysis-limit`, `path-limit` or another that ends in `-limit`. (`path-limit` is a path of
 more than 32 names, or a module name of more than 1,024 bytes with its escapes.) Output that
 lists only what is known has no place for the reason. If a limit may have changed it, it carries
-a diagnostic, sets `is_truncated: true` where the format has it, and exits 5:
+a diagnostic, sets `is_truncated: true` where the format has it, and exits 5. For one file,
+`-f jsonl` gives the number of diagnostics in its summary, and the warning is on stderr; use
+`-f json` for the diagnostic itself. The diagnostics are:
 
 - `ANA-LIMIT-004`: some calls have no target. Applies to `xrefs`, the `xref` export family,
   cross-chunk links, and queries on `call.*` and `callee.*` fields.
@@ -713,8 +716,11 @@ is not determinable, such as a call result or a loop variable, because a field c
 named without naming its key. A reconstructed key carries no constant id, since it is a
 reaching definition of a register rather than the instruction's own operand.
 
-`control-flow-conflict` is reserved for a loop-carried value widened at the iteration bound,
-where the set of reaching definitions is not finite. Exceeding the option budget
+`control-flow-conflict` is reserved for a value that a loop keeps changing. luad gives it up
+after a fixed number of changes, although it may have settled later. A loop that only passes
+the same value from one register to another does not change it. A table write through such a
+value, or through one that a limit left unknown, may be to any table in a register, so the
+contents of all of them become unknown. Exceeding the option budget
 (`MAX_ALTERNATIVES = 8`), dynamic keys, mutable or ambiguous captures, varargs, aliasing
 boundaries, unreachable code, and analysis limits remain distinct machine-visible reasons.
 
@@ -742,8 +748,11 @@ A limit can stop the analysis of a function before its accesses are found. The p
 has `parameter_fields_incomplete: true`, and the output carries one `ANA-LIMIT-003` diagnostic
 that says how many functions are affected. `origins` and `export` exit 5, and the `origins`
 summary record and the `export` `file_end` record have `is_truncated: true`. The flag means
-that accesses may be missing: it is set for a function that has a parameter and reads or writes
-any table by a constant key, even if that table did not come from the parameter.
+that accesses may be missing. If the analysis stopped in the function itself, it is set when the
+function has a parameter and reads or writes any table by a constant key, even if that table did
+not come from the parameter. It is also set when a constant key is read or written in a table
+that is unknown because of a limit in an enclosing function, or because its own path is more
+than 24 keys long.
 
 One file also has a budget for the arguments it reports. A call past that budget still lists
 its arguments, each `unknown` with the reason `analysis-limit`. Past another 500,000 such
@@ -1034,7 +1043,8 @@ path-qualified in both its records and stderr.
 `files_succeeded`, `files_skipped`, and `files_failed`, where processed equals the sum of
 the three outcomes. Its absence means the stream is incomplete.
 
-Default process status is zero when at least one input succeeds. `--strict` exits
+Default process status is zero when at least one input succeeds, and 5 when an analysis limit
+may have left something out of any of them. `--strict` exits
 nonzero when any input is skipped or failed, after emitting the complete framed stream.
 Zero successful inputs are always nonzero. Stderr ends with a deterministic summary in
 the form `N exported, N skipped, N failed`; stdout remains JSONL only.
@@ -1064,7 +1074,8 @@ file becomes an apparently clean zero-match result.
 Predicate syntax errors fail closed immediately with exit code 2 (`UsageError`) and empty stdout
 before processing any input artifacts.
 
-Default process exit status is 0 when at least one input succeeds. `--strict` exits with
+Default process exit status is 0 when at least one input succeeds, and 5 when an analysis limit
+may have left out matches in any of them. `--strict` exits with
 exit code 1 (`InvalidInput`) when any input is skipped or failed. Zero successful inputs
 always return exit code 1. Stderr concludes with `N queried, N skipped, N failed (N matches)`.
 

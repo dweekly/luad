@@ -116,10 +116,6 @@ impl ClosureWrites {
         Self { at_call }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.at_call.is_empty()
-    }
-
     /// The registers whose value from before the call at `pc` may be gone after it.
     pub(crate) fn registers_changed_by(&self, pc: usize) -> impl Iterator<Item = u8> + '_ {
         self.at_call

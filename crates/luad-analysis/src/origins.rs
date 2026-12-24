@@ -354,12 +354,33 @@ type RegisterState = Vec<FlowValue>;
 enum FlowValue {
     Bottom,
     /// Shared, because most values cross most instructions and blocks unchanged.
-    Origin(Arc<OriginExpression>),
+    Origin(Arc<HeldOrigin>),
+}
+
+/// The expression in a register, and whether a table is anywhere in it.
+///
+/// Every call and many table writes ask that of every register.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeldOrigin {
+    expression: OriginExpression,
+    has_table: bool,
+}
+
+impl std::ops::Deref for HeldOrigin {
+    type Target = OriginExpression;
+
+    fn deref(&self) -> &OriginExpression {
+        &self.expression
+    }
 }
 
 impl FlowValue {
     fn origin(expression: OriginExpression) -> Self {
-        Self::Origin(Arc::new(expression))
+        let has_table = contains_table(&expression);
+        Self::Origin(Arc::new(HeldOrigin {
+            expression,
+            has_table,
+        }))
     }
 }
 
@@ -484,19 +505,14 @@ fn analyze_proto_tree(
             budget,
         )
     };
-    let parameter_fields = if dataflow.exhausted {
-        Vec::new()
+    let (parameter_fields, parameter_fields_incomplete) = if dataflow.exhausted {
+        (
+            Vec::new(),
+            may_access_parameter_fields(proto, &instructions),
+        )
     } else {
         collect_parameter_fields(proto, &instructions, &cfg, &dataflow.in_states, captures)
     };
-    // A captured key that a limit left unknown hides the accesses that go through it.
-    let parameter_fields_incomplete = (dataflow.exhausted
-        || captures.limited && !closure_writes.is_empty()
-        || captures
-            .upvalues
-            .values()
-            .any(|capture| first_cutoff(capture).is_some()))
-        && may_access_parameter_fields(proto, &instructions);
     results.push(OriginAnalysis {
         proto_id: proto.id.clone(),
         calls,
@@ -565,9 +581,6 @@ fn run_dataflow(
     // The out-state for a block whose last instruction writes conditionally, as seen by the
     // successor on the edge where that write does not happen. `None` for every other block.
     let mut skip_states: Vec<Option<RegisterState>> = vec![None; cfg.blocks.len()];
-    if let Some(entry_index) = cfg.blocks.iter().position(|block| block.is_entry) {
-        in_states[entry_index] = entry;
-    }
 
     // The lowest block goes first. Compiled code puts a loop body before what follows the
     // loop, so each loop settles before its results travel on. In any other order a chain of
@@ -581,17 +594,20 @@ fn run_dataflow(
     let mut steps = 0usize;
     let mut exhausted = false;
     let mut work = ValueWork::default();
-    let mut changes_by_block: Vec<Option<Vec<u8>>> = vec![None; cfg.blocks.len()];
+    let mut changes_by_block: Vec<Option<Vec<SlotChanges>>> = vec![None; cfg.blocks.len()];
     while let Some(block_index) = worklist.pop_first() {
         let block = &cfg.blocks[block_index];
         if !block.is_reachable {
             continue;
         }
-        let incoming = if block.is_entry {
-            in_states[block_index].clone()
-        } else {
-            meet_predecessors(block, &cfg.blocks, &out_states, &skip_states, frame_size)
-        };
+        let mut incoming =
+            meet_predecessors(block, &cfg.blocks, &out_states, &skip_states, frame_size);
+        // A loop may lead back to the first instruction, so the call is one of several ways in.
+        if block.is_entry {
+            for (slot, initial) in incoming.iter_mut().zip(&entry) {
+                *slot = meet_value(slot, initial);
+            }
+        }
         work.charge(incoming.iter().map(value_cost).sum());
         in_states[block_index] = incoming.clone();
         let mut state = incoming;
@@ -625,15 +641,30 @@ fn run_dataflow(
             break;
         }
         if state != out_states[block_index] || skip_state != skip_states[block_index] {
-            let changes = changes_by_block[block_index].get_or_insert_with(|| vec![0; state.len()]);
-            for ((slot, previous), changes) in
-                state.iter_mut().zip(&out_states[block_index]).zip(changes)
+            let changes = changes_by_block[block_index]
+                .get_or_insert_with(|| vec![SlotChanges::default(); state.len()]);
+            let mut circulating = Vec::new();
+            for (index, ((slot, previous), changes)) in state
+                .iter_mut()
+                .zip(&out_states[block_index])
+                .zip(changes)
+                .enumerate()
             {
                 if slot == previous {
                     continue;
                 }
-                *changes += 1;
-                if *changes <= MAX_SLOT_CHANGES {
+                // More evidence for the same value is not a change of the value.
+                if let (FlowValue::Origin(next), FlowValue::Origin(prior)) = (&*slot, previous) {
+                    if same_shape(next, prior) {
+                        changes.evidence = changes.evidence.saturating_add(1);
+                        if changes.evidence > MAX_SLOT_CHANGES {
+                            circulating.push(index);
+                        }
+                        continue;
+                    }
+                }
+                changes.value += 1;
+                if changes.value <= MAX_SLOT_CHANGES {
                     continue;
                 }
                 // Widen: a value that is still changing is carried by a loop and is not going
@@ -650,9 +681,17 @@ fn run_dataflow(
                     (_, FlowValue::Origin(prior)) => prior.evidence.clone(),
                     _ => Vec::new(),
                 };
-                *changes -= 1;
+                changes.value -= 1;
                 *slot =
                     FlowValue::origin(unknown(OriginUnknownReason::ControlFlowConflict, evidence));
+            }
+            if !circulating.is_empty() {
+                pool_evidence(
+                    &mut state,
+                    &out_states[block_index],
+                    &circulating,
+                    &mut work,
+                );
             }
             // Widening can restore the state already stored, and then nothing has changed.
             if state == out_states[block_index] && skip_state == skip_states[block_index] {
@@ -670,6 +709,50 @@ fn run_dataflow(
     DataflowResult {
         in_states,
         exhausted,
+    }
+}
+
+/// How often one register's value at the end of a block has changed.
+#[derive(Clone, Copy, Default)]
+struct SlotChanges {
+    value: u8,
+    /// Changes that only added evidence for the same value.
+    evidence: u8,
+}
+
+/// Give registers that hold the same value all of the evidence for it.
+///
+/// A loop that passes one value around several registers brings each of them the evidence of
+/// all the others, one step per pass. This goes there at once.
+fn pool_evidence(
+    state: &mut RegisterState,
+    previous: &RegisterState,
+    registers: &[usize],
+    work: &mut ValueWork,
+) {
+    let mut groups: Vec<(OriginExpression, Vec<usize>)> = Vec::new();
+    for &index in registers {
+        let (FlowValue::Origin(next), FlowValue::Origin(prior)) = (&state[index], &previous[index])
+        else {
+            continue;
+        };
+        let group = match groups.iter().position(|(value, _)| same_shape(value, next)) {
+            Some(found) => &mut groups[found],
+            None => {
+                groups.push((OriginExpression::clone(next), Vec::new()));
+                groups.last_mut().expect("just added")
+            }
+        };
+        union_expression_evidence(&mut group.0, next);
+        union_expression_evidence(&mut group.0, prior);
+        work.charge(retained_nodes(&group.0));
+        group.1.push(index);
+    }
+    for (value, members) in groups {
+        let value = FlowValue::origin(value);
+        for index in members {
+            state[index] = value.clone();
+        }
     }
 }
 
@@ -718,7 +801,7 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
         }
         (FlowValue::Origin(left), FlowValue::Origin(right)) => {
             if let Some(merged) = merge_equal(left, right) {
-                if merged == **left {
+                if merged == left.expression {
                     return FlowValue::Origin(Arc::clone(left));
                 }
                 return FlowValue::origin(merged);
@@ -1348,13 +1431,26 @@ fn invalidate_table_aliases(
     // only a candidate that happens to share its exact shape.
     let mut aliases = Vec::new();
     collect_candidate_options(&base, &mut aliases);
+    // A loop or a limit leaves nothing of what the register may hold, so it may be a copy of
+    // any table here. Other unknown values come from operations that never return a copy of a
+    // register.
+    let may_be_any_copy = |alias: &OriginExpression| match alias.kind {
+        OriginExpressionKind::Unknown { reason } => {
+            reason == OriginUnknownReason::ControlFlowConflict || reason.is_limit()
+        }
+        _ => false,
+    };
+    if aliases.iter().any(may_be_any_copy) {
+        invalidate_table_values(state, instruction);
+        return;
+    }
     aliases.retain(contains_table);
     if aliases.is_empty() {
         return;
     }
     for (slot, previous) in state.iter_mut().zip(before) {
         if let FlowValue::Origin(candidate) = previous {
-            if !contains_table(candidate) {
+            if !candidate.has_table {
                 continue;
             }
             let mut rewritten = OriginExpression::clone(candidate);
@@ -1422,7 +1518,7 @@ fn invalidate_aliased_subexpressions(
 
 fn invalidate_table_values(state: &mut RegisterState, instruction: &SemanticInstruction) {
     for value in state {
-        if matches!(value, FlowValue::Origin(expression) if contains_table(expression)) {
+        if matches!(value, FlowValue::Origin(origin) if origin.has_table) {
             *value = FlowValue::origin(unknown(
                 OriginUnknownReason::UnsupportedValue,
                 [instruction.id.clone()],
@@ -1829,16 +1925,25 @@ fn parameter_root_path(
     }
 }
 
-/// Constant-key table accesses whose base resolves to a parameter of this prototype.
+/// Constant-key table accesses whose base resolves to a parameter of this prototype, and
+/// whether a limit hides the base of any other access.
 fn collect_parameter_fields(
     proto: &Prototype,
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     in_states: &[RegisterState],
     captures: Captures<OriginExpression>,
-) -> Vec<ParameterFieldFact> {
+) -> (Vec<ParameterFieldFact>, bool) {
     let frame_size = usize::from(proto.maxstacksize);
     let mut facts = Vec::new();
+    let mut incomplete = false;
+    // A limit in this function alone means one value with too many possible sources, which its
+    // origin says. A captured limit can hide that the value is a parameter.
+    let captures_limited = captures.limited
+        || captures
+            .upvalues
+            .values()
+            .any(|capture| first_cutoff(capture).is_some());
     for block in cfg.blocks.iter().filter(|block| block.is_reachable) {
         let mut state = in_states[block.index].clone();
         for &pc in &block.instruction_pcs {
@@ -1854,13 +1959,18 @@ fn collect_parameter_fields(
             if let Some(access) = access {
                 if let Some(fact) = parameter_field_fact(proto, instruction, &state, access) {
                     facts.push(fact);
+                } else if !incomplete && proto.numparams > 0 {
+                    let cutoff = hidden_base_cutoff(instruction, &state, access);
+                    incomplete = cutoff.is_some_and(|reason| {
+                        captures_limited || reason == OriginUnknownReason::ExpressionDepthLimit
+                    });
                 }
             }
             transfer(instruction, &mut state, captures, frame_size);
         }
     }
     facts.sort_by_key(|fact| fact.pc);
-    facts
+    (facts, incomplete)
 }
 
 /// The constant at an exact operand position, or `None` if that operand is not a constant.
@@ -1879,20 +1989,44 @@ fn constant_at(
     }
 }
 
+/// The register of the table an instruction accesses, and the operand that holds the key.
+///
+/// `GETTABLE A B C` and `SELF A B C` read the table in B and the key in C; `SETTABLE A B C`
+/// writes the table in A with the key in B and the value in C. Both the key and the value
+/// can be constants, so the key is read by position: taking the first constant anywhere in
+/// the instruction reports the assigned value as the key whenever the key is a register.
+fn accessed_base_and_key(
+    instruction: &SemanticInstruction,
+    access: ParameterFieldAccess,
+) -> Option<(u8, usize)> {
+    match access {
+        ParameterFieldAccess::Read => Some((register_operand(instruction, 1)?, 2)),
+        ParameterFieldAccess::Write => Some((register_operand(instruction, 0)?, 1)),
+    }
+}
+
+/// The limit that left the table of a constant-key access unknown, if one did. The access may
+/// then be to a field of a parameter.
+fn hidden_base_cutoff(
+    instruction: &SemanticInstruction,
+    state: &RegisterState,
+    access: ParameterFieldAccess,
+) -> Option<OriginUnknownReason> {
+    let (base_register, key_position) = accessed_base_and_key(instruction, access)?;
+    constant_at(instruction, key_position)?;
+    match state.get(usize::from(base_register)) {
+        Some(FlowValue::Origin(base)) => first_cutoff(base),
+        _ => None,
+    }
+}
+
 fn parameter_field_fact(
     proto: &Prototype,
     instruction: &SemanticInstruction,
     state: &RegisterState,
     access: ParameterFieldAccess,
 ) -> Option<ParameterFieldFact> {
-    // `GETTABLE A B C` and `SELF A B C` read the table in B and the key in C; `SETTABLE A B C`
-    // writes the table in A with the key in B and the value in C. Both the key and the value
-    // can be constants, so the key is read by position: taking the first constant anywhere in
-    // the instruction reports the assigned value as the key whenever the key is a register.
-    let (base_register, key_position) = match access {
-        ParameterFieldAccess::Read => (register_operand(instruction, 1)?, 2),
-        ParameterFieldAccess::Write => (register_operand(instruction, 0)?, 1),
-    };
+    let (base_register, key_position) = accessed_base_and_key(instruction, access)?;
     let base = origin_from_flow(get_register(state, base_register));
     let (parameter_index, base_path) = parameter_root_path(&base, &proto.path)?;
     let (constant_index, constant) = constant_at(instruction, key_position)?;
@@ -2863,7 +2997,7 @@ fn add_evidence(value: FlowValue, evidence: &StableId) -> FlowValue {
         FlowValue::Origin(expression) => match expression.evidence.binary_search(evidence) {
             Ok(_) => FlowValue::Origin(expression),
             Err(_) => FlowValue::origin(add_expression_evidence(
-                Arc::unwrap_or_clone(expression),
+                Arc::unwrap_or_clone(expression).expression,
                 [evidence.clone()],
             )),
         },
@@ -2873,7 +3007,7 @@ fn add_evidence(value: FlowValue, evidence: &StableId) -> FlowValue {
 
 fn origin_from_flow(value: FlowValue) -> OriginExpression {
     match value {
-        FlowValue::Origin(expression) => Arc::unwrap_or_clone(expression),
+        FlowValue::Origin(origin) => Arc::unwrap_or_clone(origin).expression,
         FlowValue::Bottom => unknown(OriginUnknownReason::MissingDefinition, []),
     }
 }
