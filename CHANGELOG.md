@@ -15,8 +15,7 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - `diff` accepts `--dialect`, applied to both files.
 - Instruction words in chunk JSON have an optional `standard_opcode` field, present only
   under a profile that renumbers opcodes. Refresh saved schemas for this field and for
-  `inferred`. Rust code that
-  builds `InstructionWord` must set the new field.
+  `inferred`. Rust code that builds `InstructionWord` must set the new field.
 - Commands no longer report success for a file they could not read correctly. Some vendor
   firmware renumbers Lua opcodes behind an ordinary header. On 757 such files from four
   public TP-Link Archer images, 0.4.2 `disasm` and `inspect` exited 0 with wrong

@@ -364,13 +364,16 @@ fn every_command_infers_the_only_profile_that_fits() {
         assert_eq!(explicit.status.code(), Some(0), "{args:?}");
         assert!(!stderr(&explicit).contains("read as"), "{args:?}");
         if args[0] != "export" {
-            // `inspect` also says how the profile was chosen.
+            // How the profile was chosen is the only difference.
             let facts = |output: &Output| {
+                if let Ok(document) = serde_json::from_slice::<Value>(&output.stdout) {
+                    return document["data"].to_string();
+                }
                 let text = String::from_utf8(output.stdout.clone()).unwrap();
                 let lines = text
                     .lines()
                     .filter(|line| !line.starts_with("Selection Mode:"));
-                lines.map(str::to_string).collect::<Vec<_>>()
+                lines.collect::<Vec<_>>().join("\n")
             };
             assert_eq!(facts(&inferred), facts(&explicit), "{args:?}");
         }
