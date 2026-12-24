@@ -524,3 +524,58 @@ fn test_a_stop_in_one_function_marks_the_unknown_arguments_of_the_file() {
         assert_eq!(json_lines(&source, &query).0, Some(code));
     }
 }
+
+fn count_of(records: &[Value], record_type: &str) -> usize {
+    records
+        .iter()
+        .filter(|record| record["record_type"] == record_type)
+        .count()
+}
+
+#[test]
+fn test_a_table_changed_through_a_value_a_limit_hides_is_not_known() {
+    // When `more` is false, `u` is `t`, and the write replaces "old".
+    for count in [1, 1_500] {
+        let source = format!(
+            "{} local k = other return function()
+                local t = {{'old'}} local u = t
+                if more then u = k end
+                u[1] = 'new' sink(t)
+            end",
+            stopping(count)
+        );
+        let query = [
+            "query",
+            "-f",
+            "jsonl",
+            "--where",
+            "origin.kind == \"table\"",
+        ];
+        let (_, records) = json_lines(&source, &query);
+        assert_eq!(
+            records.last().expect("summary")["total_records"],
+            0,
+            "{count}"
+        );
+    }
+}
+
+#[test]
+fn test_only_a_hidden_table_makes_parameter_fields_incomplete() {
+    let origins = ["origins", "-f", "jsonl"];
+    // The captured value is too long to describe, but no field is read from it.
+    let long = format!("x{}", ".x".repeat(24));
+    let unrelated = format!("local v = {long} return function(p) return p.x, v end");
+    let (code, records) = json_lines(&unrelated, &origins);
+    assert_eq!((code, count_of(&records, "parameter_field")), (Some(0), 1));
+
+    // Past the longest path luad describes, the table is no longer known to be the parameter's.
+    for (length, code, found) in [(24, 0, 24), (28, 5, 24)] {
+        let chain = format!("return function(p) return p{} end", ".x".repeat(length));
+        let (exit, records) = json_lines(&chain, &origins);
+        assert_eq!(
+            (exit, count_of(&records, "parameter_field")),
+            (Some(code), found)
+        );
+    }
+}
