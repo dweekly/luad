@@ -2802,3 +2802,23 @@ fn many_ways_into_a_block_join_like_a_few() {
         }
     }
 }
+
+#[test]
+fn a_full_table_still_takes_a_new_value_for_a_known_field() {
+    // One field more than luad describes, and then the first one again.
+    let fields: String = (0..65).map(|key| format!("t.k{key} = {key} ")).collect();
+    let source = format!("local t = {{}} {fields} t.k0 = p sink(t)");
+    let chunk = luad_oracle::compile_and_parse_lua51(&source, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    let OriginExpressionKind::TableLiteral { fields, incomplete } =
+        &fixed_origins(&analysis)[0].kind
+    else {
+        panic!("table literal");
+    };
+    assert!(incomplete);
+    assert_eq!(fields.len(), 64);
+    let globals = fields
+        .iter()
+        .filter(|field| root_kind(&field.value) == "global");
+    assert_eq!(globals.count(), 1);
+}
