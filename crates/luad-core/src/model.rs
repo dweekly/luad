@@ -77,7 +77,7 @@ pub enum ConstantValue {
         #[serde(with = "crate::scalar::json_float")]
         #[schemars(schema_with = "crate::scalar::json_float::schema")]
         val: f64,
-        /// Exact encoded float bytes (4 or 8), in the declared layout's byte order.
+        /// Exact encoded float bytes (4 or 8), least significant first.
         raw_hex: String,
         /// Special float classifications.
         is_nan: bool,

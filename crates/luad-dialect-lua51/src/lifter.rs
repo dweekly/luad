@@ -413,9 +413,18 @@ fn lift_instruction_51(
             implicit_effects.push(ImplicitEffect::ConditionalSkip {
                 skip_target_pc: skip_pc,
             });
-            // Both operands must have the same type for a metamethod to be called, and no constant
-            // has a type that can lead to one in ordinary Lua code.
-            if !raw.is_b_k() && !raw.is_c_k() {
+            // Both operands must have the same type for a metamethod to be called. `__eq` is only
+            // for tables and userdata, and the VM orders numbers and strings itself. That leaves
+            // nil and booleans, which can have a metatable from `debug.setmetatable`.
+            let may_call = |is_constant: bool, index: usize| {
+                !is_constant
+                    || op != Opcode51::Eq
+                        && matches!(
+                            proto.constants.get(index).map(|constant| &constant.value),
+                            Some(ConstantValue::Nil | ConstantValue::Boolean(_))
+                        )
+            };
+            if may_call(raw.is_b_k(), raw.b_index_k()) && may_call(raw.is_c_k(), raw.c_index_k()) {
                 metamethods.extend(
                     match op {
                         Opcode51::Eq => &["__eq"][..],

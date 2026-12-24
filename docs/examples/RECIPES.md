@@ -563,8 +563,8 @@ Output:
 {"file":"tests/fixtures/firmware_tree/dispatcher.lua","status":"succeeded","emitted":184}
 {"file":"tests/fixtures/firmware_tree/network_setup.lua","status":"skipped","emitted":0}
 {"file":"tests/fixtures/firmware_tree/corrupted_module.luac","status":"skipped","emitted":0}
-{"file":"tests/fixtures/firmware_tree/unusual_int_size.luac","status":"skipped","emitted":0}
 {"file":"tests/fixtures/firmware_tree/system_service.luac","status":"succeeded","emitted":58}
+{"file":"tests/fixtures/firmware_tree/unusual_int_size.luac","status":"skipped","emitted":0}
 {"processed":5,"succeeded":2,"skipped":3,"failed":0,"total_instructions":102}
 ```
 

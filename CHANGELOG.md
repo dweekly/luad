@@ -28,9 +28,6 @@ is promoted to a supported tier and no interface carries a compatibility promise
   opcodes form a pair. It linked `LOADKX` or a metamethod instruction to any neighbor.
 - `disasm -f json` no longer labels the upvalue number of Lua 5.4 `GETUPVAL`, `SETUPVAL`,
   `GETTABUP` and `SETTABUP` as a register.
-- `callees` and the commands built on it name calls such as `os.execute` in large Lua 5.1
-  functions. With more than 256 constants, `luac` puts the name in a register first, and luad
-  reported those calls as `dynamic-key`.
 
 ## 0.6.0 — 2026-12-24
 

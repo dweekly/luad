@@ -24,11 +24,15 @@ fn find<'a>(all: &'a [SemanticInstruction], mnemonic: &str) -> &'a SemanticInstr
 
 #[test]
 fn lua51_operators_name_their_metamethods() {
-    let cases: [(&str, &str, &[&str]); 11] = [
+    let cases: [(&str, &str, &[&str]); 14] = [
         ("local a, b; return a == b", "EQ", &["__eq"]),
         ("local a, b; return a < b", "LT", &["__lt"]),
         ("local a, b; return a <= b", "LE", &["__le", "__lt"]),
-        // Nothing to call: a constant has no metatable of its own.
+        // `debug.setmetatable` can give booleans and nil an order, but not another equality.
+        ("local a; return a < true", "LT", &["__lt"]),
+        ("local a; return nil <= a", "LE", &["__le", "__lt"]),
+        ("local a; return a == true", "EQ", &[]),
+        // The VM compares numbers and strings itself.
         ("local a; return a == 1", "EQ", &[]),
         ("local a; return a < 1", "LT", &[]),
         ("local a; return a <= 'x'", "LE", &[]),
