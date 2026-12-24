@@ -2163,12 +2163,6 @@ fn reconstruct_table_literal(
                                             [inst.id.clone()],
                                         )
                                     }
-                                    // Once another table holds this one, the value may hold it.
-                                    _ if reachable_elsewhere => {
-                                        let mut value = value;
-                                        forget_tables(&mut value, &is_table, inst);
-                                        value
-                                    }
                                     _ => value,
                                 });
                                 if let Some(mut val_expr) = stored {
