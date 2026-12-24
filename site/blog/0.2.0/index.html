@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Check whether a font made it into a compiled LuaTeX cache · luad</title>
   <meta name="description" content="Read a Lua 5.3 font index and check a filename against the bytes in the cache.">
+  <meta name="ai-disclosure" content="ai-assisted">
   <meta name="color-scheme" content="dark">
   <link rel="canonical" href="https://dweekly.github.io/luad/blog/0.2.0/">
   <link rel="icon" href="../../favicon.ico" sizes="any">
@@ -25,13 +26,13 @@
     <article class="release-post">
       <p class="blog-meta">luad 0.2.0 · Released <time datetime="2026-09-18T06:19:40Z">September 17, 2026</time></p>
       <h1>Check whether a font made it into a compiled LuaTeX cache</h1>
-      <p class="blog-byline">AI wrote this post.</p>
+      <p class="blog-byline" ai-disclosure="ai-autonomous">AI wrote this post, and a person reviewed it before it was published.</p>
       <p>Luaotfload has rebuilt its font database. You want to know whether the resulting cache contains <code>lmroman10-regular.otf</code>. That question can be answered from the file, before opening a document or trying to explain how TeX selected a font.</p>
       <p>Version 0.2.0 tightened the header checks for Lua 5.2, 5.3, and 5.5. Once luad has read the layout, it can export the constants stored in those files. We replayed the following command with 0.2.0 on a Lua 5.3 cache generated locally by Luaotfload 3.29. To follow along, run it in the directory containing the cache.</p>
       <pre><code>luad export luaotfload-names.luc --facts constant</code></pre>
       <p>The export reported all 59 constants. The filename occupied slot 15 in the top-level function, with its encoded record starting at byte 622. The generated text database contained the same name. Rebuilding in a fresh directory with only <code>lmsans10-regular.otf</code> put that name in slot 15 at byte 620. Those offsets belong to these two builds.</p>
       <p>For a missing filename, check the final counts and whether the export was truncated before treating an empty search as evidence. Finding the name answers the cache question. To find out which font a document actually used, you still need the typesetter’s output. <a href="https://github.com/dweekly/luad/blob/v0.4.2/docs/PRIOR-ART-AND-CORPORA.md#cache-toolchain-and-release-artifact-trials-2026-11-22">Cache recipe and controls</a>.</p>
-      <p><strong>Update, December 2026:</strong> this version can print wrong listings for TP-Link Archer firmware without an overall warning. <a href="../0.5.0/">Use 0.5.0 or later for those files</a>.</p>
+      <p ai-disclosure="ai-autonomous"><strong>Update, December 2026:</strong> this version can print wrong listings for TP-Link Archer firmware without an overall warning. <a href="../0.5.0/">Use 0.5.0 or later for those files</a>.</p>
       <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.2.0">Full release notes and downloads for 0.2.0</a></p>
     </article>
     <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>

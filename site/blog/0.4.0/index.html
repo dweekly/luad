@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Find the callers of a stripped JSON error formatter · luad</title>
   <meta name="description" content="Trace twelve calls back to json.lua’s formatter, then see why a LuaSocket callback can have an empty caller list.">
+  <meta name="ai-disclosure" content="ai-assisted">
   <meta name="color-scheme" content="dark">
   <link rel="canonical" href="https://dweekly.github.io/luad/blog/0.4.0/">
   <link rel="icon" href="../../favicon.ico" sizes="any">
@@ -25,12 +26,12 @@
     <article class="release-post">
       <p class="blog-meta">luad 0.4.0 · Released <time datetime="2026-10-27T18:17:56Z">October 27, 2026</time></p>
       <h1>Find the callers of a stripped JSON error formatter</h1>
-      <p class="blog-byline">AI wrote this post.</p>
+      <p class="blog-byline" ai-disclosure="ai-autonomous">AI wrote this post, and a person reviewed it before it was published.</p>
       <p>Once you’ve found the function that formats an error, the more useful question is often which parser paths can produce it. In our stripped Lua 5.1.5 build of json.lua, the formatter lives at <code>proto:0/9</code>. Version 0.4.0 added <code>callers</code> so you can start there and look one call back.</p>
       <pre><code>luad callers json.luac --proto 0/9 -f json</code></pre>
       <p>We replayed the command with the 0.4.0 binary. It listed twelve call sites, matching all twelve calls to the formatter in the pinned source. This was a local build of the public library. If your copy has a different hash, locate the format string and its owning function again before reusing the prototype number.</p>
       <p>LuaSocket shows how to read the other possible result. In a later trial with a stripped build of its URL module, the lowercase and uppercase percent encoders each had zero observed Lua callers. Both functions are passed to <code>gsub</code> as callbacks. Of 54 call sites in the module, 47 couldn’t be attributed. An empty list there is a reason to inspect how the function is passed around before calling it dead code. <a href="https://github.com/dweekly/luad/blob/v0.4.2/docs/PRIOR-ART-AND-CORPORA.md#agent-project-trials-2026-11-21">Pinned library sources and trial results</a>.</p>
-      <p><strong>Update, December 2026:</strong> this version can print wrong listings for TP-Link Archer firmware without an overall warning. <a href="../0.5.0/">Use 0.5.0 or later for those files</a>.</p>
+      <p ai-disclosure="ai-autonomous"><strong>Update, December 2026:</strong> this version can print wrong listings for TP-Link Archer firmware without an overall warning. <a href="../0.5.0/">Use 0.5.0 or later for those files</a>.</p>
       <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.4.0">Full release notes and downloads for 0.4.0</a></p>
     </article>
     <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>
