@@ -17,8 +17,8 @@
 call, and which calls did your decompiler leave out? It reads the bytecode itself, in the
 standard format and in the changed formats that many routers use.
 
-- **Find calls.** `luad callees` lists every call and, where it can tell, the function called.
-  `luad origins` shows what each call is given. See
+- **Find calls.** `luad callees` lists the calls in a file and, where it can tell, the function
+  called. `luad origins` shows what it can tell about the arguments. See
   [Find the commands a file runs](#find-the-commands-a-file-runs).
 - **Check decompiled source.** Compile the source again and compare its calls with the
   original's. See [Check what a decompiler left out](#check-what-a-decompiler-left-out).
@@ -153,10 +153,10 @@ on Lua 5.1 only.
 ### Check what a decompiler left out
 
 Decompilers can drop code without saying so. To check one, compile its source and list the
-calls of the original that have no match in it:
+calls of the original that `luad` can't match in it:
 
 ```bash
-calls() { luad callees "$1" | sed -E 's/.* R\([0-9]+\) //; s/ \[.*//' | sort; }
+calls() { luad callees "$1" | sed -E 's/^[^)]* R\([0-9]+\) //; s/ \[[^[]*$//' | sort; }
 luac5.1 -s -o rebuilt.luac decompiled.lua &&
   diff <(calls original.luac) <(calls rebuilt.luac) | grep '^<'
 ```

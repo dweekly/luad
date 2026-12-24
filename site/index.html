@@ -98,7 +98,7 @@
   <h2>Find the shell commands in a file</h2>
   <p>
     You have a router's compiled Lua and want to know which commands it runs.
-    <code>luad callees</code> lists every call and, where it can tell, the function called.
+    <code>luad callees</code> lists the calls in a file and, where it can tell, the function called.
     This file is LuCI's
     <a href="https://github.com/dweekly/luad/blob/main/tests/corpus/luci-23.05/applications/luci-app-nft-qos/luasrc/controller/nft-qos.lua"><code>nft-qos.lua</code></a>,
     built with OpenWrt's compiler and without debug information:
@@ -107,8 +107,8 @@
 proto:0/1:pc:13 CALL     R(2) <span class="k">GlobalLabel:io.popen</span> [proto:0/1:pc:7, proto:0/1:pc:8]
 proto:0/1:pc:22 CALL     R(2) <span class="k">GlobalLabel:io.popen</span> [proto:0/1:pc:16, proto:0/1:pc:17]</pre>
   <p>
-    <code>proto:0/1:pc:13</code> is the place: instruction 13 of the main code's second
-    function. <code>luad origins</code> shows what each call is given:
+    <code>proto:0/1:pc:13</code> is the place: instruction 13, counting from 0, of the main
+    code's second function. <code>luad origins</code> shows what it can tell about the arguments:
   </p>
 <pre><span class="c">$</span> luad origins nft-qos.luac | grep -A 1 'proto:0/1:pc:13 '
 proto:0/1:pc:13 CALL     R(2)
@@ -161,15 +161,15 @@ end</pre>
     The call to <code>save</code> is gone, and <code>check</code> is given <code>nil</code>. To catch
     that, compile the decompiled source again and compare the calls in both files:
   </p>
-<pre><span class="c">$</span> calls() { luad callees "$1" | sed -E 's/.* R\([0-9]+\) //; s/ \[.*//' | sort; }
+<pre><span class="c">$</span> calls() { luad callees "$1" | sed -E 's/^[^)]* R\([0-9]+\) //; s/ \[[^[]*$//' | sort; }
 <span class="c">$</span> luac5.1 -s -o rebuilt.luac decompiled.lua &amp;&amp;
     diff &lt;(calls apply.luac) &lt;(calls rebuilt.luac) | grep '^&lt;'
 <span class="e">&lt; GlobalLabel:save</span></pre>
   <p>
-    Each line is a call in the original with no match in the decompiled source. In 811 Lua
-    files from six router firmware images, unluac-rs lost a call like this in 13 and
-    left out whole functions in 104. No output doesn't prove
-    that nothing was lost. The
+    Each line is a call in the original that luad can't match in the decompiled source. Look at
+    it before you call it lost: the same call written another way can show up too. No output
+    doesn't prove that nothing was lost. In 811 Lua files from six router firmware images,
+    unluac-rs lost a call like this in 13, and in 104 its source had fewer functions. The
     <a href="https://github.com/dweekly/luad/blob/main/docs/examples/RECIPES.md#14-check-a-decompilers-source-against-the-original">recipe</a>
     explains what the check misses, and the
     <a href="https://github.com/dweekly/luad/blob/main/docs/PRIOR-ART-AND-CORPORA.md#decompiling-openwrt-lua-2026-12-24">comparison</a>
