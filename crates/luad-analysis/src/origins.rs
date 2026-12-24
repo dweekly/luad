@@ -883,8 +883,9 @@ fn meet_predecessors(
 /// Join many values as `meet_value` does one after another, but join equal ones first, so that
 /// their evidence is not copied once for each of them.
 ///
-/// A conflict from a loop decides the result wherever it comes, although `meet_value` alone
-/// keeps the reason of a set that outgrew its alternatives before the conflict came.
+/// The reason of a value that a limit left unknown, or else a conflict from a loop, decides the
+/// result wherever it comes. `meet_value` alone would keep the reason of a set that outgrew its
+/// alternatives before that value came.
 fn meet_many<'a>(values: impl Iterator<Item = &'a FlowValue>) -> FlowValue {
     /// Different values kept apart. A set of alternatives holds fewer, so with more than this
     /// the result is one unknown value.
@@ -898,13 +899,13 @@ fn meet_many<'a>(values: impl Iterator<Item = &'a FlowValue>) -> FlowValue {
     };
     let mut kinds: Vec<(&FlowValue, MergeTree<FlowValue>)> = Vec::new();
     let mut others = MergeTree::default();
-    let mut has_cutoff = false;
+    let mut cutoff = None;
     let mut has_conflict = false;
     for value in values {
         let FlowValue::Origin(origin) = value else {
             continue;
         };
-        has_cutoff = has_cutoff || first_cutoff(origin).is_some();
+        cutoff = cutoff.or_else(|| first_cutoff(origin));
         has_conflict = has_conflict || has_control_flow_conflict(origin);
         let known = kinds.iter().position(|(first, _)| same(first, value));
         let tree = match known {
@@ -924,16 +925,12 @@ fn meet_many<'a>(values: impl Iterator<Item = &'a FlowValue>) -> FlowValue {
         .filter_map(|tree| tree.finish(meet_value))
         .reduce(|left, right| meet_value(&left, &right))
         .unwrap_or(FlowValue::Bottom);
-    match joined {
-        FlowValue::Origin(joined)
-            if has_conflict && !has_cutoff && first_cutoff(&joined).is_some() =>
-        {
-            FlowValue::origin(unknown(
-                OriginUnknownReason::ControlFlowConflict,
-                joined.evidence.iter().cloned(),
-            ))
+    let reason = cutoff.or(has_conflict.then_some(OriginUnknownReason::ControlFlowConflict));
+    match (joined, reason) {
+        (FlowValue::Origin(joined), Some(reason)) if first_cutoff(&joined).is_some() => {
+            FlowValue::origin(unknown(reason, joined.evidence.iter().cloned()))
         }
-        joined => joined,
+        (joined, _) => joined,
     }
 }
 
@@ -1500,25 +1497,32 @@ fn transfer_setlist(
             return;
         }
     };
-    for (index, value) in before.iter().enumerate() {
-        if index == usize::from(base) {
+    // Copies of this table no longer have all its entries. Another table may look the same, but
+    // the instruction that made it is not in the evidence of this one.
+    let original = OriginExpression {
+        kind: OriginExpressionKind::Table {
+            entries: entries.clone(),
+        },
+        evidence: table_evidence.clone(),
+    };
+    let is_copy = |part: &OriginExpression| {
+        same_shape(part, &original)
+            && part
+                .evidence
+                .iter()
+                .any(|id| original.evidence.binary_search(id).is_ok())
+    };
+    for (index, slot) in state.iter_mut().enumerate() {
+        let FlowValue::Origin(candidate) = &*slot else {
+            continue;
+        };
+        let changes = candidate.has_table && any_part(&candidate.expression, &is_copy);
+        if index == usize::from(base) || !changes {
             continue;
         }
-        if let FlowValue::Origin(candidate) = value {
-            let original = OriginExpression {
-                kind: OriginExpressionKind::Table {
-                    entries: entries.clone(),
-                },
-                evidence: table_evidence.clone(),
-            };
-            if same_shape(candidate, &original) {
-                if let Some(slot) = state.get_mut(index) {
-                    *slot = FlowValue::origin(unknown(
-                        OriginUnknownReason::UnsupportedValue,
-                        [instruction.id.clone()],
-                    ));
-                }
-            }
+        let mut rewritten = candidate.expression.clone();
+        if forget_tables(&mut rewritten, &is_copy, instruction) {
+            *slot = FlowValue::origin(rewritten);
         }
     }
     for offset in 0..count {
@@ -1657,6 +1661,24 @@ fn forget_tables(
         _ => {}
     }
     forgotten
+}
+
+/// Whether an expression or any part of it is what `matches` looks for.
+fn any_part(expression: &OriginExpression, matches: &dyn Fn(&OriginExpression) -> bool) -> bool {
+    let within = |part: &OriginExpression| any_part(part, matches);
+    matches(expression)
+        || match &expression.kind {
+            OriginExpressionKind::Field { base: inner, .. }
+            | OriginExpressionKind::Unary { operand: inner, .. } => within(inner),
+            OriginExpressionKind::Binary { left, right, .. } => within(left) || within(right),
+            OriginExpressionKind::Concat { parts }
+            | OriginExpressionKind::Table { entries: parts }
+            | OriginExpressionKind::Alternatives { options: parts } => parts.iter().any(within),
+            OriginExpressionKind::TableLiteral { fields, .. } => {
+                fields.iter().any(|field| within(&field.value))
+            }
+            _ => false,
+        }
 }
 
 /// The options of a set in order, with the evidence of equal ones joined.
