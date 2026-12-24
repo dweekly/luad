@@ -158,9 +158,9 @@ fn test_origin_matrix_histogram_and_cardinality_are_pinned() {
             ("literal", 13),
             ("parameter", 6),
             ("prototype", 1),
-            ("table-literal", 6),
+            ("table-literal", 5),
             ("unary", 3),
-            ("unknown", 7),
+            ("unknown", 8),
         ])
     );
 }
@@ -609,25 +609,28 @@ fn test_constant_key_table_literal_origins_emit_table_literal_expression() {
     assert!(!fields[1].evidence.is_empty());
     assert!(!complete.evidence.is_empty());
 
-    // 2. Dynamic key table: incomplete: true, field "a" retained
-    let dynamic = table_literals
-        .iter()
-        .find(|origin| match &origin.kind {
-            OriginExpressionKind::TableLiteral { fields, incomplete } => {
-                *incomplete
-                    && fields.len() == 1
-                    && matches!(&fields[0].key, OriginLiteral::String { value } if value.as_str() == "a")
-            }
-            _ => false,
-        })
-        .expect("dynamic key table literal");
-    assert!(matches!(
-        dynamic.kind,
+    // 2. Dynamic key table: `dynamic_table[parameter] = 123` may have replaced `a`, so `a` is
+    //    not a fact at the sink, and nothing else is known about the table.
+    //    The only incomplete table still naming `a` is `overwrite_table`, with its last value.
+    let mut values_of_a =
+        table_literals.iter().filter_map(|origin| {
+            match &origin.kind {
         OriginExpressionKind::TableLiteral {
+            fields,
             incomplete: true,
-            ..
-        }
+        } => fields.iter().find(|field| {
+            matches!(&field.key, OriginLiteral::String { value } if value.as_str() == "a")
+        }),
+        _ => None,
+    }
+        });
+    let overwritten = values_of_a.next().expect("overwrite_table");
+    assert!(matches!(
+        &overwritten.value.kind,
+        OriginExpressionKind::Literal { value: OriginLiteral::String { value }, .. }
+            if value.as_str() == "second"
     ));
+    assert!(values_of_a.next().is_none());
 
     // 3. Post-construction escape: incomplete: true, field [b] only.
     //

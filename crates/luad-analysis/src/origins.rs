@@ -489,8 +489,9 @@ fn analyze_proto_tree(
     budget: &ArgumentBudget,
     results: &mut Vec<OriginAnalysis>,
 ) {
-    let instructions = crate::lift_proto_for_dialect(dialect, proto);
+    let mut instructions = crate::lift_proto_for_dialect(dialect, proto);
     let cfg = ControlFlowGraph::build(proto, &instructions);
+    summary.add_captured_local_writes(proto, &cfg, &mut instructions);
     let captures = &Environment {
         captures: captures.clone(),
         private_tables: private_tables(&instructions, &cfg),
@@ -1563,6 +1564,128 @@ fn invalidate_writes(
     }
 }
 
+fn reads_register(instruction: &SemanticInstruction, register: u8) -> bool {
+    instruction.reads.iter().any(|read| match read {
+        EffectTarget::Register { index } => *index == register,
+        EffectTarget::RegisterRange { start, end } => (*start..=*end).contains(&register),
+        EffectTarget::RegisterRangeToTop { start } => *start <= register,
+        _ => false,
+    })
+}
+
+/// Tables stored in the fields of the table being described.
+///
+/// A field's value was recorded when it was stored. A table there can still change later,
+/// through any other reference to it. One built for its field, as in `{k = {"x"}}`, has
+/// none until something reads it back.
+#[derive(Default)]
+struct NestedTables {
+    /// Registers holding a table built within the scan that nothing else refers to.
+    unshared: BTreeSet<u8>,
+    fields: BTreeMap<OriginLiteral, NestedTable>,
+}
+
+struct NestedTable {
+    /// The register the table was stored from, while it still holds the table.
+    source: Option<u8>,
+    shared: bool,
+    changed_by: Option<StableId>,
+}
+
+impl NestedTables {
+    /// Account for what `instruction` reads and what it may change, before its own store.
+    fn observe(&mut self, instruction: &SemanticInstruction, aliases: &BTreeSet<u8>) {
+        let mnemonic = instruction.mnemonic.as_str();
+        let is_fill = matches!(mnemonic, "SETTABLE" | "SETLIST");
+        let filled = register_operand(instruction, 0).filter(|_| is_fill);
+        let fills_described = filled.is_some_and(|dest| aliases.contains(&dest));
+        let fills_unshared = filled.is_some_and(|dest| self.unshared.contains(&dest));
+
+        let reads_described = mnemonic != "MOVE"
+            && !fills_described
+            && aliases
+                .iter()
+                .any(|&alias| reads_register(instruction, alias));
+        for table in self.fields.values_mut() {
+            table.shared |= reads_described
+                || table
+                    .source
+                    .is_some_and(|source| reads_register(instruction, source));
+        }
+        if !fills_described {
+            self.unshared.retain(|&register| {
+                Some(register) == filled || !reads_register(instruction, register)
+            });
+        }
+
+        let may_change_others = matches!(mnemonic, "CALL" | "TAILCALL")
+            || is_fill && !fills_described && !fills_unshared;
+        if may_change_others {
+            for table in self.fields.values_mut().filter(|table| table.shared) {
+                table.changed_by = Some(instruction.id.clone());
+            }
+        }
+    }
+
+    /// Record that `instruction` stored `value` in the field `key`.
+    fn store(
+        &mut self,
+        key: &OriginLiteral,
+        instruction: &SemanticInstruction,
+        value: Option<&OriginExpression>,
+    ) {
+        self.fields.remove(key);
+        let Some(TypedOperand::Register { index: source }) = instruction.operands.get(2) else {
+            return;
+        };
+        let unshared = self.unshared.remove(source);
+        let Some(value) = value.filter(|value| contains_table(value)) else {
+            return;
+        };
+        // What an unshared table itself holds may have come from anywhere.
+        let holds_only_plain_values = matches!(
+            &value.kind,
+            OriginExpressionKind::Table { entries } if !entries.iter().any(contains_table)
+        );
+        self.fields.insert(
+            key.clone(),
+            NestedTable {
+                source: Some(*source),
+                shared: !unshared || !holds_only_plain_values,
+                changed_by: None,
+            },
+        );
+    }
+
+    fn forget_overwritten(&mut self, instruction: &SemanticInstruction) {
+        let overwritten = |register: u8| {
+            let target = EffectTarget::Register { index: register };
+            crate::call_frame::may_clobber(instruction, &target)
+                || instruction.writes.iter().any(|write| match write {
+                    EffectTarget::Register { index } => *index == register,
+                    EffectTarget::RegisterRange { start, end } => {
+                        (*start..=*end).contains(&register)
+                    }
+                    EffectTarget::RegisterRangeToTop { start } => *start <= register,
+                    _ => false,
+                })
+        };
+        self.unshared.retain(|&register| !overwritten(register));
+        for table in self.fields.values_mut() {
+            table.source = table.source.filter(|&source| !overwritten(source));
+        }
+        if instruction.mnemonic == "NEWTABLE" {
+            self.unshared.extend(register_operand(instruction, 0));
+        }
+    }
+
+    fn changed(&self) -> impl Iterator<Item = (&OriginLiteral, &StableId)> {
+        self.fields
+            .iter()
+            .filter_map(|(key, table)| Some((key, table.changed_by.as_ref()?)))
+    }
+}
+
 /// Describe the table in `arg_register` at `call_pc` by the fields its block stored in it.
 ///
 /// `stored_values` holds what each earlier `SETTABLE` of the block stored from a register.
@@ -1635,9 +1758,11 @@ fn reconstruct_table_literal(
     let span_pcs = &pcs_before[pcs_before.partition_point(|&pc| pc <= newtable_pc)..];
 
     let mut incomplete = false;
-    // The last point at which something outside this prototype gained a reference to the
-    // table: an argument to a callee, or a store to a global or an upvalue. A field written
-    // before that point is not a fact at the call site, because the holder may have written
+    // The last point at which something other than this prototype's own registers could have
+    // written the table: when it gained a reference (as an argument, a capture, or a store to
+    // a global, an upvalue or another table), or any later call or unrecognized table write.
+    // A field written before that
+    // point is not a fact at the call site, because the holder may have written
     // to the same key, so only fields written after it survive. This is tracked apart from
     // `incomplete`, which means a field could not be reconstructed: a consumer reading
     // fields alongside `incomplete` reasonably takes the fields it was given as known and
@@ -1654,6 +1779,9 @@ fn reconstruct_table_literal(
 
     let mut fields: BTreeMap<OriginLiteral, TableLiteralField> = BTreeMap::new();
     let mut field_pcs: BTreeMap<OriginLiteral, usize> = BTreeMap::new();
+    let mut nested = NestedTables::default();
+    // The last write whose key isn't known. It may have replaced any earlier field.
+    let mut last_unknown_key_pc: Option<usize> = None;
     let mut seen_settable = false;
 
     for &pc in span_pcs {
@@ -1664,10 +1792,16 @@ fn reconstruct_table_literal(
             continue;
         };
 
+        nested.observe(inst, &aliases);
+
         if inst.mnemonic == "SETLIST" {
             if let Some(dest) = register_operand(inst, 0) {
                 if aliases.contains(&dest) {
                     return None;
+                }
+                // Another table's array part now holds this one.
+                if aliases.iter().any(|&alias| reads_register(inst, alias)) {
+                    last_escape_pc = Some(pc);
                 }
             }
         }
@@ -1676,6 +1810,13 @@ fn reconstruct_table_literal(
             if let Some(dest) = register_operand(inst, 0) {
                 if aliases.contains(&dest) {
                     seen_settable = true;
+                    // A table stored in itself can be reached and changed through that field.
+                    if matches!(
+                        inst.operands.get(2),
+                        Some(TypedOperand::Register { index }) if aliases.contains(index)
+                    ) {
+                        last_escape_pc = Some(pc);
+                    }
                     match inst.operands.get(1) {
                         Some(TypedOperand::Constant { index, value }) => {
                             let key_id =
@@ -1685,10 +1826,11 @@ fn reconstruct_table_literal(
                                     Some(value) => Some(origin_from_flow(value.clone())),
                                     None => expression_operand(inst, 2, &[]),
                                 };
+                                if fields.remove(&key).is_some() {
+                                    incomplete = true;
+                                }
+                                nested.store(&key, inst, stored.as_ref());
                                 if let Some(val_expr) = stored {
-                                    if fields.contains_key(&key) {
-                                        incomplete = true;
-                                    }
                                     if fields.len() >= MAX_TABLE_FIELDS {
                                         incomplete = true;
                                     } else {
@@ -1712,19 +1854,36 @@ fn reconstruct_table_literal(
                         }
                         _ => {
                             incomplete = true;
+                            last_unknown_key_pc = Some(pc);
                         }
                     }
-                } else if let Some(TypedOperand::Register { index }) = inst.operands.get(2) {
-                    if aliases.contains(index) {
-                        incomplete = true;
+                } else {
+                    let stores_table = matches!(
+                        inst.operands.get(2),
+                        Some(TypedOperand::Register { index }) if aliases.contains(index)
+                    );
+                    // Once another holder exists, a write through a register this scan does
+                    // not recognize may reach the table by way of that holder.
+                    if stores_table || last_escape_pc.is_some() {
+                        last_escape_pc = Some(pc);
                     }
                 }
             }
         }
 
+        // The registers a CLOSURE reads are the locals it captures.
+        if inst.mnemonic == "CLOSURE"
+            && inst.reads.iter().any(
+                |read| matches!(read, EffectTarget::Register { index } if aliases.contains(index)),
+            )
+        {
+            last_escape_pc = Some(pc);
+        }
+
         if matches!(inst.mnemonic.as_str(), "CALL" | "TAILCALL") {
             let base = register_operand(inst, 0).unwrap_or(0);
-            if aliases.contains(&base) {
+            // Any call may write the table through a holder that already exists.
+            if aliases.contains(&base) || last_escape_pc.is_some() {
                 last_escape_pc = Some(pc);
             }
             if let Some((count, variable)) = count_operands(inst).first().copied() {
@@ -1765,6 +1924,8 @@ fn reconstruct_table_literal(
                 }
             }
         } else {
+            let receiver_is_table =
+                register_operand(inst, 1).is_some_and(|source| aliases.contains(&source));
             for target in &inst.writes {
                 match target {
                     EffectTarget::Register { index } => {
@@ -1781,7 +1942,15 @@ fn reconstruct_table_literal(
                     _ => {}
                 }
             }
+            // SELF also copies its receiver to A+1, where the call receives it.
+            if inst.mnemonic == "SELF" && receiver_is_table {
+                if let Some(copy) = register_operand(inst, 0).and_then(|a| a.checked_add(1)) {
+                    aliases.insert(copy);
+                }
+            }
         }
+
+        nested.forget_overwritten(inst);
 
         // Reconstructed aliases obey the same lifetime boundary as dataflow.
         // A discarded result does not preserve aliases in callee scratch slots.
@@ -1794,7 +1963,13 @@ fn reconstruct_table_literal(
         return None;
     }
 
-    if let Some(escape_pc) = last_escape_pc {
+    for (key, instruction) in nested.changed() {
+        if let Some(field) = fields.get_mut(key) {
+            field.value = unknown(OriginUnknownReason::UnsupportedValue, [instruction.clone()]);
+        }
+    }
+
+    if let Some(escape_pc) = last_escape_pc.max(last_unknown_key_pc) {
         fields.retain(|key, _| field_pcs.get(key).is_some_and(|pc| *pc > escape_pc));
         // The escape itself makes the contents incomplete, not merely the dropping of a
         // field: the holder may have added a key this prototype never writes, so the fields

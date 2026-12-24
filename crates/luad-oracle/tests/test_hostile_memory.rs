@@ -155,6 +155,27 @@ fn one_name_stored_and_called() -> Vec<u8> {
     chunk(function(true, &with_return(code), &constants, &[]))
 }
 
+/// 12,000 calls while a closure may write 120 locals, none of them next to another.
+fn calls_beside_a_writing_closure() -> Vec<u8> {
+    const OP_SETUPVAL: u32 = 8;
+    let writes = (0..120)
+        .map(|slot| i_abc(OP_SETUPVAL, 0, slot, 0))
+        .collect();
+    let mut child = function(false, &with_return(writes), &[], &[]);
+    let upvalue_count = 8 + 4 + 4;
+    child[upvalue_count] = 120;
+    let mut code = vec![i_abx(OP_CLOSURE, 0, 0)];
+    code.extend((0..120).map(|slot| i_abc(OP_MOVE, 0, slot * 2 + 1, 0)));
+    code.extend(vec![i_abc(OP_CALL, 241, 1, 1); 12_000]);
+    chunk(function_with_registers(
+        250,
+        true,
+        &with_return(code),
+        &[],
+        &[child],
+    ))
+}
+
 fn run_limited(file: &Path, args: &[&str], limit_kib: u32) -> (Option<i32>, String) {
     let output = Command::new("sh")
         .arg("-c")
@@ -297,6 +318,23 @@ fn test_stores_listed_per_call_stop_at_a_budget() {
         "one-name.luac",
         &one_name_stored_and_called(),
         BUDGET_KIB,
+        0,
+        &commands,
+    );
+}
+
+#[test]
+fn test_calls_beside_a_writing_closure_do_not_each_list_every_captured_local() {
+    let commands: [&[&str]; 4] = [
+        &["callees", "-f", "json"],
+        &["callgraph", "-f", "json"],
+        &["origins", "-f", "json"],
+        &["export"],
+    ];
+    assert_commands(
+        "writing-closure.luac",
+        &calls_beside_a_writing_closure(),
+        SMALL_KIB,
         0,
         &commands,
     );

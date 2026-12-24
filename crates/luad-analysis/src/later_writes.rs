@@ -5,29 +5,8 @@ use std::collections::{BTreeMap, VecDeque};
 use luad_core::{EffectTarget, SemanticInstruction};
 
 use crate::call_frame::invalidation_start;
+use crate::index_set::IndexSet;
 use crate::ControlFlowGraph;
-
-/// A set of `u8` register or upvalue indices.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct IndexSet([u128; 2]);
-
-impl IndexSet {
-    fn range(start: u8, end: u8) -> Self {
-        let mut set = Self::default();
-        for index in start..=end {
-            set.0[usize::from(index >> 7)] |= 1 << (index & 127);
-        }
-        set
-    }
-
-    fn contains(self, index: u8) -> bool {
-        self.0[usize::from(index >> 7)] & (1 << (index & 127)) != 0
-    }
-
-    fn union(self, other: Self) -> Self {
-        Self([self.0[0] | other.0[0], self.0[1] | other.0[1]])
-    }
-}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct WriteSet {
@@ -44,7 +23,7 @@ impl WriteSet {
                 EffectTarget::RegisterRange { start, end } => set.add_registers(*start, *end),
                 EffectTarget::RegisterRangeToTop { start } => set.add_registers(*start, u8::MAX),
                 EffectTarget::Upvalue { index, .. } => {
-                    set.upvalues = set.upvalues.union(IndexSet::range(*index, *index));
+                    set.upvalues.insert(*index);
                 }
                 _ => {}
             }
