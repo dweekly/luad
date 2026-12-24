@@ -87,6 +87,21 @@ is promoted to a supported tier and no interface carries a compatibility promise
   `do local a = 1 end local b = 2 return function() return b end`, it named `a`.
 - luad says so when a Lua 5.3 header leaves out some of its size bytes, as in files from a few
   games. It gave a misleading message about the instruction size.
+- When you give a command one file and it isn't compiled Lua, the error now says if it is
+  empty, looks like text or is LuaJIT bytecode. `export` and `query` say that text files look "like plain text, such
+  as Lua source", where they called all of them Lua source. They no longer say that about some
+  binary files, and now do about text with non-English characters near its start.
+- The guide's recipes for paging through results, checking output against a schema and
+  searching a folder for callers now work as written.
+- In Lua 5.1 functions with more than 256 constants, `callees` names calls such as
+  `os.execute(cmd)`, and `origins` describes arguments such as `{name = "eth0"}`. Lua keeps a
+  field's name in a register there, and luad lost track of it.
+- A local variable of a loop or block that an inner function uses keeps its value in `callees`
+  and `origins`. After `for i = 1, 3 do local run = os.execute; function f() run() end end`,
+  the call in `f` was `mutable-capture`, because the variable's register is used again. In
+  2,500 ordinary scripts, 1,297 more of 128,706 calls have a name.
+- `callees` gives the reason `call-result` for a call of what another call returned, such as
+  `get_logger()("ready")`. It said `overwritten`.
 
 ## 0.6.0 — 2026-12-24
 
