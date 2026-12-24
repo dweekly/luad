@@ -2226,3 +2226,112 @@ fn test_call_frame_table_reconstruction_cannot_restore_stale_aliases() {
     );
     assert!(has_string_literal(&fields[0].value, "fixed"));
 }
+
+/// Source whose two locals are copied into each other until their history reaches the limit.
+fn long_history(rest: &str) -> String {
+    format!(
+        "local x = 1; local y; {} {rest}",
+        "y = x; x = y; ".repeat(1_500)
+    )
+}
+
+#[test]
+fn test_parameter_fields_missing_after_a_limit_are_reported() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = format!("return function(p) {} end", long_history("return p.opts"));
+    let file = dir.path().join("limit.luac");
+    std::fs::write(
+        &file,
+        luad_oracle::compile_source_lua51(&source, true).expect("compile"),
+    )
+    .expect("write chunk");
+    let run = |args: &[&str]| {
+        let output = Command::new(luad_oracle::luad_binary_path())
+            .args(args)
+            .arg(&file)
+            .output()
+            .expect("run luad");
+        assert_eq!(output.status.code(), Some(5), "{args:?}");
+        (
+            String::from_utf8(output.stdout).expect("UTF-8 output"),
+            String::from_utf8(output.stderr).expect("UTF-8 output"),
+        )
+    };
+
+    let (json, _) = run(&["origins", "-f", "json"]);
+    let document: serde_json::Value = serde_json::from_str(&json).expect("origins document");
+    assert_eq!(document["diagnostics"][0]["code"], "ANA-LIMIT-003");
+    assert_eq!(
+        document["data"]["prototypes"][1]["parameter_fields_incomplete"],
+        true
+    );
+    assert!(document["data"]["prototypes"][0]
+        .get("parameter_fields_incomplete")
+        .is_none());
+
+    let (jsonl, _) = run(&["origins", "-f", "jsonl"]);
+    let summary: serde_json::Value =
+        serde_json::from_str(jsonl.lines().last().expect("summary")).expect("summary record");
+    assert_eq!(summary["is_truncated"], true);
+    assert_eq!(summary["diagnostic_count"], 1);
+
+    let (export, _) = run(&["export", "--facts", "origin"]);
+    assert!(export.contains("ANA-LIMIT-003"));
+    let (_, warning) = run(&["origins"]);
+    assert!(
+        warning.contains("parameter field accesses are missing"),
+        "{warning}"
+    );
+}
+
+#[test]
+fn test_calls_past_the_argument_limit_keep_their_number_of_arguments() {
+    let source = format!(
+        "local x = 1; local y; {} {}",
+        "y = x; x = y; ".repeat(500),
+        "f(x); ".repeat(2_500)
+    );
+    let chunk = luad_oracle::compile_and_parse_lua51(&source, true).expect("chunk");
+    let analysis = luad_analysis::analyze_chunk_origins(&chunk);
+    let calls = &analysis.prototypes[0].calls;
+    assert_eq!(calls.len(), 2_500);
+    let mut limited = 0;
+    for call in calls {
+        let CallArgumentWindow::Fixed { arguments } = &call.argument_window else {
+            panic!("PC {} lost its argument count", call.pc);
+        };
+        assert_eq!(arguments.len(), 1);
+        limited += usize::from(matches!(
+            arguments[0].origin.kind,
+            OriginExpressionKind::Unknown {
+                reason: OriginUnknownReason::AnalysisLimit
+            }
+        ));
+    }
+    assert!(limited > 0 && limited < calls.len(), "{limited}");
+}
+
+#[test]
+fn test_a_loop_that_sends_a_buffer_in_pieces_settles() {
+    // Two locals are assigned from each other in the loop. Once both are widened the state
+    // stops changing, and the analysis must stop with it instead of running into its limit.
+    let source = "return function(p, c)\n\
+                    local done, stop = 0, p.size\n\
+                    send(done + 1, stop)\n\
+                    done = stop\n\
+                    while #c - done > p.size do\n\
+                      stop = done + p.size\n\
+                      send(c:sub(done + 1, stop))\n\
+                      done = stop\n\
+                    end\n\
+                    p.buffer = c:sub(done + 1)\n\
+                  end";
+    let chunk = luad_oracle::compile_and_parse_lua51(source, true).expect("chunk");
+    let analysis = luad_analysis::analyze_chunk_origins(&chunk);
+    let function = &analysis.prototypes[1];
+    assert!(!function.parameter_fields_incomplete);
+    assert_eq!(function.parameter_fields.len(), 6);
+    assert!(!serde_json::to_string(&function.calls)
+        .expect("serialize")
+        .contains("analysis-limit"));
+}

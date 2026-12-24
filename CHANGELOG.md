@@ -34,28 +34,38 @@ is promoted to a supported tier and no interface carries a compatibility promise
   profile luad reads that stores 8-byte floating-point numbers, including TP-Link Archer
   files with renumbered opcodes. Before anything is written, instructions, constants and debug data are
   compared with the original, and the copy is checked against stock Lua's loading rules.
-- Small hostile files no longer make luad use gigabytes of memory in any way we know of. The
-  causes were one constant used many times, deep nesting, many tiny blocks, long chains of
-  copies, calls with hundreds of arguments, and many calls to a name with many stores. A 1 MB
-  file that uses one large string 4,000 times peaked at 7.8 GB in 0.5.0 `disasm` and now
-  peaks at 11 MB. A 1 MB file of nested functions went from 2.8 GB to 50 MB in
-  `inspect -f json`. An 80 KB file of 20,000 blocks ran `cfg` out of memory at 4 GB and now
-  peaks at 38 MB.
+- Several kinds of small hostile file no longer make luad use gigabytes of memory: one
+  constant used many times, deep nesting, many tiny blocks, long chains of copies, calls with
+  hundreds of arguments, and many calls to a stored name. A 1 MB file that uses one large
+  string 4,000 times peaked at 7.8 GB in 0.5.0 `disasm` and now peaks at 11 MB. A 1 MB file
+  of nested functions went from 2.8 GB to 50 MB in `inspect -f json`. An 80 KB file of 20,000
+  blocks ran `cfg` out of memory at 4 GB and now peaks at 38 MB. Memory is still a large
+  multiple of the size of some files: a 4 MB file of a million calls takes 1.4 GB in
+  `callees` and `origins`.
 - Lua 5.1 analysis is 5 to 14 times faster on LuCI's 15 KB `luci.util`: `export` takes 28 ms
   instead of 345 ms, and `origins` 16 ms instead of 170 ms. On our largest ordinary file
   `export` went from 5.1 s to 0.17 s. Closures, tables passed to many calls and repeated
   global stores no longer take quadratic time.
-- `callees` and `origins` report `analysis-limit` for a function whose register values would
-  take too much memory, and `origins` for calls past two million argument nodes in one file.
-  The largest use among 3,203 ordinary files is 3.2% of a limit. `callgraph` does the same
-  for calls to names with several stores, once 500,000 stores have been listed for one file.
-  Ordinary files list at most 44.
-- `explain` and `query` on Lua 5.4 and 5.5 `LOADK` show the constant as Lua text, cut to 64
-  bytes, instead of an internal Rust dump of every byte.
+- `callees`, `callgraph` and `origins` have new limits, and report `analysis-limit` past them:
+  4 million register values for one function; and for one file, 2 million evidence IDs for
+  callees, 2 million argument nodes, 20 million steps of looking back for a table's fields,
+  and 500,000 evidence IDs copied from stores of global names. The largest use among 3,282
+  ordinary files is 3.2% of a limit. A call past the argument limit keeps its number of
+  arguments, for up to 500,000 arguments; after that its `argument_window` is `open`.
+- `origins` and `export` exit 5 with `ANA-LIMIT-003` when a limit stopped them from finding
+  every parameter field a function accesses, and `origins` marks the function
+  `parameter_fields_incomplete`.
+- `origins` no longer gives up on some loops that assign two locals from each other. It used to
+  report `analysis-limit` for every call in such a function, for example the one that writes
+  the output buffer in LuCI's `json.lua`.
+- `explain` and `query` on Lua 5.4 `LOADK` show the constant as Lua text, cut to 64 bytes,
+  instead of an internal Rust dump of every byte. The Rust lifter for 5.5 does the same.
 - `cfg` no longer shows a fallthrough edge after an instruction that always sends control
-  elsewhere: Lua 5.1 `FORPREP`, Lua 5.1 `LOADBOOL` with a nonzero C, and Lua 5.4 `TFORPREP`
-  and `LFALSESKIP`. Their one edge is now an `UnconditionalJump`, and dominators change
-  to match. `origins`, `callers` and `export` drop values that only the false edge allowed.
+  elsewhere: Lua 5.1 `FORPREP`, `LOADBOOL` with a nonzero C, and Lua 5.4 `TFORPREP` and
+  `LFALSESKIP`. Their one edge is now an `UnconditionalJump`, and dominators change to match.
+  `origins`, `callers` and `export` drop values that only the false edge allowed. In
+  `explain -f json` these instructions have a new field, `always_transfers: true`.
+- `callees` no longer treats two table keys that are NaN as the same key.
 - `disasm -f json` lists at most 10,000 instruction problems per file in the `diagnostics`
   of its prototypes, then a `CORE-LIMIT-003` entry. Each instruction still carries its own.
 - Rust API: strings, byte strings and paths in the chunk model, disassembly and analysis

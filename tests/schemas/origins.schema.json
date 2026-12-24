@@ -441,6 +441,10 @@
             "$ref": "#/definitions/ParameterFieldFact"
           }
         },
+        "parameter_fields_incomplete": {
+          "description": "True when a limit stopped the search for these accesses, so some may be missing.",
+          "type": "boolean"
+        },
         "proto_id": {
           "$ref": "#/definitions/StableId"
         }

@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-use luad_core::diagnostic::{Diagnostic, DiagnosticCategory};
+use luad_core::diagnostic::{Diagnostic, DiagnosticCategory, Severity};
 use luad_core::model::Prototype;
 use luad_core::{DisassembledInstruction, SemanticInstruction, StableId};
 use luad_dialect_lua51::Lua51RoleMap;
@@ -83,7 +83,31 @@ impl Serialize for ProtoListing<'_> {
 pub struct TreeListing<'a> {
     dialect: &'a str,
     root: Node<'a>,
-    diagnostics: Vec<Diagnostic>,
+    collected: Collected,
+}
+
+/// The instructions' diagnostics: a bounded list, and exact counts.
+#[derive(Default)]
+struct Collected {
+    list: Vec<Diagnostic>,
+    /// Diagnostics that did not fit in `list`.
+    dropped: usize,
+    /// Errors, whether or not they fit.
+    errors: usize,
+}
+
+impl Collected {
+    fn push(&mut self, diagnostic: Diagnostic, instruction: &StableId) {
+        self.errors += usize::from(diagnostic.severity == Severity::Error);
+        if self.list.len() < MAX_COLLECTED_DIAGNOSTICS {
+            self.list.push(diagnostic);
+            return;
+        }
+        if self.dropped == 0 {
+            self.list.push(limit_diagnostic(instruction.clone()));
+        }
+        self.dropped += 1;
+    }
 }
 
 struct Node<'a> {
@@ -97,50 +121,45 @@ struct Node<'a> {
 impl<'a> TreeListing<'a> {
     /// `None` when `dialect` has no structured disassembly.
     pub fn new(dialect: &'a str, proto: &'a Prototype) -> Option<Self> {
-        let mut diagnostics = Vec::new();
-        let root = collect(dialect, proto, &mut diagnostics)?;
+        let mut collected = Collected::default();
+        let root = collect(dialect, proto, &mut collected)?;
         Some(Self {
             dialect,
             root,
-            diagnostics,
+            collected,
         })
     }
 
     pub fn diagnostics(&self) -> &[Diagnostic] {
-        &self.diagnostics
+        &self.collected.list
+    }
+
+    /// How many diagnostics [`Self::diagnostics`] leaves out, besides the one that says so.
+    pub fn dropped_diagnostics(&self) -> usize {
+        self.collected.dropped.saturating_sub(1)
+    }
+
+    pub fn error_count(&self) -> usize {
+        self.collected.errors
     }
 }
 
-fn collect<'a>(
-    dialect: &str,
-    proto: &'a Prototype,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<Node<'a>> {
-    let start = diagnostics.len();
+fn collect<'a>(dialect: &str, proto: &'a Prototype, collected: &mut Collected) -> Option<Node<'a>> {
+    let start = collected.list.len();
     let listing = ProtoListing::new(dialect, proto)?;
-    for pc in 0..proto.instructions.len() {
-        if diagnostics.len() > MAX_COLLECTED_DIAGNOSTICS {
-            break;
-        }
-        let Some(instruction) = listing.instruction(pc) else {
-            continue;
-        };
+    for instruction in listing.instructions() {
         for diagnostic in instruction.diagnostics {
-            if diagnostics.len() < MAX_COLLECTED_DIAGNOSTICS {
-                diagnostics.push(diagnostic);
-            } else if diagnostics.len() == MAX_COLLECTED_DIAGNOSTICS {
-                diagnostics.push(limit_diagnostic(instruction.id.clone()));
-            }
+            collected.push(diagnostic, &instruction.id);
         }
     }
     let children = proto
         .protos
         .iter()
-        .map(|child| collect(dialect, child, diagnostics))
+        .map(|child| collect(dialect, child, collected))
         .collect::<Option<Vec<_>>>()?;
     Some(Node {
         proto,
-        diagnostics: start..diagnostics.len(),
+        diagnostics: start..collected.list.len(),
         children,
     })
 }
@@ -174,7 +193,7 @@ struct NodeRef<'t, 'a> {
 impl Serialize for NodeRef<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let proto = self.node.proto;
-        let diagnostics = &self.tree.diagnostics[self.node.diagnostics.clone()];
+        let diagnostics = &self.tree.diagnostics()[self.node.diagnostics.clone()];
         let listing = ProtoListing::new(self.tree.dialect, proto).ok_or_else(|| {
             serde::ser::Error::custom("no structured disassembly for this dialect")
         })?;

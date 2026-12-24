@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>luad: decompile the Lua in router firmware</title>
-<meta name="description" content="Many routers ship compiled Lua that decompilers refuse to open. luad converts it to standard Lua 5.1 bytecode they can read, and lists the shell commands the code runs.">
+<meta name="description" content="Many routers ship compiled Lua that decompilers refuse to open. luad converts it to standard Lua 5.1 bytecode they can read, and finds calls to functions such as os.execute, with their arguments.">
 <link rel="canonical" href="https://dweekly.github.io/luad/">
 <meta name="theme-color" content="#04122a">
 <meta name="color-scheme" content="dark">
@@ -17,7 +17,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="luad">
 <meta property="og:title" content="luad: decompile the Lua in router firmware">
-<meta property="og:description" content="Many routers ship compiled Lua that decompilers refuse to open. luad converts it to standard Lua 5.1 bytecode they can read, and lists the shell commands the code runs.">
+<meta property="og:description" content="Many routers ship compiled Lua that decompilers refuse to open. luad converts it to standard Lua 5.1 bytecode they can read, and finds calls to functions such as os.execute, with their arguments.">
 <meta property="og:url" content="https://dweekly.github.io/luad/">
 <meta property="og:image" content="https://dweekly.github.io/luad/og.png">
 <meta property="og:image:width" content="1200">
@@ -25,7 +25,7 @@
 <meta property="og:image:alt" content="luad logo: a smiling crescent moon inside a magnifying glass, with the layout string int=4 sizet=4 inst=4 num=8 endian=1 integral_flag=4">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="luad: decompile the Lua in router firmware">
-<meta name="twitter:description" content="Many routers ship compiled Lua that decompilers refuse to open. luad converts it to standard Lua 5.1 bytecode they can read, and lists the shell commands the code runs.">
+<meta name="twitter:description" content="Many routers ship compiled Lua that decompilers refuse to open. luad converts it to standard Lua 5.1 bytecode they can read, and finds calls to functions such as os.execute, with their arguments.">
 <meta name="twitter:image" content="https://dweekly.github.io/luad/og.png">
 <meta name="twitter:creator" content="@dweekly">
 
@@ -48,7 +48,7 @@
   "downloadUrl": "https://github.com/dweekly/luad/releases/tag/v0.5.0",
   "programmingLanguage": "Rust",
   "license": "https://spdx.org/licenses/MIT.html",
-  "description": "Many routers ship compiled Lua that decompilers refuse to open. luad converts it to standard Lua 5.1 bytecode they can read, and lists the shell commands the code runs.",
+  "description": "Many routers ship compiled Lua that decompilers refuse to open. luad converts it to standard Lua 5.1 bytecode they can read, and finds calls to functions such as os.execute, with their arguments.",
   "author": { "@type": "Person", "name": "David E. Weekly", "url": "https://david.weekly.org/" },
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
 }
@@ -150,7 +150,7 @@ example.luac proto:0/0:pc:3 os.execute(param[0])</pre>
 </section>
 
 <section class="shell" id="commands">
-  <h2>See which commands the firmware runs</h2>
+  <h2>Find the shell commands in a firmware</h2>
   <p>
     Point <code>luad calls</code> at an unpacked firmware folder and name the functions you
     care about. It reads the bytecode directly, so you don't need to convert or decompile
@@ -410,8 +410,8 @@ Callers of proto:0/28
     </div>
     <div class="credit">
       <h4><a href="https://github.com/boyatoid/tp-link-lua-decompile">tp-link-lua-decompile</a></h4>
-      <p>Converts TP-Link's files for unluac, as <code>luad convert</code> does. It can also
-      work out an opcode order it hasn't seen before, which luad can't.</p>
+      <p>Converts TP-Link's files for unluac, as <code>luad convert</code> does, and includes the
+      Archer opcode order. It can also work out an opcode order it hasn't seen before, which luad can't.</p>
     </div>
     <div class="credit">
       <h4>Opcode shuffling</h4>
