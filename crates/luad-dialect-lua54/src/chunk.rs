@@ -94,8 +94,12 @@ fn decode_with(reader: &mut SafeReader, prefer_byte_order: bool) -> Result<Chunk
         profile: "lua5.4".to_string(),
         profile_version_or_hash: None,
         validated_layout: Some(format!(
-            "inst={},lua_int={},num={},endian=1{}",
-            header.instruction_size, header.lua_integer_size, header.lua_number_size, check_note
+            "inst={},lua_int={},num={},endian={}{}",
+            header.instruction_size,
+            header.lua_integer_size,
+            header.lua_number_size,
+            reader.byte_order().header_byte(),
+            check_note
         )),
         parse_mode: match reader.mode() {
             luad_core::limits::ParseMode::Strict => "strict".to_string(),
@@ -152,7 +156,6 @@ fn read_constant_text(reader: &mut SafeReader, id: &StableId) -> Result<Vec<u8>,
 }
 
 /// Recursively decode a Lua 5.4 function prototype.
-/// Recursively decode a Lua 5.4 function prototype.
 pub fn decode_proto_lua54(
     reader: &mut SafeReader,
     proto_path: &ProtoPath,
@@ -199,16 +202,14 @@ pub fn decode_proto_lua54(
 
     let mut instructions = Vec::with_capacity(reader.safe_capacity(code_size, 4));
     for pc in 0..code_size {
-        let word_pos = reader.position();
-        let word = reader.read_u32_le()?;
-        let word_bytes = word.to_le_bytes();
+        let word = reader.read_u32()?;
         instructions.push(InstructionWord {
             id: StableId::instruction(proto_path.clone(), pc),
             pc,
             raw_word: word,
             standard_opcode: None,
-            raw_hex: hex::encode(word_bytes),
-            source: SourceLocation::new(word_pos, &word_bytes),
+            raw_hex: hex::encode(word.to_le_bytes()),
+            source: reader.last_read(4)?,
         });
     }
 
@@ -240,14 +241,14 @@ pub fn decode_proto_lua54(
             LUA_VFALSE => ConstantValue::Boolean(false),
             LUA_VTRUE => ConstantValue::Boolean(true),
             LUA_VNUMINT => {
-                let val = reader.read_i64_le()?;
+                let val = reader.read_i64()?;
                 ConstantValue::Integer {
                     val,
                     raw_hex: hex::encode(val.to_le_bytes()),
                 }
             }
             LUA_VNUMFLT => {
-                let val = reader.read_f64_le()?;
+                let val = reader.read_f64()?;
                 ConstantValue::Float {
                     val,
                     raw_hex: hex::encode(val.to_le_bytes()),
@@ -555,6 +556,9 @@ pub fn encode_proto_lua54(buf: &mut Vec<u8>, proto: &Prototype) {
 }
 
 /// Encode a complete Lua 5.4 binary chunk purely from its AST model fields.
+///
+/// The result always has the little-endian layout of the official compiler, so a chunk read
+/// from another layout doesn't come back byte for byte.
 #[must_use]
 pub fn encode_chunk_lua54(chunk: &Chunk) -> Vec<u8> {
     let mut buf = Vec::with_capacity(chunk.byte_length);

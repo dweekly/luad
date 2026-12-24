@@ -77,7 +77,7 @@ pub enum ConstantValue {
         #[serde(with = "crate::scalar::json_float")]
         #[schemars(schema_with = "crate::scalar::json_float::schema")]
         val: f64,
-        /// Exact encoded float bytes (4 or 8), in the declared layout's byte order.
+        /// Exact encoded float bytes (4 or 8), least significant first.
         raw_hex: String,
         /// Special float classifications.
         is_nan: bool,
@@ -226,6 +226,27 @@ pub struct Prototype {
 }
 
 impl Prototype {
+    /// Describe a variable that `child` captures from this function although it doesn't
+    /// exist here.
+    ///
+    /// Only for Lua 5.2 and later, where a child lists its captures itself.
+    #[must_use]
+    pub fn missing_capture(&self, child: &Prototype) -> Option<String> {
+        child.upvalues.iter().find_map(|upvalue| {
+            let (kind, count) = if upvalue.instack != 0 {
+                ("register", usize::from(self.maxstacksize))
+            } else {
+                ("upvalue", self.upvalues.len())
+            };
+            (usize::from(upvalue.idx) >= count).then(|| {
+                format!(
+                    "The child function captures {kind} {}, but its parent has {count}",
+                    upvalue.idx
+                )
+            })
+        })
+    }
+
     /// Reconstruct the source line number for a specific instruction PC.
     #[must_use]
     pub fn get_line_for_pc(&self, pc: usize) -> usize {

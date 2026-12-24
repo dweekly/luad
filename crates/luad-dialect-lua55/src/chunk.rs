@@ -87,7 +87,10 @@ pub fn decode_chunk_lua55(reader: &mut SafeReader) -> Result<Chunk, Diagnostic> 
         patch_or_oracle_version: Some("5.5.1".to_string()),
         profile: "lua5.5".to_string(),
         profile_version_or_hash: None,
-        validated_layout: Some("int=4,inst=4,lua_int=8,num=8,endian=1".to_string()),
+        validated_layout: Some(format!(
+            "int=4,inst=4,lua_int=8,num=8,endian={}",
+            reader.byte_order().header_byte()
+        )),
         parse_mode: match reader.mode() {
             luad_core::limits::ParseMode::Strict => "strict".to_string(),
             luad_core::limits::ParseMode::Permissive => "permissive".to_string(),
@@ -196,7 +199,7 @@ fn load_proto_55(
     let mut instructions = Vec::with_capacity(reader.safe_capacity(code_len, 4));
     for pc in 0..code_len {
         let inst_cursor = reader.cursor_offset();
-        let raw_word = reader.read_u32_le()?;
+        let raw_word = reader.read_u32()?;
         let raw_hex = hex::encode(raw_word.to_le_bytes());
         let source = reader.source_since(inst_cursor)?;
         instructions.push(InstructionWord {
@@ -234,7 +237,7 @@ fn load_proto_55(
             1 => ConstantValue::Boolean(false),
             17 => ConstantValue::Boolean(true),
             19 => {
-                let f_val = reader.read_f64_le()?;
+                let f_val = reader.read_f64()?;
                 ConstantValue::Float {
                     val: f_val,
                     raw_hex: hex::encode(f_val.to_le_bytes()),
@@ -264,7 +267,17 @@ fn load_proto_55(
                             ConstantValue::LongString(s)
                         }
                     }
-                    None => ConstantValue::Nil,
+                    None => {
+                        let diag = Diagnostic::error(
+                            "L55-CONST-004",
+                            DiagnosticCategory::Parse,
+                            StableId::constant(path.clone(), idx),
+                            "String constant has no value",
+                        )
+                        .with_source(SourceLocation::new(const_pos, &[tag]));
+                        reader.record_diagnostic(diag.clone())?;
+                        return Err(diag);
+                    }
                 }
             }
             other => {
@@ -360,8 +373,8 @@ fn load_proto_55(
         reader.align_to(4)?;
         for _ in 0..abs_len {
             let abs_cursor = reader.cursor_offset();
-            let pc = reader.read_i32_le()? as usize;
-            let line = reader.read_i32_le()? as usize;
+            let pc = reader.read_i32()? as usize;
+            let line = reader.read_i32()? as usize;
             let source = reader.source_since(abs_cursor)?;
             abs_line_info.push(AbsLineInfo { pc, line, source });
         }

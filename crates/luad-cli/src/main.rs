@@ -1410,10 +1410,13 @@ fn handle_analysis_validation_failure(
     prefix: &str,
     diags: &[luad_core::diagnostic::Diagnostic],
 ) -> ExitCode {
-    eprintln!(
-        "{}: Analysis refused: {prefix} failed validation checks",
-        "error".red()
-    );
+    // Analysis reports an unsupported Lua version only for a file that validates.
+    let reason = if diags.iter().any(|d| d.code == "ANA-PRECOND-001") {
+        "uses a Lua version that this command doesn't support"
+    } else {
+        "failed validation checks"
+    };
+    eprintln!("{}: Analysis refused: {prefix} {reason}", "error".red());
     let mut is_unsupported_format = false;
     let mut is_limit_exceeded = false;
     for d in diags {

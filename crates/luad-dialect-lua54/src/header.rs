@@ -215,7 +215,8 @@ pub(crate) fn parse_header_with(
 /// Read `LUAC_INT` and `LUAC_NUM`.
 fn parse_check_values(reader: &mut SafeReader) -> Result<(i64, f64), Diagnostic> {
     // LUAC_INT test integer (8 bytes, expected 0x5678)
-    let luac_int = reader.read_i64_le()?;
+    reader.detect_big_endian(&LUAC_INT_54.to_be_bytes());
+    let luac_int = reader.read_i64()?;
     if luac_int != LUAC_INT_54 {
         let diag = Diagnostic::error(
             "L54-HEADER-008",
@@ -223,16 +224,13 @@ fn parse_check_values(reader: &mut SafeReader) -> Result<(i64, f64), Diagnostic>
             StableId::Chunk,
             format!("Invalid LUAC_INT test integer: expected 0x5678, found 0x{luac_int:x}"),
         )
-        .with_source(SourceLocation::new(
-            reader.position() - 8,
-            &luac_int.to_le_bytes(),
-        ));
+        .with_source(reader.last_read(8)?);
         reader.record_diagnostic(diag.clone())?;
         return Err(diag);
     }
 
     // LUAC_NUM test float (8 bytes, expected 370.5)
-    let luac_num = reader.read_f64_le()?;
+    let luac_num = reader.read_f64()?;
     if luac_num != LUAC_NUM_54 {
         let diag = Diagnostic::error(
             "L54-HEADER-009",
@@ -240,10 +238,7 @@ fn parse_check_values(reader: &mut SafeReader) -> Result<(i64, f64), Diagnostic>
             StableId::Chunk,
             format!("Invalid LUAC_NUM test float: expected 370.5, found {luac_num}"),
         )
-        .with_source(SourceLocation::new(
-            reader.position() - 8,
-            &luac_num.to_le_bytes(),
-        ));
+        .with_source(reader.last_read(8)?);
         reader.record_diagnostic(diag.clone())?;
         return Err(diag);
     }

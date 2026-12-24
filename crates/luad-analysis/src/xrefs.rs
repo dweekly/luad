@@ -1,5 +1,7 @@
 //! Cross-reference indexing for registers, constants, upvalues, sub-prototypes, and jump targets.
 
+use std::collections::BTreeSet;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +65,84 @@ pub struct XrefIndex {
     pub entries: Vec<XrefEntry>,
 }
 
+/// A `CLOSURE` whose captures are being linked.
+struct NewClosure {
+    pc: usize,
+    /// The first PC past the closure and its captures.
+    after: usize,
+    /// The register that receives it.
+    register: Option<u8>,
+}
+
+/// The active local variables of a function, for program counters asked in rising order.
+struct ActiveLocals<'a> {
+    proto: &'a Prototype,
+    /// Variables by the first PC inside their scope.
+    starts: Vec<(usize, usize)>,
+    /// Variables by the first PC past their scope.
+    ends: Vec<(usize, usize)>,
+    started: usize,
+    ended: usize,
+    active: BTreeSet<usize>,
+}
+
+impl<'a> ActiveLocals<'a> {
+    fn new(proto: &'a Prototype) -> Self {
+        // Damaged debug data can end a scope before its start.
+        let variables = proto.loc_vars.iter().enumerate();
+        let variables = variables.filter(|(_, variable)| variable.startpc <= variable.endpc);
+        let (mut starts, mut ends): (Vec<_>, Vec<_>) = variables
+            .map(|(index, variable)| ((variable.startpc, index), (variable.endpc, index)))
+            .unzip();
+        starts.sort_unstable();
+        ends.sort_unstable();
+        Self {
+            proto,
+            starts,
+            ends,
+            started: 0,
+            ended: 0,
+            active: BTreeSet::new(),
+        }
+    }
+
+    /// The variable that a closure captures from `register`, if the debug data has it.
+    ///
+    /// Registers hold the active variables in order, as `luaF_getlocalname` counts them. A
+    /// stripped function has no variables to name, so there the register's number stands in for
+    /// one.
+    fn captured(&mut self, register: u8, closure: &NewClosure) -> Option<StableId> {
+        let local = |index| StableId::local(self.proto.path.clone(), index);
+        let position = usize::from(register);
+        if self.proto.loc_vars.is_empty() {
+            return Some(local(position));
+        }
+        let pc = closure.pc;
+        while let Some((_, index)) = self.starts.get(self.started).filter(|(at, _)| *at <= pc) {
+            if self.proto.loc_vars[*index].endpc > pc {
+                self.active.insert(*index);
+            }
+            self.started += 1;
+        }
+        while let Some((_, index)) = self.ends.get(self.ended).filter(|(at, _)| *at <= pc) {
+            self.active.remove(index);
+            self.ended += 1;
+        }
+        if let Some(index) = self.active.iter().nth(position) {
+            return Some(local(*index));
+        }
+        // `local function f` captures `f` for its own calls, but the debug data starts `f` only
+        // after the closure is made. Its scope can be empty if nothing follows in its block.
+        if closure.register != Some(register) || position != self.active.len() {
+            return None;
+        }
+        let after = closure.after;
+        let next = self.starts.partition_point(|(at, _)| *at < after);
+        let (_, itself) = self.starts.get(next).filter(|(at, _)| *at == after)?;
+        Some(local(*itself))
+    }
+}
+
 impl XrefIndex {
     /// Build a complete cross-reference index from a parsed chunk.
     ///
@@ -102,6 +182,7 @@ impl XrefIndex {
     fn index_proto(&mut self, dialect: &str, proto: &Prototype) {
         let lifted = crate::lift_proto_for_dialect(dialect, proto);
 
+        let mut locals = ActiveLocals::new(proto);
         for sem in &lifted {
             let src_id = sem.id.clone();
 
@@ -151,7 +232,18 @@ impl XrefIndex {
                         });
 
                         if let Some(child_proto) = proto.protos.get(*child_idx) {
-                            if luad_dialect_lua51::is_lua51_profile(dialect) {
+                            let is_lua51 = luad_dialect_lua51::is_lua51_profile(dialect);
+                            // Lua 5.1 lists the captures after the CLOSURE.
+                            let descriptors = usize::from(is_lua51) * child_proto.upvalues.len();
+                            let closure = NewClosure {
+                                pc: sem.pc,
+                                after: sem.pc + 1 + descriptors,
+                                register: sem.writes.iter().find_map(|write| match write {
+                                    EffectTarget::Register { index } => Some(*index),
+                                    _ => None,
+                                }),
+                            };
+                            if is_lua51 {
                                 for upval_idx in 0..child_proto.upvalues.len() {
                                     let child_upval_id =
                                         StableId::upvalue(child_proto.path.clone(), upval_idx);
@@ -171,10 +263,7 @@ impl XrefIndex {
                                         if let Some(parent_id) =
                                             descriptor.reads.first().and_then(|read| match read {
                                                 EffectTarget::Register { index } => {
-                                                    Some(StableId::local(
-                                                        proto.path.clone(),
-                                                        *index as usize,
-                                                    ))
+                                                    locals.captured(*index, &closure)
                                                 }
                                                 EffectTarget::Upvalue { index, .. } => {
                                                     Some(StableId::upvalue(
@@ -212,14 +301,16 @@ impl XrefIndex {
                                 for (upval_idx, u) in child_proto.upvalues.iter().enumerate() {
                                     let child_upval_id =
                                         StableId::upvalue(child_proto.path.clone(), upval_idx);
-                                    if u.instack == 1 {
-                                        let parent_loc_id =
-                                            StableId::local(proto.path.clone(), u.idx as usize);
-                                        self.entries.push(XrefEntry {
-                                            source: parent_loc_id,
-                                            target: child_upval_id.clone(),
-                                            relation: XrefRelation::Binds,
-                                        });
+                                    if u.instack != 0 {
+                                        if let Some(parent_loc_id) =
+                                            locals.captured(u.idx, &closure)
+                                        {
+                                            self.entries.push(XrefEntry {
+                                                source: parent_loc_id,
+                                                target: child_upval_id.clone(),
+                                                relation: XrefRelation::Binds,
+                                            });
+                                        }
                                     } else {
                                         let parent_upval_id =
                                             StableId::upvalue(proto.path.clone(), u.idx as usize);

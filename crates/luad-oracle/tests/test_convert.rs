@@ -185,6 +185,36 @@ fn a_vendor_build_converts_to_exactly_what_luac_writes() {
     );
 }
 
+/// The fixtures come from `luac` on s390x, a big-endian machine.
+#[test]
+fn a_big_endian_file_converts_to_exactly_what_luac_writes_here() {
+    let root = luad_oracle::find_workspace_root();
+    let luac = require_luac51();
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["closures", "numerics"] {
+        let here = dir.path().join(format!("{name}.here"));
+        let copy = dir.path().join(format!("{name}.copy"));
+        let status = Command::new(&luac)
+            .current_dir(&root)
+            .arg("-o")
+            .arg(&here)
+            .arg(format!("tests/fixtures/{name}.lua"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let fixture = root.join(format!(
+            "tests/fixtures/precompiled/lua51_big_endian/{name}.luac"
+        ));
+        let output = convert(&fixture, &copy, &[]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            std::fs::read(&copy).unwrap(),
+            std::fs::read(&here).unwrap(),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn a_real_openwrt_build_becomes_listable_by_stock_luac() {
     let root = luad_oracle::find_workspace_root();

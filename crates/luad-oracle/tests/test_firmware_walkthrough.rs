@@ -97,7 +97,7 @@ fn test_firmware_walkthrough_phase1_inventory_batch_export() {
         fdir.join("system_service.luac"),
         fdir.join("network_setup.lua"),
         fdir.join("corrupted_module.luac"),
-        fdir.join("mips_be_legacy.luac"),
+        fdir.join("unusual_int_size.luac"),
     ];
 
     // 1. Default batch export on mixed firmware tree: exits 0 because at least 1 succeeded
@@ -179,7 +179,7 @@ fn test_firmware_walkthrough_phase1_inventory_batch_export() {
     assert_eq!(file_ends["system_service.luac"]["status"], "succeeded");
     assert_eq!(file_ends["network_setup.lua"]["status"], "skipped");
     assert_eq!(file_ends["corrupted_module.luac"]["status"], "skipped");
-    assert_eq!(file_ends["mips_be_legacy.luac"]["status"], "skipped");
+    assert_eq!(file_ends["unusual_int_size.luac"]["status"], "skipped");
 
     // 2. Strict batch export on mixed firmware tree: exits 1 because inputs were skipped
     let mut strict_cmd = Command::new(&luad);
@@ -308,29 +308,29 @@ fn test_firmware_walkthrough_phase2_inspection_and_layout() {
         "stderr must identify failure offset 10: {stderr}"
     );
 
-    // 5. mips_be_legacy.luac: Big-endian unsupported layout -> must exit 4 (UnsupportedFormat) with offset 6
+    // 5. unusual_int_size.luac: 8-byte int, an unsupported layout -> must exit 4 (UnsupportedFormat) with offset 7
     let output = Command::new(&luad)
         .args([
             "inspect",
-            fdir.join("mips_be_legacy.luac").to_str().unwrap(),
+            fdir.join("unusual_int_size.luac").to_str().unwrap(),
             "--format",
             "json",
         ])
         .output()
-        .expect("inspect mips_be_legacy.luac");
+        .expect("inspect unusual_int_size.luac");
     assert_eq!(
         output.status.code(),
         Some(4),
-        "mips_be_legacy.luac must exit 4 (UnsupportedFormat)"
+        "unusual_int_size.luac must exit 4 (UnsupportedFormat)"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("offset 6"),
-        "stderr must identify failure offset 6: {stderr}"
+        stderr.contains("offset 7"),
+        "stderr must identify failure offset 7: {stderr}"
     );
     assert!(
-        stderr.contains("endianness"),
-        "stderr must mention endianness rejection: {stderr}"
+        stderr.contains("sizeof(int)"),
+        "stderr must name the refused size: {stderr}"
     );
 }
 
@@ -591,7 +591,7 @@ fn test_firmware_walkthrough_negative_controls() {
         fdir.join("network_setup.lua"),
         fdir.join("system_service.luac"),
         fdir.join("corrupted_module.luac"),
-        fdir.join("mips_be_legacy.luac"),
+        fdir.join("unusual_int_size.luac"),
     ];
 
     let mut export_cmd = Command::new(&luad);
