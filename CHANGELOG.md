@@ -36,6 +36,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
   and `export` when it starts at a parameter. The rest of the chain was left out silently.
 - `require` of a name longer than 1,024 bytes, counted with its escapes, no longer gives its
   module a name; functions called from it are reported as `path-limit`.
+- `export --link-convention` no longer writes ever longer evidence when many calls link to a name
+  that is defined many times. Past 500,000 copied IDs for one calling file, a link keeps its
+  status and target, cites only the calling site and has `evidence_incomplete: true`.
 - `disasm` on Lua 5.4 files with line numbers is faster: 0.9 s on a 3.8 MB file, where 0.6.0
   took 4.6 s.
 - Comments in Lua 5.4 `disasm` cut upvalue names over 64 bytes and give the length, as they

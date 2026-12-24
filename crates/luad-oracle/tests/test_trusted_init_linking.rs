@@ -267,3 +267,36 @@ fn test_trusted_init_convention_is_listed_and_parsed() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("luci-module-trusted-init"));
 }
+
+#[test]
+fn test_links_stay_certain_when_their_evidence_is_too_much_to_repeat() {
+    // Every call would cite every store that makes `exec` uncertain.
+    let provider = |stores| {
+        let stores = " exec = 1".repeat(stores);
+        format!("local u = require 'luci.util'; module('luci.sys'){stores}")
+    };
+    let links = |stores, calls| {
+        analyze_corpus_links(
+            &[
+                compiled("provider.luac", &provider(stores)),
+                compiled("caller.luac", &format!("{CALLER} ").repeat(calls)),
+            ],
+            LinkConvention::LuciModuleTrustedInit,
+        )
+        .into_iter()
+        .filter(|link| link.caller_path == "caller.luac")
+        .collect::<Vec<_>>()
+    };
+    let few = links(20, 20);
+    assert!(few.iter().all(|link| !link.evidence_incomplete));
+    assert!(few.iter().all(|link| link.evidence.len() > 20));
+
+    let many = links(2_000, 2_000);
+    assert_eq!(many.len(), 2_000);
+    assert!(many.iter().all(|link| link.status == LinkStatus::Dynamic));
+    assert!(many.iter().all(|link| !link.evidence.is_empty()));
+    let cut = many.iter().filter(|link| link.evidence_incomplete).count();
+    assert!((1..2_000).contains(&cut), "{cut}");
+    let kept: usize = many.iter().map(|link| link.evidence.len()).sum();
+    assert!(kept < 600_000, "{kept}");
+}
