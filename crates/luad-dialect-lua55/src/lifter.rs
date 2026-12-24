@@ -6,6 +6,7 @@ use luad_core::id::StableId;
 use luad_core::ir::{EffectTarget, ImplicitEffect, SemanticInstruction, TypedOperand};
 use luad_core::model::{ConstantValue, Prototype};
 use luad_core::provenance::Confidence;
+use luad_core::scalar::render_constant;
 
 use crate::opcodes::{Opcode55, RawInstruction55};
 
@@ -136,7 +137,11 @@ fn lift_instruction_55(
             });
             reads.push(EffectTarget::Constant { index: k_idx });
             writes.push(EffectTarget::Register { index: raw.a });
-            explanation = format!("Load constant K[{k_idx}] ({k_val:?}) into R({})", raw.a);
+            explanation = format!(
+                "Load constant K[{k_idx}] ({}) into R({})",
+                render_constant(&k_val),
+                raw.a
+            );
         }
         Opcode55::Loadkx => {
             citations.push("lua-5.5.1:src/lvm.c:1142".to_string());

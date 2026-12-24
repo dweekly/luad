@@ -286,14 +286,14 @@ interpreted correctly or that every vendor layout works. The
 something is exploitable, or keep notes between runs. Other tools do those jobs, and
 [the roadmap](ROADMAP.md) suggests which.
 
-Memory use follows the size of the file, not how often the file refers to itself. In a
-test, a 1 MB file built to use one large string 4,000 times peaked at about 15 MB in every
-command, where 0.5.0 needed almost 8 GB. The multiple can still be large: a file that is
-nearly all code takes roughly 40 times its size, and analysis commands up to about 100
-times. Text and JSON output can be far larger than the input, because each
-instruction repeats the constant it uses, and a file built for the purpose can still make
-`origins` and `export` run for minutes. Run luad under time, memory and output limits on
-files you don't trust.
+Commands that only read a file, such as `disasm` and `inspect`, keep memory in line with its
+size: a 4 MB file that holds nothing but a million calls took 180 MB. The commands that follow
+values through Lua 5.1 code can still need far more. In our tests, `callees` and `origins` took
+2 to 2.6 GB on a 400 KB file built from 100,000 tiny blocks, `export` took 2 GB on a 96 KB file
+that stores and calls one name 8,000 times, and some files under 100 KB kept `callees` or
+`origins` busy for more than 40 seconds. Text and JSON output can also be far larger than the
+input, because each instruction repeats the constant it uses. Run luad under time, memory and
+output limits on files you don't trust.
 
 "Valid" from `luad validate` means the file fits the selected format and passes the
 listed checks. It doesn't mean the chunk is safe to run, or tell you who made it.
@@ -360,7 +360,7 @@ delete the document in the same change and update this index.
 | [`docs/PRIOR-ART-AND-CORPORA.md`](docs/PRIOR-ART-AND-CORPORA.md) | Dated executed comparisons and source observations, corpus candidates, provenance, and research leads. | 2026-12-24 | A comparison is executed, a cited project/profile changes, or a candidate corpus is selected; source checks do not refresh older experiments. |
 | [`docs/MACHINE-INTERFACE.md`](docs/MACHINE-INTERFACE.md) | Machine formats, identities, schemas, limits, completion, current analysis caveats, and exit behavior. | 2026-12-24 | Public commands, schemas, known limitations, identities, diagnostics, or completion/exit contracts change. |
 | [`docs/TPLINK-ARCHER-PROFILE.md`](docs/TPLINK-ARCHER-PROFILE.md) | TP-Link Archer opcode order, its published source and hashes, and what the profile changes in output. | 2026-12-24 | The profile changes, TP-Link publishes a different order, or the profile is retired. |
-| [`docs/RELEASING.md`](docs/RELEASING.md) | Release policy, packaging, publication, release posts, and rollback. | 2026-11-23 | Release targets, qualification lifecycle, package platforms, publication or blog procedure, compatibility, signing/checksum policy, ownership, or rollback changes. |
+| [`docs/RELEASING.md`](docs/RELEASING.md) | Release policy, packaging, publication, release posts, and rollback. | 2026-12-24 | Release targets, qualification lifecycle, package platforms, publication or blog procedure, compatibility, signing/checksum policy, ownership, or rollback changes. |
 | [`docs/LUA51-LNUM32-CANDIDATE.md`](docs/LUA51-LNUM32-CANDIDATE.md) | Archived verification and firmware-handoff guide for the immutable, non-promoting Lua 5.1 LNUM32 RC1 artifact. | 2026-08-27 | RC1 evidence is retired, its retained artifacts become unverifiable, or a new LNUM32 candidate guide replaces it. |
 | [`examples/export_reader/README.md`](examples/export_reader/README.md) | Bounded capture and schema/context/completion verification before consuming corpus facts. | 2026-10-23 | Reader behavior, bundle format, dependencies, limits, verified profiles, or commands change. |
 | [`tests/corpus/luci-23.05/NOTICE.md`](tests/corpus/luci-23.05/NOTICE.md) | Provenance, license and per-file SHA-256 of the unmodified LuCI subset used for source-checked caller answers. | 2026-10-23 | A vendored file, the upstream commit or the license changes, or the corpus is retired. |

@@ -2,7 +2,7 @@
 
 Status: release policy and operational checklist.
 
-Fresh as of: 2026-11-23.
+Fresh as of: 2026-12-24.
 
 Revalidate or delete when: the release target matrix, qualification lifecycle, package
 platforms, artifact channel, compatibility policy, signing/checksum policy, release
@@ -24,14 +24,22 @@ version PR merges. Cut stock phrasing such as em-dash asides, bolded list header
 because plain rewrites of technical claims are where meaning drifts.
 
 After a version ships, add a short post in `site/blog/<version>/index.html`
-and link it from the top of `site/blog/index.html`. Write for someone inspecting
-compiled Lua. Name the question they came to answer in the title. Identify the
+and link it from the top of `site/blog/index.html`. Write for someone
+inspecting compiled Lua who has never run luad, and help them solve a problem they have
+today. Don't compare the release with earlier ones; the changelog does that. Say that no
+other tool can do something only after running the other tools on the same files. Name the
+question they came to answer in the title. Identify the
 artifact and whether it shipped as bytecode, came from an application cache, or
 was compiled locally. Show a command, the answer it returned, and what else the
 reader would need to establish behavior. Date later examples as retrospectives
 and check commands against the release they illustrate. Link to the tagged
 release for the full change list. Use its GitHub `publishedAt` in the HTML time element
 and display its calendar date in America/Los_Angeles.
+
+Label AI involvement with the W3C Community Group's
+[`ai-disclosure`](https://github.com/w3c-cg/ai-content-disclosure) markup and a visible
+line under the title. Use `ai-assisted` only if a person read that exact text before it
+was published, and `ai-autonomous` otherwise.
 
 **1.0 remains stopped.** No exact target is promoted, and the public-contract,
 extended-fuzz, security-review, target-qualification, and final-candidate evidence has
