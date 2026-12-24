@@ -1278,6 +1278,20 @@ fn eval_instruction(
     eval_instruction_expr(sem, callee, call_relation, origin, expr)
 }
 
+/// Whether an effect touches R(reg). A range up to the stack top has no recorded end, so it
+/// counts for every register from its start: missing a register would hide a use of it.
+fn covers_register(target: &EffectTarget, reg: u8) -> bool {
+    match target {
+        EffectTarget::Register { index } => *index == reg,
+        EffectTarget::RegisterRange { start, end } => (*start..=*end).contains(&reg),
+        EffectTarget::RegisterRangeToTop { start } => *start <= reg,
+        EffectTarget::Upvalue { .. }
+        | EffectTarget::Constant { .. }
+        | EffectTarget::Prototype { .. }
+        | EffectTarget::JumpTarget { .. } => false,
+    }
+}
+
 fn eval_instruction_expr(
     sem: &SemanticInstruction,
     callee: Option<&CalleeFact>,
@@ -1329,9 +1343,7 @@ fn eval_instruction_expr(
                 }
                 QueryField::EffectWriteRegister => {
                     if let Ok(reg) = value.as_str().parse::<u8>() {
-                        let has = sem.writes.iter().any(
-                            |w| matches!(w, EffectTarget::Register { index: r, .. } if *r == reg),
-                        );
+                        let has = sem.writes.iter().any(|target| covers_register(target, reg));
                         match op {
                             QueryOp::Equals => has,
                             QueryOp::NotEquals => !has,
@@ -1343,9 +1355,7 @@ fn eval_instruction_expr(
                 }
                 QueryField::EffectReadRegister => {
                     if let Ok(reg) = value.as_str().parse::<u8>() {
-                        let has = sem.reads.iter().any(
-                            |r| matches!(r, EffectTarget::Register { index: r, .. } if *r == reg),
-                        );
+                        let has = sem.reads.iter().any(|target| covers_register(target, reg));
                         match op {
                             QueryOp::Equals => has,
                             QueryOp::NotEquals => !has,
