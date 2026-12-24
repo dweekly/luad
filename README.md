@@ -13,14 +13,26 @@
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License: MIT OR Apache-2.0"></a>
 </p>
 
-`luad` reads compiled Lua bytecode and tells you what's in it: the exact format it was
-built for, its instructions, constants and closure bindings, and where each of those
-sits in the original bytes. It's a Rust command-line tool and library, written without
-`unsafe` code, and it handles the nonstandard Lua chunks that turn up in router and other
-embedded firmware.
+Your Lua decompiler won't open a router's files? Run them through `luad` first:
 
-It doesn't decompile. If you want source code back from a router's Lua and your decompiler
-refuses the file, `luad convert` can usually write a standard copy for it to read.
+```console
+$ luad convert sys.luac -o sys-standard.luac
+$ java -jar unluac.jar sys-standard.luac > sys.lua
+```
+
+Many routers run a changed Lua 5.1, so their compiled files don't match the format that
+decompilers expect. `luad` works out which format a file uses and writes a standard copy.
+It reads OpenWrt's format and TP-Link Archer files with renumbered opcodes. See
+[Decompile a router's Lua](#decompile-a-routers-lua).
+
+It can also list every [shell command the code runs](#find-the-commands-a-firmware-runs),
+with its arguments, straight from the bytecode. For your own scripts, it reports each
+file's instructions, constants and calls as JSON, with where each one sits in the original
+bytes.
+
+`luad` is a Rust command-line tool and library, written without `unsafe` code. It doesn't
+decompile, so you still need a decompiler for source code. If your files are ordinary Lua
+5.1, a decompiler reads them without `luad`.
 
 ## Status: 0.5.0, experimental
 
@@ -124,6 +136,8 @@ luad convert chunk.luac -o copy.luac        # a copy that decompilers can read
 luad diagnostics L51-REG-SPAN-001           # look up a diagnostic code
 ```
 
+### Find the commands a firmware runs
+
 `calls` answers "which commands does this firmware run?" without decompiling anything.
 Give it a folder and one or more function names:
 
@@ -151,8 +165,9 @@ Wrote util-standard.luac (lua5.1-lnum32 to lua5.1, 8-byte size_t). Instructions,
 $ java -jar unluac.jar util-standard.luac > util.lua
 ```
 
-We built 13 LuCI files with OpenWrt's compiler to test this. unluac 1.3.0 read none of them
-directly and all 13 after conversion. `convert` only works on Lua 5.1, and only on formats
+We tried this on 757 Lua files from four TP-Link Archer models and 54 from two Netgear Orbi
+models. unluac 1.3.0 opened none of them as shipped, and produced source for all of them
+after conversion. How good that source is depends on the decompiler. `convert` only works on Lua 5.1, and only on formats
 luad reads itself. The [comparison](docs/PRIOR-ART-AND-CORPORA.md#decompiling-openwrt-lua-2026-12-24)
 has the details.
 

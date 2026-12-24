@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>luad: read compiled Lua bytecode from firmware</title>
-<meta name="description" content="luad is a Rust command-line tool for reading compiled Lua bytecode, including the nonstandard layouts found in router firmware. It reports the exact layout each file declares and where in the file each fact came from.">
+<title>luad: decompile the Lua in router firmware</title>
+<meta name="description" content="Many routers ship compiled Lua that decompilers refuse to open. luad converts it to standard Lua 5.1 bytecode they can read, and lists the shell commands the code runs.">
 <link rel="canonical" href="https://dweekly.github.io/luad/">
 <meta name="theme-color" content="#04122a">
 <meta name="color-scheme" content="dark">
@@ -16,16 +16,16 @@
 
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="luad">
-<meta property="og:title" content="luad: read compiled Lua bytecode from firmware">
-<meta property="og:description" content="A Rust command-line tool for reading compiled Lua bytecode, including the nonstandard layouts found in router firmware.">
+<meta property="og:title" content="luad: decompile the Lua in router firmware">
+<meta property="og:description" content="Many routers ship compiled Lua that decompilers refuse to open. luad converts it to standard Lua 5.1 bytecode they can read, and lists the shell commands the code runs.">
 <meta property="og:url" content="https://dweekly.github.io/luad/">
 <meta property="og:image" content="https://dweekly.github.io/luad/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="luad logo: a smiling crescent moon inside a magnifying glass, with the layout string int=4 sizet=4 inst=4 num=8 endian=1 integral_flag=4">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="luad: read compiled Lua bytecode from firmware">
-<meta name="twitter:description" content="A Rust command-line tool for reading compiled Lua bytecode, including the nonstandard layouts found in router firmware.">
+<meta name="twitter:title" content="luad: decompile the Lua in router firmware">
+<meta name="twitter:description" content="Many routers ship compiled Lua that decompilers refuse to open. luad converts it to standard Lua 5.1 bytecode they can read, and lists the shell commands the code runs.">
 <meta name="twitter:image" content="https://dweekly.github.io/luad/og.png">
 <meta name="twitter:creator" content="@dweekly">
 
@@ -48,7 +48,7 @@
   "downloadUrl": "https://github.com/dweekly/luad/releases/tag/v0.5.0",
   "programmingLanguage": "Rust",
   "license": "https://spdx.org/licenses/MIT.html",
-  "description": "A Rust command-line tool and library for reading compiled Lua bytecode, including the nonstandard layouts found in router firmware. It reports the exact layout each file declares and where in the file each fact came from.",
+  "description": "Many routers ship compiled Lua that decompilers refuse to open. luad converts it to standard Lua 5.1 bytecode they can read, and lists the shell commands the code runs.",
   "author": { "@type": "Person", "name": "David E. Weekly", "url": "https://david.weekly.org/" },
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
 }
@@ -65,9 +65,10 @@
     <span class="tag-ver">v0.5.0 · experimental</span>
   </div>
   <nav aria-label="Primary">
-    <a href="#problem">The problem</a>
-    <a href="#use">Use</a>
-    <a href="#callers">Callers</a>
+    <a href="#decompile">Decompile</a>
+    <a href="#commands">Find commands</a>
+    <a href="#problem">Why files won't open</a>
+    <a href="#more">More uses</a>
     <a href="#install">Install</a>
     <a href="#limits">Limitations</a>
     <a href="blog/">Release blog</a>
@@ -78,20 +79,80 @@
 <main id="main">
 
 <section class="shell hero">
-  <p class="kicker rise">A Lua bytecode reader for firmware</p>
+  <p class="kicker rise">For anyone reading router firmware</p>
   <div class="lockup rise">
     <img src="logo.png" alt="luad logo: a smiling crescent moon inside a magnifying glass" width="512" height="512">
     <h1 class="wordmark">luad<span class="dot">.</span></h1>
   </div>
   <p class="lede rise">
-    Pull apart a router's firmware and you'll find compiled Lua chunks the official
-    tools refuse to open. <span class="quiet">luad reads them and tells you which layout
-    each one declares, so you can pick a decompiler that handles it.</span>
+    Your Lua decompiler won't open that router's files? Run them through luad first.
+    <span class="quiet">It rewrites the vendor's bytecode as standard Lua 5.1, so the
+    decompiler you already use can read it.</span>
   </p>
   <div class="cta rise">
     <a class="btn btn-primary" href="https://github.com/dweekly/luad/releases/tag/v0.5.0">Download v0.5.0</a>
     <a class="btn" href="https://github.com/dweekly/luad">Source on GitHub</a>
   </div>
+</section>
+
+<section class="shell" id="decompile">
+  <h2>Decompile Lua your tools refuse</h2>
+  <p>
+    <code>sys.luac</code> is LuCI's system library, built with OpenWrt's own compiler, the
+    way a router ships it. The <a href="https://sourceforge.net/projects/unluac/">unluac</a>
+    decompiler stops at the header:
+  </p>
+<pre><span class="c">$</span> java -jar unluac.jar sys.luac
+<span class="e">The input chunk reports an invalid code for lua number integrality: 4</span></pre>
+  <p>Convert the file, then decompile the copy:</p>
+<pre><span class="c">$</span> luad convert sys.luac -o sys-standard.luac
+Wrote sys-standard.luac (lua5.1-lnum32 to lua5.1, 8-byte size_t). Instructions,
+constants and debug data match the original.
+<span class="c">$</span> java -jar unluac.jar sys-standard.luac &gt; sys.lua
+<span class="c">$</span> sed -n 82,85p sys.lua
+function L17_1()
+  local L0_2, L1_2
+  return L1_1.execute("reboot &gt;/dev/null 2&gt;&amp;1")
+end</pre>
+  <p>
+    The local names look like <code>L17_1</code> because this file was stripped, and the real
+    names aren't in it. The code and strings are.
+  </p>
+  <p>
+    TP-Link's Archer routers go further and renumber Lua's opcodes. luad recognizes that
+    from the file and converts it with the same command. We tried 757 Lua files from four
+    Archer models and 54 from two Netgear Orbi models. unluac opened none of them as
+    shipped, and produced source for all of them after conversion.
+  </p>
+  <p class="dim">
+    <code>convert</code> works on Lua 5.1, in the formats <a href="#limits">luad reads</a>.
+    It compares the copy with the original before writing anything. How good the source is
+    depends on the decompiler, and stripped files are harder for all of them.
+  </p>
+</section>
+
+<section class="shell" id="commands">
+  <h2>See which commands the firmware runs</h2>
+  <p>
+    Point <code>luad calls</code> at an unpacked firmware folder and name the functions you
+    care about. It reads the bytecode directly, so you don't need to convert or decompile
+    first:
+  </p>
+<pre><span class="c">$</span> luad calls rootfs/ --to os.execute --to io.popen --to exec
+…/controller/lxc.luac proto:0/4:pc:61 luci.util.exec("df /tmp | awk '{if(NR==2)print $4}'")
+…/controller/nft-qos.luac proto:0/1:pc:13 io.popen("nft list chain inet nft-qos-monitor " .. param[1] .. " 2&gt;/dev/null")
+…/luasrc/sys.luac proto:0/3:pc:3 os.execute("reboot &gt;/dev/null 2&gt;&amp;1")
+<span class="c">…</span></pre>
+  <p>
+    Each line has the file, the instruction and the arguments. The second one builds its
+    command from <code>param[1]</code>, the second parameter of the function it's in, so
+    that's a place to ask who controls the value.
+  </p>
+  <p class="dim">
+    Some calls go through a function luad can't name. It counts those at the end, and
+    <code>--unnamed</code> lists them. The arguments describe the bytecode and aren't
+    recovered source. Works on Lua 5.1.
+  </p>
 </section>
 
 <div class="shell">
@@ -150,42 +211,17 @@
 </div>
 
 <section class="shell" id="problem">
-  <h2>Lua 5.1 isn't one file format</h2>
+  <h2>Why the files won't open</h2>
   <p>
-    The header of a compiled Lua chunk records the sizes of a few C types and the byte
-    order of <em>the Lua build that wrote it</em>. Those are the real sizes from that
-    build, not something the version number implies.
+    Lua 5.1 isn't one file format. A compiled chunk's header records the sizes of a few C
+    types in <em>the Lua build that wrote it</em>, and Lua only loads chunks whose header
+    matches its own. Routers often run a changed Lua. OpenWrt adds
+    <a href="https://github.com/openwrt/openwrt/blob/master/package/utils/lua/patches/010-lua-5.1.3-lnum-full-260308.patch">a patch</a>
+    with a native integer type and a new kind of constant, and
+    <a href="https://github.com/openwrt/openwrt/tree/main/package/utils/lua/patches">its compiler</a>
+    writes 32-bit sizes even on a 64-bit machine.
   </p>
-  <p>
-    When Lua loads a chunk, it builds the same twelve header bytes for itself and compares
-    them. So a chunk loads only in a Lua built the same way as the one that wrote it. The
-    header doesn't name a target platform; Lua has no such idea.
-  </p>
-  <p>
-    It's tempting to read the header as describing the machine that compiled the chunk,
-    but that's wrong. OpenWrt carries
-    <a href="https://github.com/openwrt/openwrt/tree/main/package/utils/lua/patches">a patch</a>
-    that makes even the x86-64 build host's <code>luac</code> write the router's layout.
-    The LNUM32 test file in this repo was compiled on a 64-bit machine and declares a
-    4-byte <code>size_t</code>. The
-    <a href="https://github.com/openwrt/openwrt/blob/master/package/utils/lua/patches/010-lua-5.1.3-lnum-full-260308.patch">LNUM patch</a>,
-    Asko Kauppi's integer patch for Lua 5.1, has been in OpenWrt since Lua 5.1.3. It adds
-    a native integer type and reuses the header's last byte for
-    <code>sizeof(lua_Integer)</code>.
-  </p>
-  <p>Stock Lua refuses the file, and Lua 5.1 won't even say which field is wrong:</p>
-<pre><span class="c">$</span> luac5.1 -l -l config.luac
-<span class="e">luac5.1: config.luac: bad header in precompiled chunk</span></pre>
-  <p>
-    That's the right behavior for a runtime, and no help when you're reading someone
-    else's firmware. Before you can ask what the code does, you need to know
-    <strong>what kind of file this is</strong>.
-  </p>
-</section>
-
-<section class="shell" id="use">
-  <h2>What luad tells you</h2>
-  <p>luad answers that first:</p>
+  <p>Ask luad what a file is, and it reads the layout from the header:</p>
 <pre><span class="c">$</span> luad inspect config.luac
 <span class="c">=== Chunk Overview ===</span>
 SHA-256:           8376be37ec3042d3b0a87aa39db7d7396fb54ae390abe346d885e1527d23e353
@@ -195,46 +231,14 @@ Profile:           <span class="k">lua5.1-lnum32</span>
 Selection Mode:    Detected
 Layout:            <span class="p">int=4,sizet=4,inst=4,num=8,endian=1,integral_flag=4</span>
 Verdict:           ValidForParser</pre>
-  <p>
-    The <code>Layout</code> line comes straight from the file's header. luad doesn't
-    guess it or fill in a default. Once you know it, you can read the code:
-  </p>
-<pre><span class="c">$</span> luad disasm config.luac
-<span class="c">; proto:0 (source: @config.lua, lines 0-0, stack: 4)</span>
-<span class="c">; Constants:</span>
-<span class="c">;   k[0] = "print"</span>
-<span class="c">;   k[1] = "Hello, luad!"</span>
-
-   0  <span class="k">GETGLOBAL</span>    R(0) K(0) <span class="c">; "print"</span>
-   1  <span class="k">LOADK</span>        R(1) K(1) <span class="c">; "Hello, luad!"</span>
-   2  <span class="k">CALL</span>         R(0) 2 1</pre>
-
-  <h3>What it's for</h3>
-  <ul>
-    <li>Sort an extracted firmware tree by what each file contains, whatever its name.
-      That catches compiled chunks named <code>.lua</code>, source named
-      <code>.luac</code> and broken files, and every file gets a result.</li>
-    <li>Learn a chunk's exact layout before you decompile it, so you can pick a
-      decompiler that reads it correctly.</li>
-    <li>When a decompiler prints something surprising, check the instruction and the
-      bytes it came from.</li>
-    <li>Feed your own scripts. JSON and JSONL output come with published schemas, stable
-      IDs and a list of diagnostic codes, so you don't have to parse text.</li>
-  </ul>
-  <p class="dim">
-    luad doesn't decompile, extract firmware, or judge whether code is dangerous. The
-    roadmap suggests other tools for those jobs.
-  </p>
 </section>
 
-<section class="shell" id="callers">
-  <h2>Who calls this, and with what?</h2>
+<section class="shell" id="more">
+  <h2>More things you can do</h2>
+  <h3>Find who calls a function</h3>
   <p>
-    In a firmware investigation you usually want to know who calls a function, and with
-    what arguments. <code>luad callers</code> answers that for Lua 5.1, including stripped
-    builds. Here it is on LuCI's <code>luci.sys</code>, compiled without debug
-    information, asking about <code>init_action</code>, the helper that runs
-    <code>/etc/init.d</code> scripts:
+    <code>luad callers</code> works on stripped files too. This asks who calls
+    <code>init_action</code>, the LuCI helper that runs <code>/etc/init.d</code> scripts:
   </p>
 <pre><span class="c">$</span> luad callers sys.luac --proto 0/28
 Callers of proto:0/28
@@ -250,28 +254,25 @@ Callers of proto:0/28
   26 elsewhere, 0 unmapped label, 135 unattributed
 <span class="c">Summary: 7 caller(s); coverage complete; attribution not degraded</span></pre>
   <p>
-    The coverage line puts every other call site in exactly one category, so you can see
-    which ones might still reach the target. An empty list means luad found no caller, not
-    that the function is unreachable. To search other modules, add their files and a
-    <code>--link-convention</code>. JSON output shows where each argument came from.
+    An empty list means luad found no caller, not that the function is unreachable. The
+    coverage lines count the calls it couldn't place. To search across modules, add their
+    files and a <code>--link-convention</code>. The
+    <a href="https://github.com/dweekly/luad/blob/main/docs/MACHINE-INTERFACE.md">interface guide</a>
+    explains the choices.
   </p>
-  <p>
-    There are two conventions. <code>luci-module-setglobal</code> assumes nothing about
-    what a module does while it loads, so it only accepts modules whose top level just
-    defines functions. That rules out 41 of the 55 modules in public LuCI, mostly because
-    they <code>require</code> other modules first. <code>luci-module-trusted-init</code>
-    accepts all 55. It assumes that code run while a module loads doesn't replace or
-    remove any module's functions, and it labels every answer that depends on that
-    assumption with <code>assumptions: ["trusted-init"]</code>. For the LuCI files kept in
-    the repository, tests check each cross-file caller it reports against the source.
-  </p>
+  <h3>Also</h3>
+  <ul>
+    <li>Sort an extracted firmware tree by what each file contains, whatever its name.
+      That catches compiled chunks named <code>.lua</code>, source named
+      <code>.luac</code> and broken files.</li>
+    <li>When a decompiler prints something surprising, use <code>luad disasm</code> to check
+      the instruction and the bytes it came from.</li>
+    <li>Feed your own scripts. JSON and JSONL output come with published schemas and stable
+      IDs, so you don't have to parse text.</li>
+  </ul>
   <p class="dim">
-    Other tools can answer this too. On stock Lua 5.1, the unluac-rs decompiler, or the
-    official <code>luac -l -l</code> plus a script, gets the same answers. luad's advantage
-    is that one binary reads both stock and OpenWrt LNUM32 builds, and its output is
-    structured data. The
-    <a href="https://github.com/dweekly/luad/blob/v0.5.0/docs/PRIOR-ART-AND-CORPORA.md#5b-task-comparison-on-luci-lucisys-2026-10-23">comparison</a>
-    is dated and shows how it was run.
+    luad doesn't decompile, extract firmware, or judge whether code is dangerous. If your
+    files are ordinary Lua 5.1, a decompiler reads them without luad.
   </p>
 </section>
 <section class="shell" id="install">
