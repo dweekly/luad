@@ -524,7 +524,7 @@
           ]
         },
         {
-          "description": "Several known profiles share the header, and only this one passed validation.",
+          "description": "The header leaves the format open, and the rest of the file points to this one.",
           "type": "string",
           "enum": [
             "inferred"

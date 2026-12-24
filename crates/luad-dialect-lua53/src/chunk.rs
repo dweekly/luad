@@ -2,7 +2,9 @@
 
 use sha2::{Digest, Sha256};
 
+use luad_core::check_values::CheckValues;
 use luad_core::diagnostic::{Diagnostic, DiagnosticCategory, Verdict};
+use luad_core::dialect::SelectionMode;
 use luad_core::id::{ProtoPath, StableId};
 use luad_core::model::{
     AbsLineInfo, Chunk, Constant, ConstantValue, InstructionWord, LocalVar, LuaString, Prototype,
@@ -11,21 +13,39 @@ use luad_core::model::{
 use luad_core::provenance::SourceLocation;
 use luad_core::reader::SafeReader;
 
-use crate::header::parse_header_lua53;
+use crate::header::{parse_header_with, CHECK_VALUES_OFFSET};
 use crate::validator::validate_chunk_lua53;
 
 /// Decode an entire Lua 5.3 binary chunk.
 pub fn decode_chunk_lua53(reader: &mut SafeReader) -> Result<Chunk, Diagnostic> {
+    CheckValues::decode_either(reader, CHECK_VALUES_OFFSET, decode_with)
+}
+
+fn decode_with(reader: &mut SafeReader, prefer_byte_order: bool) -> Result<Chunk, Diagnostic> {
     let raw_input = reader.raw_data();
     let sha256 = hex::encode(Sha256::digest(raw_input));
     let byte_length = raw_input.len();
 
-    let header = parse_header_lua53(reader)?;
+    let header = parse_header_with(reader, prefer_byte_order)?;
+    let widths = Widths {
+        size_t: header.sizeof_sizet,
+        integer: header.lua_integer_size,
+        number: header.lua_number_size,
+    };
 
-    // Top-level closure sizeupvalues (usually 1 for _ENV)
-    let _closure_upvals = reader.read_u8()?;
-
-    let main_proto = load_proto_53(reader, &ProtoPath::root(), None, header.sizeof_sizet)?;
+    let closure_upvalues = usize::from(reader.read_u8()?);
+    let main_proto = load_proto_53(reader, &ProtoPath::root(), None, widths)?;
+    if header.luac_int == 0 && !fits_byte_order_header(closure_upvalues, &main_proto) {
+        let diag = Diagnostic::error(
+            "L53-HEADER-010",
+            DiagnosticCategory::Structure,
+            StableId::Chunk,
+            "Damaged header: it has no check values, and what follows is not a main function",
+        )
+        .with_source(header.source);
+        reader.record_diagnostic(diag.clone())?;
+        return Err(diag);
+    }
 
     // Check for trailing unparsed bytes
     let trailing_bytes = if reader.has_remaining() {
@@ -61,20 +81,24 @@ pub fn decode_chunk_lua53(reader: &mut SafeReader) -> Result<Chunk, Diagnostic> 
         Verdict::ValidForParser
     };
 
+    let mut layout = format!(
+        "int=4,sizet={},inst=4,lua_int={},num={},endian=1",
+        header.sizeof_sizet, header.lua_integer_size, header.lua_number_size
+    );
+    if header.luac_int == 0 {
+        layout.push_str(",byte_order_byte=0");
+    }
     let interpretation = luad_core::dialect::ResolvedInterpretation {
         base_dialect: "lua5.3".to_string(),
         patch_or_oracle_version: Some("5.3.6".to_string()),
         profile: "lua5.3".to_string(),
         profile_version_or_hash: None,
-        validated_layout: Some(format!(
-            "int=4,sizet={},inst=4,lua_int=8,num=8,endian=1",
-            header.sizeof_sizet
-        )),
+        validated_layout: Some(layout),
         parse_mode: match reader.mode() {
             luad_core::limits::ParseMode::Strict => "strict".to_string(),
             luad_core::limits::ParseMode::Permissive => "permissive".to_string(),
         },
-        selection_mode: luad_core::dialect::SelectionMode::Detected,
+        selection_mode: SelectionMode::Detected,
         detection_evidence: "Lua 5.3 signature matched (0x1bLua, version 0x53)".to_string(),
     };
 
@@ -95,6 +119,23 @@ pub fn decode_chunk_lua53(reader: &mut SafeReader) -> Result<Chunk, Diagnostic> 
     chunk.diagnostics = d;
 
     Ok(chunk)
+}
+
+/// Byte widths that vary between Lua 5.3 builds.
+#[derive(Clone, Copy)]
+struct Widths {
+    size_t: u8,
+    integer: u8,
+    number: u8,
+}
+
+/// Whether what follows a byte-order byte is a main function as Lua writes it.
+///
+/// Without the check values, this is what tells a vendor's header from a damaged one: the
+/// upvalue count is stored twice, and a file name has no zero bytes.
+fn fits_byte_order_header(closure_upvalues: usize, main: &Prototype) -> bool {
+    let name = main.source_name.as_ref();
+    closure_upvalues == main.upvalues.len() && !name.is_some_and(|n| n.raw_bytes.contains(&0))
 }
 
 fn load_string_53(
@@ -133,8 +174,9 @@ fn load_proto_53(
     reader: &mut SafeReader,
     path: &ProtoPath,
     parent_source: Option<&LuaString>,
-    sizeof_sizet: u8,
+    widths: Widths,
 ) -> Result<Prototype, Diagnostic> {
+    let sizeof_sizet = widths.size_t;
     let start_cursor = reader.cursor_offset();
 
     // 1. Source name
@@ -210,23 +252,8 @@ fn load_proto_53(
                 let b = reader.read_u8()?;
                 ConstantValue::Boolean(b != 0)
             }
-            3 => {
-                let f_val = reader.read_f64_le()?;
-                ConstantValue::Float {
-                    val: f_val,
-                    raw_hex: hex::encode(f_val.to_le_bytes()),
-                    is_nan: f_val.is_nan(),
-                    is_inf: f_val.is_infinite(),
-                }
-            }
-            19 => {
-                let ival = reader.read_i64_le()?;
-                ConstantValue::Integer {
-                    val: ival,
-                    raw_hex: hex::encode(ival.to_le_bytes()),
-                }
-            }
-
+            3 => reader.read_float_constant(widths.number)?,
+            19 => reader.read_integer_constant(widths.integer)?,
             4 => {
                 let s_opt = load_string_53(reader, sizeof_sizet)?;
                 s_opt
@@ -317,12 +344,8 @@ fn load_proto_53(
     for child_idx in 0..sizep {
         let child_path = path.child(child_idx);
         let mut child_guard = reader.enter_proto(child_idx)?;
-        let child_proto = load_proto_53(
-            &mut child_guard,
-            &child_path,
-            source_name.as_ref(),
-            sizeof_sizet,
-        )?;
+        let child_proto =
+            load_proto_53(&mut child_guard, &child_path, source_name.as_ref(), widths)?;
         protos.push(child_proto);
     }
 

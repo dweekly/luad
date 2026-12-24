@@ -1031,7 +1031,7 @@ fn test_fixture_manifest_records_complete_provenance() {
         serde_json::from_str(&content).expect("Valid JSON provenance manifest");
 
     let fixtures = json["fixtures"].as_array().expect("fixtures array");
-    assert_eq!(fixtures.len(), 50, "Must record all 50 fixtures");
+    assert_eq!(fixtures.len(), 53, "Must record all 53 fixtures");
 
     let empty_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -1083,7 +1083,9 @@ fn test_fixture_manifest_records_complete_provenance() {
         let expected_archive_sha = match dialect {
             "lua51" => "2640fc56a795f29d28ef15e13c34a47e223960b0240e8cb0a82d9b0738695333",
             "lua52" => "b9e2e4aad6789b3b63a056d442f7b39f0ecfca3ae0f1fc0ae4e9614401b69f4b",
-            "lua53" => "fc5fd69bb8736323f026672b1b7235da613d7177e72558893a0bdcd320466d60",
+            "lua53" | "lua53_32bit" => {
+                "fc5fd69bb8736323f026672b1b7235da613d7177e72558893a0bdcd320466d60"
+            }
             "lua54" => "4f18ddae154e793e46eeab727c59ef1c0c0c2b744e7b94219710d76f530629ae",
             "lua55" => "1c4b4068d67061f2a2231ad2b5422e77acea1487ea9890f6320af614f4373dce",
             other => panic!("Unknown dialect in fixture manifest: {other}"),
@@ -1100,6 +1102,7 @@ fn test_fixture_manifest_records_complete_provenance() {
             "lua51" => "eb8251b1f15553447f0978e5b783d69667863b7acfd929c9521dad21d13c9239",
             "lua52" => "f9c391541b15f620a50bf07f729e3c72dd63aa5af0bad3722a939673588d6c0b",
             "lua53" => "f78a04d412ca144c8aefe0275f74c5cde4dc83225996a71575be66ce581cfaa1",
+            "lua53_32bit" => "7add827c53141cf44eeef7e7e18fe89966e5df7dcd90fd09635099c4e4b3b806",
             "lua54" => "5a1fb31d912159030a60894276606914f51a186a69aecc1cd92d6619bb2fa80f",
             "lua55" => "2e916949110e641c3aee9922e79d4d4f8e48e0fcfcc42cc5316721bed2cb34e0",
             other => panic!("Unknown dialect in fixture manifest: {other}"),
