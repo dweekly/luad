@@ -227,7 +227,7 @@ file with such a string. In rare cases the bytes also fit the declared width, an
 reports wrong constants. Files compiled on the radio aren't affected.
 
 Big-endian files are read like little-endian ones, and `validated_layout` says `endian=0`
-instead of `endian=1`. Everything but `source` is the same for the two builds of one program:
+instead of `endian=1`. The two builds of one program decode to the same content:
 `raw_word` is the instruction as a number, `disasm` repeats that number in hexadecimal as the
 instruction's `raw_hex`, and every other `raw_hex` of an instruction or constant lists the bytes
 least significant first. A `source` holds the bytes as they are in the file. The one big-endian
