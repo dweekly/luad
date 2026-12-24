@@ -2524,7 +2524,12 @@ fn handle_convert(args: &ConvertArgs, writer: &mut impl io::Write) -> io::Result
         .write(true)
         .create_new(true)
         .open(&args.output)
-        .and_then(|mut file| file.write_all(&copy));
+        .and_then(|mut file| {
+            // Only this run created the file, so a partial copy is safe to take away.
+            file.write_all(&copy).inspect_err(|_| {
+                let _ = std::fs::remove_file(&args.output);
+            })
+        });
     if let Err(error) = written {
         eprintln!(
             "{}: could not write '{}': {error}",

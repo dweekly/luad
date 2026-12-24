@@ -207,3 +207,24 @@ fn nothing_is_written_when_there_is_no_faithful_copy() {
     refuse(&stock, &[], 3);
     assert_eq!(std::fs::read(&output).unwrap(), b"keep");
 }
+
+/// A disk that fills up must not leave half a file that looks like a result.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_write_leaves_no_partial_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.luac");
+    let output = dir.path().join("out.luac");
+    let source = format!("return {{{}}}", "'x',".repeat(20_000));
+    std::fs::write(&input, compile_source_lua51(&source, true).unwrap()).unwrap();
+    // `ulimit -f 1` stops the write partway, and ignoring the signal turns that into an error.
+    let result = Command::new("bash")
+        .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$@\"", "bash"])
+        .arg(luad_binary_path())
+        .arg("convert")
+        .args([&input, &std::path::PathBuf::from("-o"), &output])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(3), "{result:?}");
+    assert!(!output.exists());
+}
