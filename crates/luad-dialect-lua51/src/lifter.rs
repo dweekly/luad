@@ -416,15 +416,24 @@ fn lift_instruction_51(
             // Both operands must have the same type for a metamethod to be called. `__eq` is only
             // for tables and userdata, and the VM orders numbers and strings itself. That leaves
             // nil and booleans, which can have a metatable from `debug.setmetatable`.
-            let may_call = |is_constant: bool, index: usize| {
-                !is_constant
-                    || op != Opcode51::Eq
-                        && matches!(
-                            proto.constants.get(index).map(|constant| &constant.value),
-                            Some(ConstantValue::Nil | ConstantValue::Boolean(_))
-                        )
+            let constant = |is_constant: bool, index: usize| {
+                is_constant.then(|| proto.constants.get(index).map(|constant| &constant.value))
             };
-            if may_call(raw.is_b_k(), raw.b_index_k()) && may_call(raw.is_c_k(), raw.c_index_k()) {
+            let compared = [
+                constant(raw.is_b_k(), raw.b_index_k()),
+                constant(raw.is_c_k(), raw.c_index_k()),
+            ];
+            let mut constants = compared.iter().flatten();
+            let all_nil = constants
+                .clone()
+                .all(|value| matches!(value, Some(ConstantValue::Nil)));
+            let all_boolean =
+                constants.all(|value| matches!(value, Some(ConstantValue::Boolean(_))));
+            let may_call = match op {
+                Opcode51::Eq => compared == [None, None],
+                _ => all_nil || all_boolean,
+            };
+            if may_call {
                 metamethods.extend(
                     match op {
                         Opcode51::Eq => &["__eq"][..],

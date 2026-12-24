@@ -4,7 +4,6 @@ use luad_core::diagnostic::{
     truncate_and_dedup_diagnostics, Diagnostic, DiagnosticCategory, Severity, Verdict,
 };
 use luad_core::model::{Chunk, Prototype};
-use luad_core::provenance::SourceLocation;
 
 use crate::opcodes::{Opcode53, RawInstruction53};
 
@@ -65,20 +64,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
     let num_upvalues = proto.upvalues.len();
     let num_protos = proto.protos.len();
 
-    // 1. Stack bounds check
-    if proto.maxstacksize > 250 {
-        let diag = Diagnostic::warning(
-            "L53-STACK-001",
-            DiagnosticCategory::Structure,
-            proto.id.clone(),
-            format!("Unusually large maxstacksize: {}", proto.maxstacksize),
-        )
-        // The start only: the whole source repeats the bytes of every nested function.
-        .with_source(SourceLocation::new(proto.source.byte_offset, &[]));
-        diags.push(diag);
-    }
-
-    // 2. Validate instructions
+    // Validate instructions
     for (pc, inst) in proto.instructions.iter().enumerate() {
         if diags.len() >= MAX_DIAGNOSTICS {
             *limit_reached = true;

@@ -33,6 +33,15 @@ fn highest_register(inst: &SemanticInstruction) -> Option<usize> {
     registers.max()
 }
 
+fn first_register(inst: &SemanticInstruction) -> usize {
+    let targets = inst.reads.iter().filter_map(|target| match target {
+        EffectTarget::Register { index } => Some(usize::from(*index)),
+        EffectTarget::RegisterRange { start, .. } => Some(usize::from(*start)),
+        _ => None,
+    });
+    targets.min().unwrap_or(0)
+}
+
 fn at<'a>(proto: &'a mut Prototype, path: &[usize]) -> &'a mut Prototype {
     path.iter()
         .fold(proto, |proto, child| &mut proto.protos[*child])
@@ -73,9 +82,16 @@ fn wrong_limits(
                 let Some(last) = highest_register(&inst).filter(|last| *last < 200) else {
                     continue;
                 };
-                // Lua 5.5 effects still leave out some registers. Other versions leave out only
-                // the scratch registers of a loop call.
-                let enough = (chunk.dialect != "lua5.5").then_some((last + 7, true));
+                // Effects leave out the scratch registers of a loop call, and some others on
+                // Lua 5.5.
+                let last_used = match inst.mnemonic.as_str() {
+                    // Lua 5.1's own loader asks for the loop variable's register here too.
+                    "FORPREP" if chunk.dialect == "lua5.1" => last.max(first_register(&inst) + 3),
+                    "TFORCALL" if chunk.dialect == "lua5.4" => last.max(first_register(&inst) + 6),
+                    "TFORCALL" => last.max(first_register(&inst) + 5),
+                    _ => last,
+                };
+                let enough = (chunk.dialect != "lua5.5").then_some((last_used + 1, true));
                 for (frame, fits) in std::iter::once((last, false)).chain(enough) {
                     at(&mut chunk.main_proto, &path).maxstacksize = frame as u8;
                     let refused = validate(&chunk).1.iter().any(|diagnostic| {
@@ -228,4 +244,97 @@ fn lua55() {
         luad_dialect_lua55::validate_chunk_lua55,
         luad_dialect_lua55::lift_proto_lua55,
     );
+}
+
+type Check = (&'static str, fn(&str) -> (Verdict, Vec<Diagnostic>));
+
+/// Every version, compiling a source and validating the result.
+const CHECKS: [Check; 5] = [
+    ("5.1", |source| {
+        let chunk = luad_oracle::compile_and_parse_lua51(source, true).expect("compile");
+        luad_dialect_lua51::validate_chunk_lua51(&chunk)
+    }),
+    ("5.2", |source| {
+        let chunk = luad_oracle::compile_and_parse_lua52(source, true).expect("compile");
+        luad_dialect_lua52::validate_chunk_lua52(&chunk)
+    }),
+    ("5.3", |source| {
+        let chunk = luad_oracle::compile_and_parse_lua53(source, true).expect("compile");
+        luad_dialect_lua53::validate_chunk_lua53(&chunk)
+    }),
+    ("5.4", |source| {
+        let chunk = luad_oracle::compile_and_parse_lua54(source, true).expect("compile");
+        luad_dialect_lua54::validate_chunk_lua54(&chunk)
+    }),
+    ("5.5", |source| {
+        let bytes = luad_oracle::compile_source_lua55(source, true).expect("compile");
+        let mut reader = luad_core::reader::SafeReader::new(&bytes);
+        let chunk = luad_dialect_lua55::decode_chunk_lua55(&mut reader).expect("decode");
+        luad_dialect_lua55::validate_chunk_lua55(&chunk)
+    }),
+];
+
+/// The compiler sizes a frame to fit, so these use its last register, or name the one after it.
+#[test]
+fn compiled_functions_with_a_full_frame_are_valid() {
+    let names = |count: usize| {
+        let names: Vec<_> = (0..count).map(|n| format!("v{n}")).collect();
+        names.join(", ")
+    };
+    let sources = [
+        // From Lua 5.2, a jump out of a block closes its variables at the label.
+        (
+            "5.2",
+            "do local a; g(function() return a end) goto L end local x, y, z, w, v ::L::".into(),
+        ),
+        (
+            "5.4",
+            "do local a <close> = nil; goto L end local x, y ::L::".into(),
+        ),
+        ("5.1", "local a, b, c = ...".into()),
+        ("5.1", "return function(a, b, c, ...) end".into()),
+        ("5.1", "local a, b, c return".into()),
+        ("5.1", "for a in f do end".into()),
+        // Lua 5.1 and 5.2 stop at 250 registers.
+        ("5.1", format!("local {}; f({})", names(200), names(45))),
+        ("5.3", format!("local {}; f({})", names(200), names(52))),
+    ];
+    for (since, source) in &sources {
+        for (version, validate) in CHECKS.iter().filter(|(version, _)| version >= since) {
+            let (verdict, diagnostics) = validate(source);
+            assert_ne!(
+                verdict,
+                Verdict::Invalid,
+                "{version}: {source}: {diagnostics:?}"
+            );
+            assert!(
+                diagnostics.is_empty(),
+                "{version}: {source}: {diagnostics:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn varargprep_and_close_must_fit_the_frame() {
+    let source = "local a, b = ...; do local c <close> = nil end";
+    let mut chunk = luad_oracle::compile_and_parse_lua54(source, true).expect("compile");
+    let frame = u32::from(chunk.main_proto.maxstacksize);
+    for name in ["VARARGPREP", "CLOSE"] {
+        let lifted = luad_dialect_lua54::lift_proto_lua54(&chunk.main_proto);
+        let pc = lifted.iter().position(|inst| inst.mnemonic == name);
+        let pc = pc.expect("instruction");
+        let original = chunk.main_proto.instructions[pc].raw_word;
+        for (a, refused) in [(frame, false), (frame + 1, true)] {
+            chunk.main_proto.instructions[pc].raw_word = original & !(0xff << 7) | a << 7;
+            let result = luad_dialect_lua54::validate_chunk_lua54(&chunk);
+            assert_eq!(
+                result.0 == Verdict::Invalid,
+                refused,
+                "{name} {a}: {:?}",
+                result.1
+            );
+        }
+        chunk.main_proto.instructions[pc].raw_word = original;
+    }
 }

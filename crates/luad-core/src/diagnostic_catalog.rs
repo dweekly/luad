@@ -800,13 +800,6 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         suggested_action: "Inspect the instruction counts and owning prototype stack bound.",
     },
     StaticDiagnosticDescriptor {
-        code: "L53-STACK-001",
-        severity: Severity::Warning,
-        category: DiagnosticCategory::Structure,
-        semantics: "Lua 5.3 prototype declares an unusually large maxstacksize exceeding typical limits.",
-        suggested_action: "Inspect prototype frame allocation for potential stack overflow or corruption.",
-    },
-    StaticDiagnosticDescriptor {
         code: "L53-STR-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Parse,
@@ -1253,13 +1246,6 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         category: DiagnosticCategory::Instruction,
         semantics: "Lua 5.5 instruction register window reaches beyond the prototype maxstacksize limit.",
         suggested_action: "Inspect the instruction counts and owning prototype stack bound.",
-    },
-    StaticDiagnosticDescriptor {
-        code: "L55-STACK-001",
-        severity: Severity::Warning,
-        category: DiagnosticCategory::Structure,
-        semantics: "Lua 5.5 prototype declares an unusually large maxstacksize exceeding typical limits.",
-        suggested_action: "Inspect prototype frame allocation for potential stack overflow or corruption.",
     },
     StaticDiagnosticDescriptor {
         code: "L55-STR-001",

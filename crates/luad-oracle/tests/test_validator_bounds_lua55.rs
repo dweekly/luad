@@ -37,12 +37,12 @@ fn test_lua55_clean_fixture_validates_as_valid_for_parser() {
 }
 
 #[test]
-fn test_lua55_stack_bounds_warning() {
+fn test_lua55_accepts_the_largest_frame() {
     let mut chunk = create_valid_chunk_55();
     chunk.main_proto.maxstacksize = 255;
     let (verdict, diags) = validate_chunk_lua55(&chunk);
     assert_eq!(verdict, Verdict::ValidForParser);
-    assert!(diags.iter().any(|d| d.code == "L55-STACK-001"));
+    assert!(diags.is_empty(), "{diags:?}");
 }
 
 #[test]

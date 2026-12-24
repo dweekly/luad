@@ -120,6 +120,8 @@ fn last_register(op: Opcode54, raw: &RawInstruction54) -> Option<u16> {
         // An empty RETURN reads no register. The compiler then sets A to the first free one,
         // which is one past the end when every register holds a local.
         Opcode54::Return if raw.b == 1 => Some(a.saturating_sub(1)),
+        // A is the number of registers to keep or copy, so it can be one past the end.
+        Opcode54::Close | Opcode54::Varargprep => Some(a.saturating_sub(1)),
         Opcode54::Return => Some(a + b.saturating_sub(2)),
         Opcode54::Loadnil | Opcode54::Setlist => Some(a + b),
         Opcode54::Concat => Some(a + b.saturating_sub(1)),
