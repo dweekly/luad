@@ -13,7 +13,7 @@ use luad_core::{Dialect, ParseMode, ResourceLimits, SafeReader};
 use luad_dialect_lua51::{disassemble_proto_lua51, Lua51Dialect};
 use luad_dialect_lua52::Lua52Dialect;
 use luad_dialect_lua53::Lua53Dialect;
-use luad_dialect_lua54::Lua54Dialect;
+use luad_dialect_lua54::{disassemble_proto_lua54, Lua54Dialect};
 use luad_dialect_lua55::Lua55Dialect;
 
 /// Lua 5.1 word layout: OP[0..6) A[6..14) C[14..23) B[23..32).
@@ -141,8 +141,10 @@ fn every_lifter_and_validator_survives_extreme_operands() {
                 let lifted = lift_proto_for_dialect(profile, &hostile);
                 assert_eq!(lifted.len(), 2, "{profile} {word:08x}");
                 let _ = ControlFlowGraph::build(&hostile, &lifted);
-                if profile == "lua5.1" {
-                    let _ = disassemble_proto_lua51(&hostile);
+                match profile {
+                    "lua5.1" => drop(disassemble_proto_lua51(&hostile)),
+                    "lua5.4" => drop(disassemble_proto_lua54(&hostile)),
+                    _ => {}
                 }
                 chunk.main_proto = hostile;
                 let _ = validate_for_analysis(&chunk);

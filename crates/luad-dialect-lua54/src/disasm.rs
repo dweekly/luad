@@ -150,17 +150,26 @@ pub fn disassemble_instruction_lua54(
     let mut role = "instruction".to_string();
 
     match op {
-        Opcode54::Move
-        | Opcode54::Loadnil
-        | Opcode54::Getupval
-        | Opcode54::Setupval
-        | Opcode54::Unm
-        | Opcode54::Bnot
-        | Opcode54::Not
-        | Opcode54::Len
-        | Opcode54::Concat => {
+        Opcode54::Move | Opcode54::Unm | Opcode54::Bnot | Opcode54::Not | Opcode54::Len => {
             operands.push(op_reg("A", raw.a));
             operands.push(op_reg("B", raw.b));
+        }
+
+        Opcode54::Loadnil => {
+            operands.push(op_reg("A", raw.a));
+            operands.push(op_unsigned("B", raw.b as u64));
+            comment = Some(format!("{} out", u16::from(raw.b) + 1));
+        }
+
+        Opcode54::Concat => {
+            operands.push(op_reg("A", raw.a));
+            operands.push(op_unsigned("B", raw.b as u64));
+        }
+
+        Opcode54::Getupval | Opcode54::Setupval => {
+            operands.push(op_reg("A", raw.a));
+            operands.push(op_upval("B", raw.b, proto));
+            comment = upvalue_name(proto, raw.b);
         }
 
         Opcode54::Loadi | Opcode54::Loadf => {
@@ -213,7 +222,7 @@ pub fn disassemble_instruction_lua54(
                 .upvalues
                 .get(raw.b as usize)
                 .and_then(|u| u.name.as_ref().map(|s| s.display.clone()))
-                .unwrap_or_else(|| "_ENV".to_string());
+                .unwrap_or_else(|| "-".to_string());
             let prev = res
                 .as_ref()
                 .map(|c| format!("{} {}", upval_name, c.preview));
@@ -247,97 +256,61 @@ pub fn disassemble_instruction_lua54(
             operands.push(op_upval("A", raw.a, proto));
             let b_idx = raw.b as usize;
             let res_b = resolve_const(proto, b_idx, &inst_id, &source, &mut diagnostics);
+            let table = upvalue_name(proto, raw.a).unwrap_or_else(|| "-".to_string());
+            let key = res_b.as_ref().map(|c| c.preview.clone());
             operands.push(op_const("B", raw.b as u64, res_b));
-            let (op_c, prev_c) = if raw.k != 0 {
-                let c_idx = raw.c as usize;
-                let res_c =
-                    resolve_const_tagged(proto, c_idx, true, &inst_id, &source, &mut diagnostics);
-                let prev = res_c.as_ref().map(|c| format!("{}k", c.preview));
-                (op_const("C", raw.c as u64, res_c), prev)
-            } else {
-                (op_reg("C", raw.c), None)
-            };
+            let (op_c, value) = op_rk_c(proto, &raw, &inst_id, &source, &mut diagnostics);
             operands.push(op_c);
-            let prev_b =
-                resolve_const(proto, b_idx, &inst_id, &source, &mut diagnostics).map(|c| c.preview);
-            if let (Some(pb), Some(pc)) = (prev_b, prev_c) {
-                comment = Some(format!("{pb} {pc}"));
-            } else if let Some(pb) =
-                resolve_const(proto, b_idx, &inst_id, &source, &mut diagnostics).map(|c| c.preview)
-            {
-                comment = Some(pb);
-            }
+            comment = key.map(|key| match value {
+                Some(value) => format!("{table} {key} {value}"),
+                None => format!("{table} {key}"),
+            });
         }
 
         Opcode54::Settable => {
             operands.push(op_reg("A", raw.a));
             operands.push(op_reg("B", raw.b));
-            if raw.k != 0 {
-                let c_idx = raw.c as usize;
-                let res_c =
-                    resolve_const_tagged(proto, c_idx, true, &inst_id, &source, &mut diagnostics);
-                operands.push(op_const("C", raw.c as u64, res_c));
-            } else {
-                operands.push(op_reg("C", raw.c));
-            }
+            let (op_c, value) = op_rk_c(proto, &raw, &inst_id, &source, &mut diagnostics);
+            operands.push(op_c);
+            comment = value;
         }
 
         Opcode54::Seti => {
             operands.push(op_reg("A", raw.a));
             operands.push(op_unsigned("B", raw.b as u64));
-            if raw.k != 0 {
-                let c_idx = raw.c as usize;
-                let res_c =
-                    resolve_const_tagged(proto, c_idx, true, &inst_id, &source, &mut diagnostics);
-                let prev = res_c.as_ref().map(|c| c.preview.clone());
-                operands.push(op_const("C", raw.c as u64, res_c));
-                comment = prev;
-            } else {
-                operands.push(op_reg("C", raw.c));
-            }
+            let (op_c, value) = op_rk_c(proto, &raw, &inst_id, &source, &mut diagnostics);
+            operands.push(op_c);
+            comment = value;
         }
 
         Opcode54::Setfield => {
             operands.push(op_reg("A", raw.a));
             let b_idx = raw.b as usize;
             let res_b = resolve_const(proto, b_idx, &inst_id, &source, &mut diagnostics);
-            let prev_b = res_b.as_ref().map(|c| c.preview.clone());
+            let key = res_b.as_ref().map(|c| c.preview.clone());
             operands.push(op_const("B", raw.b as u64, res_b));
-            let (op_c, prev_c) = if raw.k != 0 {
-                let c_idx = raw.c as usize;
-                let res_c =
-                    resolve_const_tagged(proto, c_idx, true, &inst_id, &source, &mut diagnostics);
-                let prev = res_c.as_ref().map(|c| c.preview.clone());
-                (op_const("C", raw.c as u64, res_c), prev)
-            } else {
-                (op_reg("C", raw.c), None)
-            };
+            let (op_c, value) = op_rk_c(proto, &raw, &inst_id, &source, &mut diagnostics);
             operands.push(op_c);
-            if let (Some(pb), Some(pc)) = (prev_b, prev_c) {
-                comment = Some(format!("{pb} {pc}"));
-            } else if let Some(pb) =
-                resolve_const(proto, b_idx, &inst_id, &source, &mut diagnostics).map(|c| c.preview)
-            {
-                comment = Some(pb);
-            }
+            comment = key.map(|key| match value {
+                Some(value) => format!("{key} {value}"),
+                None => key,
+            });
         }
 
         Opcode54::Newtable => {
             operands.push(op_reg("A", raw.a));
             operands.push(op_unsigned("B", raw.b as u64));
             operands.push(op_unsigned("C", raw.c as u64));
-            let v = if raw.c > 0 { 1 << (raw.c - 1) } else { 0 };
-            comment = Some(format!("{v}"));
+            // The array size, as luac prints it. B encodes the hash size.
+            comment = extended_c(proto, pc, &raw).map(|size| size.to_string());
         }
 
         Opcode54::SelfOp => {
             operands.push(op_reg("A", raw.a));
             operands.push(op_reg("B", raw.b));
-            let c_idx = raw.c as usize;
-            let res = resolve_const(proto, c_idx, &inst_id, &source, &mut diagnostics);
-            let prev = res.as_ref().map(|c| c.preview.clone());
-            operands.push(op_const("C", raw.c as u64, res));
-            comment = prev;
+            let (op_c, key) = op_rk_c(proto, &raw, &inst_id, &source, &mut diagnostics);
+            operands.push(op_c);
+            comment = key;
         }
 
         Opcode54::Addi | Opcode54::Shri | Opcode54::Shli => {
@@ -390,9 +363,9 @@ pub fn disassemble_instruction_lua54(
             operands.push(op_reg("A", raw.a));
             operands.push(op_reg("B", raw.b));
             operands.push(op_unsigned("C", raw.c as u64));
-            let tm = tm_name(raw.c);
-            metamethod = Some(tm.to_string());
-            comment = Some(tm.to_string());
+            let tm = event_name(raw.c);
+            metamethod = tm.map(str::to_string);
+            comment = metamethod.clone();
         }
 
         Opcode54::Mmbini => {
@@ -404,9 +377,10 @@ pub fn disassemble_instruction_lua54(
             operands.push(op_signed("sB", raw.sb as i64));
             operands.push(op_unsigned("C", raw.c as u64));
             operands.push(op_flag("k", raw.k));
-            let tm = tm_name(raw.c);
-            metamethod = Some(tm.to_string());
-            comment = Some(tm.to_string());
+            let tm = event_name(raw.c);
+            metamethod = tm.map(str::to_string);
+            let flip = if raw.k != 0 { " flip" } else { "" };
+            comment = tm.map(|tm| format!("{tm}{flip}"));
         }
 
         Opcode54::Mmbink => {
@@ -421,13 +395,13 @@ pub fn disassemble_instruction_lua54(
             operands.push(op_const("B", raw.b as u64, res));
             operands.push(op_unsigned("C", raw.c as u64));
             operands.push(op_flag("k", raw.k));
-            let tm = tm_name(raw.c);
-            metamethod = Some(tm.to_string());
-            if let Some(p) = prev {
-                comment = Some(format!("{tm} {p}"));
-            } else {
-                comment = Some(tm.to_string());
-            }
+            let tm = event_name(raw.c);
+            metamethod = tm.map(str::to_string);
+            let flip = if raw.k != 0 { " flip" } else { "" };
+            comment = tm.map(|tm| match prev {
+                Some(p) => format!("{tm} {p}{flip}"),
+                None => format!("{tm}{flip}"),
+            });
         }
 
         Opcode54::Close | Opcode54::Tbc => {
@@ -438,7 +412,7 @@ pub fn disassemble_instruction_lua54(
             operands.push(op_signed("sJ", raw.sj as i64));
             let target = (pc as i32 + 1 + raw.sj) as usize;
             jump_target = Some(target);
-            comment = Some(format!("to {}", target + 1));
+            comment = Some(format!("to {target}"));
         }
 
         Opcode54::Eq | Opcode54::Lt | Opcode54::Le => {
@@ -474,26 +448,29 @@ pub fn disassemble_instruction_lua54(
             operands.push(op_flag("k", raw.k));
         }
 
-        Opcode54::Call | Opcode54::Tailcall => {
+        Opcode54::Call => {
             operands.push(op_reg("A", raw.a));
             operands.push(op_unsigned("B", raw.b as u64));
             operands.push(op_unsigned("C", raw.c as u64));
-            if raw.b > 0 && raw.c > 0 {
-                comment = Some(format!("{} in {} out", raw.b - 1, raw.c - 1));
-            }
+            comment = Some(format!(
+                "{} in {} out",
+                count_or_all(raw.b),
+                count_or_all(raw.c)
+            ));
+        }
+
+        Opcode54::Tailcall => {
+            operands.push(op_reg("A", raw.a));
+            operands.push(op_unsigned("B", raw.b as u64));
+            operands.push(op_unsigned_tagged("C", raw.c as u64, raw.k != 0));
+            comment = Some(format!("{} in", count_or_all(raw.b)));
         }
 
         Opcode54::Return => {
             operands.push(op_reg("A", raw.a));
             operands.push(op_unsigned("B", raw.b as u64));
-            if raw.k != 0 {
-                operands.push(op_unsigned_tagged("C", raw.c as u64, true));
-            } else {
-                operands.push(op_unsigned("C", raw.c as u64));
-            }
-            if raw.b > 0 {
-                comment = Some(format!("{} out", raw.b - 1));
-            }
+            operands.push(op_unsigned_tagged("C", raw.c as u64, raw.k != 0));
+            comment = Some(format!("{} out", count_or_all(raw.b)));
         }
 
         Opcode54::Return0 => {}
@@ -505,17 +482,26 @@ pub fn disassemble_instruction_lua54(
         Opcode54::Forloop => {
             operands.push(op_reg("A", raw.a));
             operands.push(op_unsigned("Bx", raw.bx as u64));
-            let target = (pc as i32 + 1 - raw.bx as i32) as usize;
-            jump_target = Some(target);
-            comment = Some(format!("to {}", target + 1));
+            jump_target = loop_target(pc, &raw);
+            comment = jump_target.map(|target| format!("to {target}"));
         }
 
-        Opcode54::Forprep | Opcode54::Tforprep => {
+        Opcode54::Forprep => {
             operands.push(op_reg("A", raw.a));
             operands.push(op_unsigned("Bx", raw.bx as u64));
-            let target = (pc as i32 + 1 + raw.bx as i32 + 1) as usize;
+            // Taken only when the loop runs zero times; skips the FORLOOP too.
+            let target = pc + 2 + raw.bx as usize;
             jump_target = Some(target);
-            comment = Some(format!("exit to {}", target + 1));
+            comment = Some(format!("exit to {target}"));
+        }
+
+        Opcode54::Tforprep => {
+            operands.push(op_reg("A", raw.a));
+            operands.push(op_unsigned("Bx", raw.bx as u64));
+            // Always jumps to the loop's TFORCALL.
+            let target = pc + 1 + raw.bx as usize;
+            jump_target = Some(target);
+            comment = Some(format!("to {target}"));
         }
 
         Opcode54::Tforcall => {
@@ -526,18 +512,16 @@ pub fn disassemble_instruction_lua54(
         Opcode54::Tforloop => {
             operands.push(op_reg("A", raw.a));
             operands.push(op_unsigned("Bx", raw.bx as u64));
-            let target = (pc as i32 + 1 - raw.bx as i32) as usize;
-            jump_target = Some(target);
-            comment = Some(format!("to {}", target + 1));
+            jump_target = loop_target(pc, &raw);
+            comment = jump_target.map(|target| format!("to {target}"));
         }
 
         Opcode54::Setlist => {
             operands.push(op_reg("A", raw.a));
             operands.push(op_unsigned("B", raw.b as u64));
+            operands.push(op_unsigned("C", raw.c as u64));
             if raw.k != 0 {
-                operands.push(op_unsigned_tagged("C", raw.c as u64, true));
-            } else {
-                operands.push(op_unsigned("C", raw.c as u64));
+                comment = extended_c(proto, pc, &raw).map(|size| size.to_string());
             }
         }
 
@@ -578,11 +562,8 @@ pub fn disassemble_instruction_lua54(
 
         Opcode54::Vararg => {
             operands.push(op_reg("A", raw.a));
-            if raw.k != 0 {
-                operands.push(op_unsigned_tagged("C", raw.c as u64, true));
-            } else {
-                operands.push(op_unsigned("C", raw.c as u64));
-            }
+            operands.push(op_unsigned_tagged("C", raw.c as u64, raw.k != 0));
+            comment = Some(format!("{} out", count_or_all(raw.c)));
         }
 
         Opcode54::Varargprep => {
@@ -596,6 +577,12 @@ pub fn disassemble_instruction_lua54(
             }
             operands.push(op_unsigned("Ax", raw.ax as u64));
         }
+    }
+
+    // A jump out of the function has no target, and its comment would only name one.
+    if jump_target.is_some_and(|target| target >= proto.instructions.len()) {
+        jump_target = None;
+        comment = None;
     }
 
     DisassembledInstruction {
@@ -691,20 +678,70 @@ fn op_upval(name: &str, idx: u8, proto: &Prototype) -> DisassembledOperand {
         },
         other => other.clone(),
     };
-    let upval_name = proto
-        .upvalues
-        .get(idx as usize)
-        .and_then(|u| u.name.as_ref().map(|s| s.display.clone()));
     DisassembledOperand {
         name: name.to_string(),
         kind: OperandKind::Register { index: idx },
         display: format!("{idx}"),
-        resolved: Some(ResolvedFact::Upvalue {
-            index: idx,
-            id: upval_id,
-            name: upval_name,
-        }),
+        resolved: proto
+            .upvalues
+            .get(idx as usize)
+            .map(|upvalue| ResolvedFact::Upvalue {
+                index: idx,
+                id: upval_id,
+                name: upvalue.name.as_ref().map(|name| name.display.clone()),
+            }),
     }
+}
+
+/// A call, return or vararg count, which is encoded plus one with 0 meaning "up to the top".
+fn count_or_all(encoded: u8) -> String {
+    match encoded {
+        0 => "all".to_string(),
+        n => (n - 1).to_string(),
+    }
+}
+
+/// Name of an upvalue, when the chunk still has one.
+fn upvalue_name(proto: &Prototype, idx: u8) -> Option<String> {
+    let name = proto.upvalues.get(idx as usize)?.name.as_ref()?;
+    Some(name.display.to_string())
+}
+
+/// Operand C of instructions that read a constant when k is set and a register otherwise,
+/// with the constant's preview.
+fn op_rk_c(
+    proto: &Prototype,
+    raw: &RawInstruction54,
+    inst_id: &StableId,
+    source: &SourceLocation,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> (DisassembledOperand, Option<String>) {
+    if raw.k == 0 {
+        return (op_reg("C", raw.c), None);
+    }
+    let res = resolve_const_tagged(proto, raw.c as usize, true, inst_id, source, diagnostics);
+    let preview = res.as_ref().map(|c| c.preview.clone());
+    (op_const("C", raw.c as u64, res), preview)
+}
+
+/// Operand C widened by the EXTRAARG word that follows, as NEWTABLE and SETLIST use it.
+///
+/// `None` when that word is missing, because its part of the number is then unknown.
+pub(crate) fn extended_c(proto: &Prototype, pc: usize, raw: &RawInstruction54) -> Option<usize> {
+    if raw.k == 0 {
+        return Some(raw.c as usize);
+    }
+    let next = RawInstruction54::decode(proto.instructions.get(pc + 1)?.raw_word);
+    (next.opcode == Some(Opcode54::Extraarg)).then(|| {
+        (next.ax as usize)
+            .saturating_mul(256)
+            .saturating_add(raw.c as usize)
+    })
+}
+
+/// Where `FORLOOP` and `TFORLOOP` jump back to, or `None` for a jump before the function.
+pub(crate) fn loop_target(pc: usize, raw: &RawInstruction54) -> Option<usize> {
+    (pc + 1).checked_sub(raw.bx as usize)
 }
 
 fn op_const(name: &str, idx: u64, res: Option<ResolvedConstInfo>) -> DisassembledOperand {
@@ -787,33 +824,34 @@ fn resolve_const_tagged(
     })
 }
 
-fn tm_name(event: u8) -> &'static str {
-    match event {
-        0 => "__index",
-        1 => "__newindex",
-        2 => "__gc",
-        3 => "__mode",
-        4 => "__len",
-        5 => "__eq",
-        6 => "__add",
-        7 => "__sub",
-        8 => "__mul",
-        9 => "__mod",
-        10 => "__pow",
-        11 => "__div",
-        12 => "__idiv",
-        13 => "__band",
-        14 => "__bor",
-        15 => "__bxor",
-        16 => "__shl",
-        17 => "__shr",
-        18 => "__unm",
-        19 => "__bnot",
-        20 => "__lt",
-        21 => "__le",
-        22 => "__concat",
-        23 => "__call",
-        24 => "__close",
-        _ => "__unknown",
-    }
+/// The metamethod for an event number, in the order of `TMS` in `ltm.h`.
+pub(crate) fn event_name(event: u8) -> Option<&'static str> {
+    const NAMES: [&str; 25] = [
+        "__index",
+        "__newindex",
+        "__gc",
+        "__mode",
+        "__len",
+        "__eq",
+        "__add",
+        "__sub",
+        "__mul",
+        "__mod",
+        "__pow",
+        "__div",
+        "__idiv",
+        "__band",
+        "__bor",
+        "__bxor",
+        "__shl",
+        "__shr",
+        "__unm",
+        "__bnot",
+        "__lt",
+        "__le",
+        "__concat",
+        "__call",
+        "__close",
+    ];
+    NAMES.get(usize::from(event)).copied()
 }

@@ -297,36 +297,9 @@ pub fn render_disasm(
         } else if dialect.starts_with("lua5.5") {
             let raw_info = luad_dialect_lua55::RawInstruction55::decode(inst.raw_word);
             let name = raw_info.opcode.map(|op| op.name()).unwrap_or("UNKNOWN_OP");
-            let ops = if let Some(op) = raw_info.opcode {
-                match op.mode() {
-                    luad_dialect_lua55::OpMode55::IABC => {
-                        if raw_info.k != 0 {
-                            format!(
-                                "{} {} {} (k={})",
-                                raw_info.a, raw_info.b, raw_info.c, raw_info.k
-                            )
-                        } else {
-                            format!("{} {} {}", raw_info.a, raw_info.b, raw_info.c)
-                        }
-                    }
-                    luad_dialect_lua55::OpMode55::IvABC => {
-                        format!(
-                            "{} {} {} (k={})",
-                            raw_info.a, raw_info.vb, raw_info.vc, raw_info.k
-                        )
-                    }
-                    luad_dialect_lua55::OpMode55::IABx => {
-                        format!("{} {}", raw_info.a, raw_info.bx)
-                    }
-                    luad_dialect_lua55::OpMode55::IAsBx => {
-                        format!("{} {}", raw_info.a, raw_info.sbx)
-                    }
-                    luad_dialect_lua55::OpMode55::IAx => format!("{}", raw_info.ax),
-                    luad_dialect_lua55::OpMode55::IsJ => format!("{}", raw_info.sj),
-                }
-            } else {
-                format!("(raw=0x{:08x})", inst.raw_word)
-            };
+            let ops = raw_info
+                .listing_operands()
+                .unwrap_or_else(|| format!("(raw=0x{:08x})", inst.raw_word));
             (name.to_string(), ops)
         } else if dialect.starts_with("lua5.3") {
             let raw_info = luad_dialect_lua53::RawInstruction53::decode(inst.raw_word);
@@ -947,7 +920,7 @@ pub fn render_explain_instruction(
                                 format!("{}={formatted_preview}", op.name)
                             }
                             luad_core::ResolvedFact::Upvalue { name, .. } => {
-                                format!("{}={}", op.name, name.as_deref().unwrap_or("_ENV"))
+                                format!("{}={}", op.name, name.as_deref().unwrap_or(&op.display))
                             }
                             luad_core::ResolvedFact::Prototype { id, .. } => {
                                 format!("{}={id}", op.name)
