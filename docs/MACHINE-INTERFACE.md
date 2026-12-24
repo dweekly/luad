@@ -522,6 +522,11 @@ Closed members are discoverable from the corresponding schema. An operand that c
 be applied to its field is a usage error; it never degrades to an empty or unfiltered
 answer. Results use structural prototype order, then physical PC or constant order.
 
+`==` matches every register in a reported range, such as a call's arguments. A range
+can run up to the stack top, as in `f(a, g())`. The file doesn't say where it ends, so it
+counts as covering every register from its start, and `!=` leaves the instruction out for all
+of them.
+
 Capture xrefs support both parent register/upvalue to child upvalue and child upvalue
 back to its binding evidence. Each Lua 5.1 closure site emits its own closure-owner and
 descriptor-instruction `binds` edges. The descriptor's `reads` edge identifies the

@@ -32,6 +32,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
   opcodes form a pair. It linked `LOADKX` or a metamethod instruction to any neighbor.
 - `disasm -f json` no longer labels the upvalue number of Lua 5.4 `GETUPVAL`, `SETUPVAL`,
   `GETTABUP` and `SETTABUP` as a register.
+- `query --where 'effect.read.register == 4'` and its `write` counterpart now find
+  instructions that use the register as part of a range, such as a call's arguments. They
+  were left out without a word, and `!=` listed them by mistake.
 
 ## 0.6.0 — 2026-12-24
 
