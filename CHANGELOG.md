@@ -10,7 +10,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
   `util.lua`, where 0.6.0 took 0.2 s, and 0.1 s on a 166 KB file that took 3.4 s. The gain
   grows with the number of functions: on a file of 4,000 small ones, `export` went from 24 s
   to 0.3 s. `origins` on 250 loops in a row went from 17 s to 0.2 s, and on
-  12,800 `elseif` branches from 25 s to 0.3 s.
+  12,800 `elseif` branches from 25 s to 0.3 s. Long runs of calls no longer make it slow either:
+  4,000 in a row took 69 s and now take 0.3 s.
 - The same commands need far less memory on small hostile files. On a 400 KB file of 100,000
   tiny blocks, `origins` went from 2.6 GB to about 150 MB. On a 96 KB file that stores and
   calls one global name 8,000 times, `export` went from 2 GB to about 60 MB.
