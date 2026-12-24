@@ -2822,3 +2822,53 @@ fn a_full_table_still_takes_a_new_value_for_a_known_field() {
         .filter(|field| root_kind(&field.value) == "global");
     assert_eq!(globals.count(), 1);
 }
+
+#[test]
+fn a_loop_in_one_of_many_branches_decides_what_they_join_to() {
+    let changed = "while w do r = r + 1 end";
+    for count in [8, 16, 23, 24, 40] {
+        for place in [0, count / 2, count - 1] {
+            let branches: String = (0..count)
+                .map(|index| {
+                    let start = if index == 0 { "if" } else { "elseif" };
+                    let set = format!("r = {index}");
+                    let body = if index == place { changed } else { &set };
+                    format!("{start} a == {index} then {body} ")
+                })
+                .collect();
+            let source = format!("local r = 0 {branches} end sink(r + 1)");
+            assert_eq!(kinds_at_sinks(&source), ["binary"], "{count} {place}");
+        }
+    }
+}
+
+#[test]
+fn a_closure_keeps_a_table_after_its_variable_is_gone() {
+    let source = "local t = {a = 'old'}
+        do local u g = function() u.a = 'new' end u = t end
+        f() sink(t)";
+    assert_eq!(kinds_at_sinks(source), ["unknown"]);
+    // The variable held another value when its scope ended.
+    let source = "local t = {a = 'old'}
+        do local u g = function() u.a = 'new' end u = t u = nil end
+        f() sink(t)";
+    assert_eq!(kinds_at_sinks(source), ["table-literal"]);
+}
+
+#[test]
+fn a_table_that_holds_itself_is_not_described_inside_itself() {
+    for source in [
+        "local t = {} t.sub = {t} sink(t)",
+        "local t = {} t.sub = {{t}} sink(t)",
+        "local t = {} local u = {t} t.sub = u sink(t)",
+    ] {
+        let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+        let analysis = analyze_chunk_origins(&chunk);
+        let origins = fixed_origins(&analysis);
+        let OriginExpressionKind::TableLiteral { fields, incomplete } = &origins[0].kind else {
+            panic!("table literal: {source}");
+        };
+        assert!(incomplete, "{source}");
+        assert!(luad_analysis::has_unknown(&fields[0].value), "{source}");
+    }
+}

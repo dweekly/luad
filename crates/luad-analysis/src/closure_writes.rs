@@ -15,7 +15,8 @@ use crate::ControlFlowGraph;
 /// or passed on. Closures run by a metamethod are not modeled.
 #[derive(Default)]
 pub(crate) struct ClosureWrites {
-    at_call: BTreeMap<usize, CapturedRegisters>,
+    /// Before each call, and before each `CLOSE`.
+    before: BTreeMap<usize, CapturedRegisters>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -103,8 +104,6 @@ impl ClosureWrites {
         if captured.is_empty() {
             return Self::default();
         }
-        let mut at_call = BTreeMap::new();
-
         let step = |set: CapturedRegisters, pc: usize| {
             if let Some(added) = captured.get(&pc) {
                 return set.union(*added);
@@ -138,19 +137,22 @@ impl ClosureWrites {
                 }
             }
         }
+        let mut before_instruction = BTreeMap::new();
         for block in &cfg.blocks {
             let mut set = before[block.index];
             for &pc in &block.instruction_pcs {
-                let calls = instructions
-                    .get(pc)
-                    .is_some_and(|instruction| invalidation_start(instruction).is_some());
-                if calls && set != CapturedRegisters::default() {
-                    at_call.insert(pc, set);
+                let asked = instructions.get(pc).is_some_and(|instruction| {
+                    instruction.mnemonic == "CLOSE" || invalidation_start(instruction).is_some()
+                });
+                if asked && set != CapturedRegisters::default() {
+                    before_instruction.insert(pc, set);
                 }
                 set = step(set, pc);
             }
         }
-        Self { at_call }
+        Self {
+            before: before_instruction,
+        }
     }
 
     /// The registers whose value from before the call at `pc` may be gone after it.
@@ -158,13 +160,13 @@ impl ClosureWrites {
         self.captured_at(pc).written
     }
 
-    /// The registers that a closure existing at the call at `pc` can read, so that the call can
-    /// reach a table in one of them.
+    /// The registers that a closure can read which exists at the call or `CLOSE` at `pc`. The
+    /// call can reach a table in one of them. After the `CLOSE`, the closure keeps the table.
     pub(crate) fn registers_captured_at(&self, pc: usize) -> IndexSet {
         self.captured_at(pc).all
     }
 
     fn captured_at(&self, pc: usize) -> CapturedRegisters {
-        self.at_call.get(&pc).copied().unwrap_or_default()
+        self.before.get(&pc).copied().unwrap_or_default()
     }
 }

@@ -17,7 +17,7 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - They now stop at new limits instead of using ever more memory. Past a limit, a value that
   luad could not follow is reported as `analysis-limit`. When a limit may have left something
   out of a list, the command says so and exits 5: `ANA-LIMIT-003` for parameter fields,
-  `ANA-LIMIT-004` for calls with a known target, and `ANA-LIMIT-005` for `query` on
+  `ANA-LIMIT-004` for the targets of calls, and `ANA-LIMIT-005` for `query` on
   `origin.kind`. No limit was reached by the ordinary files we tried.
 - `origins` treats values that change inside a loop differently: it gives up on one register at
   a time, and never because a loop passes one value around several variables.

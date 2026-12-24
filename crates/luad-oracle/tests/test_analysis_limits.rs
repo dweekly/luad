@@ -173,6 +173,7 @@ fn test_no_command_hides_that_a_limit_changed_its_answer() {
         "callee.lookup.kind == \"self\"",
         "callee.status == \"resolved-prototype\"",
         "callee.status != \"resolved-prototype\"",
+        "callee.status == \"unresolved\"",
         "callee.reason == \"control-flow-conflict\"",
         "callee.reason != \"missing-definition\"",
         "origin.kind == \"literal\"",
@@ -258,12 +259,48 @@ fn test_a_query_for_the_limit_itself_is_complete() {
     for (query, matches) in [
         ("call.reason == \"analysis-limit\"", 1),
         ("callee.reason == \"analysis-limit\"", 1),
-        ("callee.status == \"unresolved\"", 1),
-        ("origin.kind == \"unknown\"", 0),
     ] {
         let (code, records) = json_lines(&source, &["query", "-f", "jsonl", "--where", query]);
         assert_eq!(code, Some(0), "{query}");
         assert_eq!(records.last().expect("summary")["total_records"], matches);
+    }
+}
+
+#[test]
+fn test_a_query_says_that_a_limit_made_its_matches() {
+    for query in [
+        "origin.kind == \"unknown\"",
+        "callee.status == \"unresolved\"",
+    ] {
+        for (count, code, matches) in [(1, 0, 0), (1_500, 5, 1)] {
+            let source = "local f, v = function() end, 1 ".to_string()
+                + &swaps(count)
+                + " return function() f(v) end";
+            let args = ["query", "-f", "jsonl", "--where", query];
+            let (exit_code, records) = json_lines(&source, &args);
+            assert_eq!(exit_code, Some(code), "{query}");
+            let summary = records.last().expect("summary");
+            assert_eq!(summary["total_records"], matches, "{query}");
+        }
+    }
+}
+
+#[test]
+fn test_a_query_for_long_paths_is_marked_only_if_the_analysis_stopped() {
+    let call = format!("require('{}')()", vec!["m"; 33].join("."));
+    for query in [
+        "callee.reason == \"path-limit\"",
+        "call.reason == \"path-limit\"",
+    ] {
+        for (count, code, matches) in [(1, 0, 1), (1_500, 5, 0)] {
+            let source = swaps(count) + &call;
+            let args = ["query", "-f", "jsonl", "--where", query];
+            let (exit_code, records) = json_lines(&source, &args);
+            let summary = records.last().expect("summary");
+            assert_eq!(exit_code, Some(code), "{query}");
+            assert_eq!(summary["total_records"], matches, "{query}");
+            assert_eq!(summary["is_truncated"], code == 5, "{query}");
+        }
     }
 }
 
