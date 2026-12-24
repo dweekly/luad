@@ -3,6 +3,51 @@
 All notable changes are documented here. `luad` is a 0.x experimental tool: no dialect
 is promoted to a supported tier and no interface carries a compatibility promise yet.
 
+## Unreleased
+
+- luad reads compiled Lua from EdgeTX and OpenTX radios and from GL.iNet routers' Lua 5.3
+  and 5.4 packages. Release 0.5.0 refuses every one of the 549 files we collected. They are
+  the `lua5.2`, `lua5.3` and `lua5.4` dialects with a different file layout, so no option is
+  needed; `interpretation.validated_layout` says which layout was found.
+- On Lua 5.4, `xrefs` now finds names read through `GETTABUP` and written through
+  `SETTABUP`, the instructions that ordinary global accesses compile to. Reads recorded the
+  name as a register, so `luad xrefs FILE --to-string print` reported no matches in a file
+  that calls `print`. Writes did too unless they assigned a constant.
+- Lua 5.4 instruction effects were checked against `lvm.c` and corrected. Comparisons,
+  tests, tail calls, loops, `VARARG`, `SETLIST` and the metamethod companions now report
+  what they read and write; many reported nothing. Constant operands selected by the `k`
+  bit are no longer reported as registers. Source citations name the opcode's case in
+  `lvm.c`; the line numbers they gave before were wrong.
+- Two Lua 5.4 loop targets were off by one. The control-flow graph sent a numeric `for`
+  that runs zero times to its `FORLOOP` instead of past it, and disassembly sent a
+  generic `for` past its `TFORCALL` instead of to it.
+- Lua 5.4 text disassembly prints jump targets in the same zero-based numbering as its
+  own instruction column. They were one higher, following `luac`. JSON `jump_target`
+  values were already zero-based; only the `TFORPREP` one above changed.
+- Lua 5.4 validation now rejects constant operands past the end of the constant table, and
+  companion words that are missing, stand alone or name an event that isn't arithmetic
+  (`L54-VAL-COMPANION-001`). It also rejects loops that jump outside the function, table
+  sizes Lua can't allocate (`L54-VAL-TABLE-001`), captures of variables that don't exist and
+  string constants without a value (`L54-CONST-003`). `disasm` warns about a damaged file and
+  no longer shows jump targets, upvalues or extension words that don't exist.
+- Lua 5.2 string constants over 40 bytes are reported as long strings, as Lua treats them.
+  They were all reported as short.
+- Lua 5.5 validation, and Lua 5.4 validation under `--strict`, no longer reject some files
+  that the official compiler writes: an empty `RETURN` just past the last register, and on
+  5.5 a generic `for` with four or more variables. In a sample of 391 public scripts
+  compiled with 5.5.0, luad 0.5.0 wrongly called 4 invalid.
+- Lua 5.5 listings no longer swap `SHLI` and `SHRI`, and they print operands the way
+  `luac` 5.5 does, including table sizes, signed immediates and constant flags.
+- `cfg`, `xrefs`, `export`, `explain` and `disasm --effects` refuse Lua 5.4 files whose
+  repeated closures capture more than 100,000 variables, with `CORE-LIMIT-005`. The Rust
+  library reports that from `validate_chunk_lua54` only.
+- Still open, as in 0.5.0: a hostile file can make luad use far more memory than its size, by
+  using one large string or one long upvalue name many times. A 115 KB file can take 6 GB or
+  more, so keep a memory limit on files you don't trust. On Lua 5.4, `cfg` and `xrefs` now
+  also repeat the names of globals and fields, and strings that a value is compared with.
+- Text `explain` shows the number of a Lua 5.4 upvalue that has no name in the file. It
+  called every such upvalue `_ENV`.
+
 ## 0.5.0 — 2026-12-24
 
 - Commands no longer report success for a file they could not read correctly. Some vendor

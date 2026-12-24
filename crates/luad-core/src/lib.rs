@@ -3,6 +3,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod capabilities;
+pub mod check_values;
 pub mod diagnostic;
 pub mod diagnostic_catalog;
 pub mod dialect;
@@ -22,6 +23,7 @@ pub use capabilities::{
     SupportTier,
 };
 
+pub use check_values::CheckValues;
 pub use diagnostic::{Diagnostic, DiagnosticCategory, Severity, Verdict};
 pub use diagnostic_catalog::{
     build_catalog_response, get_diagnostic_catalog, list_diagnostics, lookup_diagnostic,

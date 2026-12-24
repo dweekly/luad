@@ -812,19 +812,23 @@ fn link_records_are_withheld_from_invalid_chunks() {
 }
 
 #[test]
-fn errors_found_only_by_disassembly_also_fail_it() {
+fn a_constant_that_does_not_exist_fails_validation_and_disassembly() {
     let mut bytes = fixture(LUA54);
     let control = saved(&bytes);
-    let output = run(&["disasm", control.path().to_str().unwrap()]);
-    assert_eq!(output.status.code(), Some(0));
-
     bytes[71] = 0xff; // GETTABUP's constant index, in a function with three constants
     let bad = saved(&bytes);
-    for format in ["text", "json"] {
-        let output = run(&["disasm", bad.path().to_str().unwrap(), "--format", format]);
-        assert_eq!(output.status.code(), Some(1), "{format}");
-        assert!(text(&output.stderr).contains("disassembly as 'lua5.4' found 1 errors"));
+    for command in ["validate", "disasm"] {
+        for format in ["text", "json"] {
+            let status = |file: &tempfile::NamedTempFile| {
+                let path = file.path().to_str().unwrap();
+                run(&[command, path, "--format", format]).status.code()
+            };
+            assert_eq!(status(&control), Some(0), "{command} {format}");
+            assert_eq!(status(&bad), Some(1), "{command} {format}");
+        }
     }
+    let output = run(&["validate", bad.path().to_str().unwrap()]);
+    assert!(text(&output.stdout).contains("L54-VAL-CONST-001"));
 }
 
 #[test]

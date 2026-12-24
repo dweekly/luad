@@ -163,13 +163,12 @@ The following outcome rules apply at the process boundary:
 | Invalid predicate, selector, option, schema major, or command | 2 | Empty |
 | Input/output failure | 3 | Empty, except a framed batch export described below |
 | Unsupported, unrecognized, or ambiguous input format | 4 | Empty, except a framed batch export described below |
-| Resource ceiling reached | 5 | Empty, except a bounded export that reports truncation, and `inspect`, `disasm`, `explain` or `validate` when only validation hit its diagnostic limit |
+| Resource ceiling reached | 5 | Empty, except a bounded export that reports truncation, and `inspect`, `disasm`, `explain` or `validate` when only validation hit its diagnostic limit. After `CORE-LIMIT-005`, `explain` and `disasm --effects` print nothing |
 | Internal defect | 6 | No result may be trusted |
 
 A chunk fails validation when it has an error-severity diagnostic. `inspect`, `disasm` and
 `explain` still print what they decoded, because a damaged file is often worth looking at,
-but they exit 1, or 5 if a limit stopped validation. `disasm` also exits 1 for an error
-that only disassembly finds, such as a Lua 5.4 constant index outside the pool. JSON
+but they exit 1, or 5 if a limit stopped validation. JSON
 `inspect` and `disasm` documents carry the errors in `diagnostics`, and text disassembly
 opens with a `; WARNING:` line. A common cause is vendor firmware that renumbers opcodes
 behind an ordinary header: the constants are right and the instructions are not.
@@ -208,6 +207,28 @@ the only values the decoder reads. A boolean stored as something other than 0 or
 (`L51-CONST-009`) and a string that doesn't end in a zero byte (`L51-STR-002`) are warnings,
 because Lua loads both; luad reports the values Lua would use.
 
+Lua 5.2 to 5.4 files in a vendor's layout keep the stock dialect and profile names, because
+their instructions are stock. `interpretation.validated_layout` records what differs:
+
+| In `validated_layout` | Meaning | Seen in |
+|---|---|---|
+| `lua_int=4,num=4` | 4-byte integers and floats (`LUA_32BITS`), 5.3 only | EdgeTX |
+| `number_tag=5,string_tag=6` | Constants use OpenTX's type numbers, 5.2 only | OpenTX |
+| `byte_order_byte=0` | One byte replaces `LUAC_INT` and `LUAC_NUM`, which read as 0 in `header`; 5.3 and 5.4 | GL.iNet |
+
+OpenTX's header doesn't show its type numbers, so `selection_mode` is `inferred` for those
+files, even with `--dialect lua5.2`, and `detection_evidence` says why. Stock Lua never writes
+those numbers and would load such a constant as nil, but a damaged stock file can look like
+an OpenTX one.
+
+EdgeTX's desktop compiler declares a 4-byte `size_t` but writes 8-byte lengths for strings of
+254 bytes or more. luad reads the width that the header declares, so it normally refuses a
+file with such a string. In rare cases the bytes also fit the declared width, and luad then
+reports wrong constants. Files compiled on the radio aren't affected.
+
+A big-endian file in any of these layouts is refused. A 4-byte float decodes to the exact
+value it stores, so 0.1 prints as `0.10000000149011612`.
+
 Under `lua5.1-lnum32-tplink`, `raw_word`, `raw_hex` and `opcode_num` keep the stored values,
 instruction words in chunk JSON add `standard_opcode`, and
 `interpretation.profile_version_or_hash` identifies the mapping.
@@ -225,7 +246,7 @@ offsets still describe the whole file, and `detection_evidence` records the skip
 
 `--strict` requests fail-fast parsing or stricter validation where exposed. Without `--strict`, parsing is permissive where recovery is implemented. Strict and permissive interpretations can produce different object trees; persistent references must therefore include parse interpretation, not only input SHA-256.
 
-Default resource ceilings are part of `ResourceLimits` and may evolve before 1.0. Limit failures return exit code 5 rather than attempting an unbounded allocation or traversal. Besides per-prototype bounds, `max_total_instructions` (default 2,000,000) charges every prototype's declared code size to one chunk-wide budget before allocation; crossing it is `CORE-LIMIT-004`.
+Default resource ceilings are part of `ResourceLimits` and may evolve before 1.0. Limit failures return exit code 5 rather than attempting an unbounded allocation or traversal. Besides per-prototype bounds, `max_total_instructions` (default 2,000,000) charges every prototype's declared code size to one chunk-wide budget before allocation; crossing it is `CORE-LIMIT-004`. On Lua 5.4, repeated `CLOSURE` instructions may add at most 100,000 captures to the analysis of one file; past that it is `CORE-LIMIT-005`.
 
 ## Stable IDs
 
@@ -380,6 +401,14 @@ from standalone effects, executable CFG nodes, call enumeration, and branch sema
 Owner instructions link forward to their companions; companion records link backward
 to their owner. CFG block bounds remain physical while `instruction_pcs` lists only
 executable PCs.
+
+On Lua 5.4, an arithmetic or bitwise instruction and the `MMBIN`, `MMBINI` or `MMBINK`
+after it are one operation. Both report a write to the same register, but at most one of
+them makes it. The arithmetic instruction skips its companion when it can compute the
+result; otherwise the companion calls the metamethod with the values the registers held
+before the pair. If either raises an error, the pair stores no result. Control-flow
+blocks keep the two together rather than splitting at every operation, so count the pair
+as one definition.
 
 For Lua 5.1 `CLOSURE`, the structured operand's `resolved.id`, instruction `comment`,
 text suffix, and `instantiates` xref identify the same owner-relative child prototype.
@@ -685,7 +714,8 @@ The existing exact literal `require` form can establish its module label. Fresh
 post-call definitions and live locals below A retain their own facts. Lua 5.1
 TFORLOOP invokes its iterator from A+3 and may update A+2, so analysis conservatively
 invalidates from A+2. Iterator/state inputs A and A+1 remain available. The separate
-Lua 5.4 jump-only TFORLOOP does not acquire this call effect.
+Lua 5.4 TFORLOOP, which tests A+4 and copies it to A+2 without calling, does not
+acquire this call effect.
 
 A capture overlapping a reachable CALL, TFORLOOP or TAILCALL invalidation cannot retain
 its earlier value. Non-executable companion words and unreachable calls do not supply

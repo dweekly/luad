@@ -295,6 +295,40 @@ impl Opcode54 {
         }
     }
 
+    /// Metamethod instruction that must follow an arithmetic or bitwise instruction.
+    ///
+    /// The arithmetic instruction skips it when it can compute the result itself, so the
+    /// two words are one operation.
+    #[must_use]
+    pub fn metamethod_companion(self) -> Option<Self> {
+        match self {
+            Self::Addi | Self::Shri | Self::Shli => Some(Self::Mmbini),
+            Self::Addk
+            | Self::Subk
+            | Self::Mulk
+            | Self::Modk
+            | Self::Powk
+            | Self::Divk
+            | Self::Idivk
+            | Self::Bandk
+            | Self::Bork
+            | Self::Bxork => Some(Self::Mmbink),
+            Self::Add
+            | Self::Sub
+            | Self::Mul
+            | Self::Mod
+            | Self::Pow
+            | Self::Div
+            | Self::Idiv
+            | Self::Band
+            | Self::Bor
+            | Self::Bxor
+            | Self::Shl
+            | Self::Shr => Some(Self::Mmbin),
+            _ => None,
+        }
+    }
+
     /// Primary instruction encoding format.
     #[must_use]
     pub fn mode(self) -> OpMode54 {

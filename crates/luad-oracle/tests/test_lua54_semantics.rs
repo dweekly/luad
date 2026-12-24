@@ -226,7 +226,7 @@ fn test_metamethod_dispatch_companions() {
     use luad_dialect_lua54::{Opcode54, RawInstruction54};
 
     let word_add = RawInstruction54::encode_iabc(Opcode54::Add, 0, 1, 2, 0);
-    let word_mmbin = RawInstruction54::encode_iabc(Opcode54::Mmbin, 0, 1, 0, 0); // TM_ADD = 0
+    let word_mmbin = RawInstruction54::encode_iabc(Opcode54::Mmbin, 1, 2, 6, 0); // TM_ADD = 6 in ltm.h
 
     let proto = luad_core::model::Prototype {
         id: "proto:0".parse().unwrap(),

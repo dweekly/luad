@@ -390,14 +390,11 @@ fn lift_instruction_55(
             });
             reads.push(EffectTarget::Register { index: raw.b });
             writes.push(EffectTarget::Register { index: raw.a });
-            let op_sym = if op == Opcode55::Addi {
-                "+"
-            } else if op == Opcode55::Shri {
-                ">>"
-            } else {
-                "<<"
+            explanation = match op {
+                Opcode55::Addi => format!("R({}) := R({}) + {}", raw.a, raw.b, raw.sc),
+                Opcode55::Shri => format!("R({}) := R({}) >> {}", raw.a, raw.b, raw.sc),
+                _ => format!("R({}) := {} << R({})", raw.a, raw.sc, raw.b),
             };
-            explanation = format!("R({}) := R({}) {op_sym} {}", raw.a, raw.b, raw.sc);
         }
         Opcode55::Addk
         | Opcode55::Subk
@@ -596,16 +593,17 @@ fn lift_instruction_55(
             );
         }
         Opcode55::Forprep => {
-            let jump_dest = pc + 1 + raw.bx as usize;
+            // An empty loop is skipped entirely: execution continues after the FORLOOP.
+            let exit_pc = pc + 2 + raw.bx as usize;
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Jump {
-                offset: raw.bx as i32,
-                target_pc: jump_dest,
-                target_id: StableId::instruction(proto.path.clone(), jump_dest),
+                offset: raw.bx as i32 + 1,
+                target_pc: exit_pc,
+                target_id: StableId::instruction(proto.path.clone(), exit_pc),
             });
-            jump_target = Some(jump_dest);
+            jump_target = Some(exit_pc);
             explanation = format!(
-                "Initialize numeric for-loop at R({}) and jump to PC {jump_dest}",
+                "Initialize numeric for-loop at R({}) and jump to PC {exit_pc} if it runs zero times",
                 raw.a
             );
         }

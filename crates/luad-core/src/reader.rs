@@ -4,6 +4,7 @@
 use crate::diagnostic::{Diagnostic, DiagnosticCategory};
 use crate::id::{ProtoPath, StableId};
 use crate::limits::{ParseMode, ResourceLimits};
+use crate::model::ConstantValue;
 use crate::provenance::SourceLocation;
 
 /// A bounds-checked cursor reading over input bytes.
@@ -269,6 +270,38 @@ impl<'a> SafeReader<'a> {
         Ok(f64::from_le_bytes([
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         ]))
+    }
+
+    /// Read a 4- or 8-byte little-endian `lua_Integer` constant.
+    pub fn read_integer_constant(&mut self, width: u8) -> Result<ConstantValue, Diagnostic> {
+        let (val, raw_hex) = if width == 4 {
+            let value = self.read_i32_le()?;
+            (i64::from(value), hex::encode(value.to_le_bytes()))
+        } else {
+            let value = self.read_i64_le()?;
+            (value, hex::encode(value.to_le_bytes()))
+        };
+        Ok(ConstantValue::Integer { val, raw_hex })
+    }
+
+    /// Read a 4- or 8-byte little-endian IEEE-754 `lua_Number` constant.
+    pub fn read_float_constant(&mut self, width: u8) -> Result<ConstantValue, Diagnostic> {
+        let (val, raw_hex) = if width == 4 {
+            let bits = self.read_u32_le()?;
+            (
+                f64::from(f32::from_bits(bits)),
+                hex::encode(bits.to_le_bytes()),
+            )
+        } else {
+            let value = self.read_f64_le()?;
+            (value, hex::encode(value.to_le_bytes()))
+        };
+        Ok(ConstantValue::Float {
+            val,
+            raw_hex,
+            is_nan: val.is_nan(),
+            is_inf: val.is_infinite(),
+        })
     }
 
     /// Read Lua 5.4 variable-length integer (`loadUnsigned` / MSB-first 7-bit chunks terminated by bit 7 set).
