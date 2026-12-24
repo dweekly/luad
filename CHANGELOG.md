@@ -3,19 +3,24 @@
 All notable changes are documented here. `luad` is a 0.x experimental tool: no dialect
 is promoted to a supported tier and no interface carries a compatibility promise yet.
 
-## Unreleased
+## 0.6.0 — 2026-12-24
 
-- `convert FILE -o COPY` writes a standard Lua 5.1 copy of a vendor chunk, for tools
-  that only read the standard format, such as many decompilers. It works on every Lua 5.1
-  profile luad reads that stores 8-byte floating-point numbers, including TP-Link Archer
-  files with renumbered opcodes. Before anything is written, instructions, constants and
-  debug data are compared with the original, and the copy is checked against stock Lua's
-  loading rules. Given a folder, it converts every compiled
-  Lua 5.1 file in it and keeps the layout.
-- luad no longer crashes when it has something to say on stderr and nothing reads it, as in
-  `luad … 2>&1 | head -1`. If the reader leaves once a command has finished its work,
-  luad exits with that command's usual code; it used to exit 0. If the reader leaves sooner,
-  luad stops and exits 0, as before, except that `convert` finishes first.
+- `luad convert FILE -o COPY` writes a standard Lua 5.1 copy of a router's compiled Lua, for
+  decompilers and other tools that read only the standard format. Given a folder, it converts
+  every compiled Lua 5.1 file in it and keeps the layout. Before it writes a copy, luad
+  compares its instructions, constants and debug data with the original and checks it against
+  stock Lua's loading rules. It works on every Lua 5.1 format luad reads that stores 8-byte
+  floating-point numbers, including TP-Link Archer files with renumbered opcodes.
+  - We tried it on 811 files from four TP-Link Archer and two Netgear Orbi images. The
+    decompiler unluac 1.3.0 gave source for none of them as shipped, and for all of them after
+    conversion. That source isn't always right: 364 of the 811 results compile as Lua 5.1.
+    [The comparison](https://github.com/dweekly/luad/blob/v0.6.0/docs/PRIOR-ART-AND-CORPORA.md#decompiling-openwrt-lua-2026-12-24) has the
+    details, including a second decompiler whose results all compile.
+- luad no longer crashes when it has a message for stderr and nothing reads it, as in
+  `luad … 2>&1 | head -1`. If only the last of the output can't be delivered because the
+  reader has gone, luad now exits with the command's usual code instead of 0. If it finds that
+  out while still working, it stops and exits 0, as before, except that `convert` finishes
+  first.
 - luad reads compiled Lua from EdgeTX and OpenTX radios and from GL.iNet routers' Lua 5.3
   and 5.4 packages. Release 0.5.0 refuses every one of the 549 files we collected. They are
   the `lua5.2`, `lua5.3` and `lua5.4` dialects with a different file layout, so no option is
@@ -33,14 +38,18 @@ is promoted to a supported tier and no interface carries a compatibility promise
   that runs zero times to its `FORLOOP` instead of past it, and disassembly sent a
   generic `for` past its `TFORCALL` instead of to it.
 - Lua 5.4 text disassembly prints jump targets in the same zero-based numbering as its
-  own instruction column. They were one higher, following `luac`. JSON `jump_target`
-  values were already zero-based; only the `TFORPREP` one above changed.
+  own instruction column. They were one higher, following `luac`. In JSON
+  disassembly, `jump_target` was already zero-based, so only its `TFORPREP` values changed;
+  the targets in `comment` were one higher and are now zero-based too. `explain` and `xrefs`
+  also give new targets for `FORPREP`.
+- Lua 5.4 disassembly shows a new table's array size as `luac` does: 3 for `{1, 2, 3}`, where
+  it showed 4.
 - Lua 5.4 validation now rejects constant operands past the end of the constant table, and
   companion words that are missing, stand alone or name an event that isn't arithmetic
   (`L54-VAL-COMPANION-001`). It also rejects loops that jump outside the function, table
   sizes Lua can't allocate (`L54-VAL-TABLE-001`), captures of variables that don't exist and
   string constants without a value (`L54-CONST-003`). `disasm` warns about a damaged file and
-  no longer shows jump targets, upvalues or extension words that don't exist.
+  no longer shows jump targets or upvalues that don't exist.
 - Lua 5.2 string constants over 40 bytes are reported as long strings, as Lua treats them.
   They were all reported as short.
 - Lua 5.5 validation, and Lua 5.4 validation under `--strict`, no longer reject some files
@@ -49,9 +58,12 @@ is promoted to a supported tier and no interface carries a compatibility promise
   compiled with 5.5.0, luad 0.5.0 wrongly called 4 invalid.
 - Lua 5.5 listings no longer swap `SHLI` and `SHRI`, and they print operands the way
   `luac` 5.5 does, including table sizes, signed immediates and constant flags.
-- `cfg`, `xrefs`, `export`, `explain` and `disasm --effects` refuse Lua 5.4 files whose
-  repeated closures capture more than 100,000 variables, with `CORE-LIMIT-005`. The Rust
-  library reports that from `validate_chunk_lua54` only.
+- `cfg`, `xrefs`, `query`, `explain` and `disasm --effects` refuse Lua 5.4 files whose
+  repeated closures capture more than 100,000 variables, with `CORE-LIMIT-005`. A plain
+  `export` marks such a file as failed and writes no facts for it. `export --facts prototype,constant,upvalue`
+  still writes those facts and marks the file as succeeded. Both
+  report `CORE-LIMIT-005` and exit 5. In the Rust library, `validate_chunk_lua54` checks this
+  limit, and `validate_for_analysis` passes the diagnostic on.
 - Text `explain` shows the number of a Lua 5.4 upvalue that has no name in the file. It
   could call such an upvalue `_ENV`.
 - On a damaged Lua 5.2, 5.3 or 5.5 file, a register range that runs past R(255) no longer
@@ -71,7 +83,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - `cfg` no longer shows a fallthrough edge after four instructions that never fall through:
   `FORPREP` and `LOADBOOL` with a nonzero C in Lua 5.1, and `TFORPREP` and `LFALSESKIP` in
   Lua 5.4. `explain -f json` marks them with a new field, `always_transfers: true`. On Lua
-  5.1, `origins` no longer lists argument values that only such an edge allowed.
+  5.1, `origins` and the origin facts in `export` no longer list argument values, or
+  evidence for them, that only such an edge allowed.
 - `explain` and `query` on Lua 5.4 `LOADK` show the constant as Lua text, cut to 64 bytes,
   instead of an internal Rust dump of every byte. The Rust lifter for 5.5 does the same.
 - `disasm -f json` lists at most 10,000 instruction problems per file in the `diagnostics`
