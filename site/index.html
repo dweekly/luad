@@ -200,7 +200,7 @@ Verdict:           ValidForParser</pre>
     guess it or fill in a default. Once you know it, you can read the code:
   </p>
 <pre><span class="c">$</span> luad disasm config.luac
-<span class="c">; proto:0 (source: @config.lua, lines 0-0, stack: 4)</span>
+<span class="c">; proto:0 (source: @tests/fixtures/hello.lua, lines 0-0, stack: 4)</span>
 <span class="c">; Constants:</span>
 <span class="c">;   k[0] = "print"</span>
 <span class="c">;   k[1] = "Hello, luad!"</span>
@@ -238,6 +238,7 @@ Verdict:           ValidForParser</pre>
   </p>
 <pre><span class="c">$</span> luad callers sys.luac --proto 0/28
 Callers of proto:0/28
+  Cross-artifact callers were not searched (no --link-convention).
   sys.luac proto:0/29:pc:3 [call_relation:closure-value] (<span class="k">"enabled"</span>, param#0)
   sys.luac proto:0/30:pc:3 [call_relation:closure-value] (<span class="k">"enable"</span>, param#0)
   sys.luac proto:0/31:pc:3 [call_relation:closure-value] (<span class="k">"disable"</span>, param#0)
@@ -422,8 +423,10 @@ Callers of proto:0/28
   </p>
   <p>
     A file from unknown firmware is exactly what you shouldn't feed to a C loader. luad
-    has no <code>unsafe</code> code, caps how much memory it allocates and how deep it
-    recurses, and runs a fuzz suite in CI. In testing, one established tool ran forever on
+    has no <code>unsafe</code> code, limits how deeply nested a file can be, and runs a fuzz
+    suite in CI. Some analysis commands, such as <code>callees</code> and
+    <code>origins</code>, can still use gigabytes of memory on a small file built to cause
+    trouble, so run luad with a memory and time limit too. In testing, one established tool ran forever on
     a malformed chunk, so finishing at all isn't something to take for granted.
   </p>
 </section>
