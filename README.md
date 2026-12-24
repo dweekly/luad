@@ -213,10 +213,10 @@ What the current code reads:
 | Dialect | Opcodes | Tier | State |
 |---|---:|---|---|
 | `lua5.1` | 38 | Experimental | Best tested. Reads the LNUM32 firmware profile and stock layouts, and [TP-Link Archer files](docs/TPLINK-ARCHER-PROFILE.md). |
-| `lua5.2` | 40 | Experimental | File structure through inspect and export, plus an unchecked text listing. No structured disassembly, effects, explain or analysis. |
-| `lua5.3` | 47 | Experimental | File structure through inspect and export, plus an unchecked text listing. No EdgeTX profile, structured disassembly, effects or explain. |
-| `lua5.4` | 83 | Experimental | Reads well. Disassembly is checked against official Lua 5.4.8. |
-| `lua5.5` | 85 | Experimental | File structure through inspect and export, plus an unchecked text listing. No structured disassembly, effects, explain or analysis. |
+| `lua5.2` | 40 | Experimental | File structure through inspect and export, plus an unchecked text listing. Also reads OpenTX radio files. No structured disassembly, effects, explain or analysis. |
+| `lua5.3` | 47 | Experimental | File structure through inspect and export, plus an unchecked text listing. Also reads EdgeTX radio and GL.iNet router files. No structured disassembly, effects or explain. |
+| `lua5.4` | 83 | Experimental | Reads well. Disassembly is checked against official Lua 5.4.8. Also reads GL.iNet router files. |
+| `lua5.5` | 85 | Experimental | File structure through inspect and export, plus a text listing whose opcodes and operands are checked against official Lua 5.5.1. No structured disassembly, effects, explain or analysis. |
 
 LuaJIT and Luau use different bytecode formats, and luad doesn't read them.
 `luad capabilities` doesn't list them at all.
@@ -270,11 +270,11 @@ round-trip exactly. The check numbers in Lua 5.3 to 5.5 headers must match exact
 [Machine float semantics](docs/MACHINE-INTERFACE.md#floating-values) has the details.
 
 For Lua 5.2, 5.3 and 5.5, `inspect` and `export --facts prototype,constant,upvalue`
-give you the raw instruction words and how functions nest. You can get an unchecked
-text listing as long as you leave off `--effects`; structured disassembly, instruction
-effects and `explain` refuse these versions. A plain `export` includes instruction
-facts, so it reports these files as failed; asking for an unavailable fact type fails
-before any output. When sorting files from mixed Lua versions, use the `--facts` list
+give you the raw instruction words and how functions nest. You can also get a text
+listing, unchecked on 5.2 and 5.3, as long as you leave off `--effects`; structured
+disassembly, instruction effects and `explain` refuse these versions. A plain `export`
+includes instruction facts, so it reports these files as failed; asking for an
+unavailable fact type fails before any output. When sorting files from mixed Lua versions, use the `--facts` list
 above. The analysis commands refuse these versions outright.
 
 Regression tests cover the fixes made through 0.5.0 to layout handling, operands, which
@@ -325,7 +325,7 @@ actually ran, with dates, separate from what we read in other projects' source a
 docs. Rizin's development branch handles OpenWrt and TP-Link chunks, and unluac-rs
 offers a Rust library, a CLI and a browser workspace. Whether a tool handles a given
 profile, and which gets the right answer, can only be settled by running a specific
-task with pinned versions. `luad` has no EdgeTX profile.
+task with pinned versions.
 
 Before luad is announced, even as experimental, the [roadmap](ROADMAP.md) calls for
 public workflows that are actually useful, plus trials by outside users. What luad

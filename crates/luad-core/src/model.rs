@@ -292,10 +292,10 @@ pub struct Header {
     pub sizeof_sizet: u8,
     /// Declared size of lua_Number in bytes (4 or 8 for currently read layouts).
     pub lua_number_size: u8,
-    /// LUAC_INT test integer (e.g. 0x5678).
+    /// LUAC_INT test integer (e.g. 0x5678), or 0 when the header has none.
     pub luac_int: i64,
 
-    /// LUAC_NUM test float (e.g. 370.5).
+    /// LUAC_NUM test float (e.g. 370.5), or 0.0 when the header has none.
     #[serde(with = "crate::scalar::json_float")]
     #[schemars(schema_with = "crate::scalar::json_float::schema")]
     pub luac_num: f64,

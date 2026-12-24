@@ -314,10 +314,10 @@ Callers of proto:0/28
     <thead><tr><th scope="col">Dialect</th><th scope="col">Opcodes</th><th scope="col">State</th></tr></thead>
     <tbody>
       <tr><td>lua5.1</td><td>38</td><td class="ok">Best tested. Reads stock and LNUM32 layouts, and TP-Link Archer files with renumbered opcodes.</td></tr>
-      <tr><td>lua5.2</td><td>40</td><td>File structure through inspect and export, plus an unchecked text listing. No structured disassembly, effects or explain.</td></tr>
-      <tr><td>lua5.3</td><td>47</td><td>File structure through inspect and export, plus an unchecked text listing. No EdgeTX layout, structured disassembly or explain.</td></tr>
-      <tr><td>lua5.4</td><td>83</td><td>Reads well. Disassembly is checked against official Lua 5.4.8.</td></tr>
-      <tr><td>lua5.5</td><td>85</td><td>File structure through inspect and export, plus an unchecked text listing. No structured disassembly, effects or explain.</td></tr>
+      <tr><td>lua5.2</td><td>40</td><td>File structure through inspect and export, plus an unchecked text listing. Also reads OpenTX radio files. No structured disassembly, effects or explain.</td></tr>
+      <tr><td>lua5.3</td><td>47</td><td>File structure through inspect and export, plus an unchecked text listing. Also reads EdgeTX radio and GL.iNet router files. No structured disassembly or explain.</td></tr>
+      <tr><td>lua5.4</td><td>83</td><td>Reads well. Disassembly is checked against official Lua 5.4.8. Also reads GL.iNet router files.</td></tr>
+      <tr><td>lua5.5</td><td>85</td><td>File structure through inspect and export, plus a text listing whose opcodes and operands are checked against official Lua 5.5.1. No structured disassembly, effects or explain.</td></tr>
       <tr><td>LuaJIT, Luau</td><td>—</td><td class="dim">Different bytecode formats. luad doesn't read them.</td></tr>
     </tbody>
   </table>
@@ -327,7 +327,7 @@ Callers of proto:0/28
     <p>
       For Lua 5.2, 5.3 and 5.5, luad reads raw instruction words and how functions nest,
       through <code>inspect</code> and <code>export --facts prototype,constant,upvalue</code>.
-      You can get an unchecked text listing (without <code>--effects</code>), but structured
+      You can also get a text listing (without <code>--effects</code>; unchecked on 5.2 and 5.3), but structured
       disassembly, effects, <code>explain</code> and the other export facts refuse these
       versions with an error. Passing the layout and malformed-file tests doesn't mean
       every instruction is interpreted correctly, or that every vendor layout works.
@@ -368,8 +368,7 @@ Callers of proto:0/28
     <div class="credit">
       <h4><a href="https://sourceforge.net/projects/unluac/">unluac</a> &amp; <a href="https://github.com/x3zvawq/unluac-rs">unluac-rs</a></h4>
       <p>These two decompilers use the header's declared sizes throughout, so they read
-      32-bit embedded layouts correctly. They also handle EdgeTX chunks, which luad
-      can't yet.</p>
+      32-bit embedded layouts correctly, including EdgeTX radio files.</p>
     </div>
     <div class="credit">
       <h4><a href="https://github.com/rizinorg/rizin">rizin</a></h4>
