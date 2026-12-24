@@ -41,7 +41,7 @@ pub enum MatchBasis {
 }
 
 /// Outcome for one function or pair of functions. The first that applies is reported, so a
-/// changed function may also have a different `stored_as` on each side.
+/// changed or moved function may also have a different `stored_as` on each side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum FunctionStatus {
@@ -49,10 +49,10 @@ pub enum FunctionStatus {
     Changed,
     /// Only register numbers or the declared stack size differ.
     RegistersOnly,
-    /// Equal content stored under a different name.
-    Renamed,
-    /// Equal content under a different parent function.
+    /// Equal content under a different parent function. The name may differ too.
     Moved,
+    /// Equal content stored under a different name by the same parent.
+    Renamed,
     /// Present only in the new chunk.
     Added,
     /// Present only in the old chunk.
@@ -191,7 +191,7 @@ pub struct AlignedDiff {
     pub functions: Vec<FunctionDiff>,
     /// No difference in compared content. Never a claim of equal behavior.
     pub is_identical: bool,
-    /// False when a limit stopped matching or alignment.
+    /// False when a limit stopped matching or alignment, or left entries out of the report.
     pub is_complete: bool,
     /// Content this comparison never looks at.
     pub not_compared: Vec<String>,
@@ -577,18 +577,73 @@ impl Budget {
 struct Matcher<'a, 'b> {
     old: &'b [Function<'a>],
     new: &'b [Function<'a>],
-    old_copies: HashMap<(u32, Option<StoredName>), usize>,
-    new_copies: HashMap<(u32, Option<StoredName>), usize>,
+    old_unpaired: Unpaired,
+    new_unpaired: Unpaired,
     budget: Budget,
     complete: bool,
 }
 
-fn copies(functions: &[Function<'_>]) -> HashMap<(u32, Option<StoredName>), usize> {
-    let mut copies = HashMap::new();
-    for f in functions {
-        *copies.entry((f.digest, f.name)).or_default() += 1;
+/// How many copies of each content one side still has to pair, in total and by name.
+#[derive(Default)]
+struct Unpaired {
+    copies: HashMap<u32, usize>,
+    named: HashMap<(u32, Option<StoredName>), usize>,
+}
+
+impl Unpaired {
+    fn new(functions: &[Function<'_>]) -> Self {
+        let mut unpaired = Self::default();
+        for f in functions {
+            *unpaired.copies.entry(f.digest).or_default() += 1;
+            *unpaired.named.entry((f.digest, f.name)).or_default() += 1;
+        }
+        unpaired
     }
-    copies
+
+    fn remove(&mut self, f: &Function<'_>) {
+        for count in [
+            self.copies.get_mut(&f.digest),
+            self.named.get_mut(&(f.digest, f.name)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *count = count.saturating_sub(1);
+        }
+    }
+
+    /// The functions in `left` that `self`'s side can spare for an inexact match, because
+    /// the `other` side has too few exact copies for all of them. Those that would keep
+    /// their name in an exact match are spared last.
+    fn spare(&self, other: &Self, functions: &[Function<'_>], left: &[usize]) -> Vec<usize> {
+        let count = |side: &Self, digest| side.copies.get(&digest).copied().unwrap_or(0);
+        let mut named = HashMap::new();
+        let mut keeps_name = Vec::new();
+        for &f in left {
+            let key = (functions[f].digest, functions[f].name);
+            let available = other.named.get(&key).copied().unwrap_or(0);
+            let used: &mut usize = named.entry(key).or_default();
+            *used += 1;
+            keeps_name.push(*used <= available);
+        }
+        let mut surplus: HashMap<u32, usize> = HashMap::new();
+        let mut spared = vec![false; left.len()];
+        for names_kept in [false, true] {
+            // Among equals the first ones created keep the exact copies.
+            for (at, &f) in left.iter().enumerate().rev() {
+                let digest = functions[f].digest;
+                let surplus = surplus
+                    .entry(digest)
+                    .or_insert_with(|| count(self, digest).saturating_sub(count(other, digest)));
+                if keeps_name[at] == names_kept && *surplus > 0 {
+                    *surplus -= 1;
+                    spared[at] = true;
+                }
+            }
+        }
+        let kept = left.iter().zip(spared);
+        kept.filter_map(|(&f, spare)| spare.then_some(f)).collect()
+    }
 }
 
 impl Matcher<'_, '_> {
@@ -608,10 +663,10 @@ impl Matcher<'_, '_> {
         let mut new_left = news[new_parent].ordered_children.clone();
         let mut pairs = Vec::new();
 
-        // Children created by the same instruction once child identity is ignored.
+        // How many instructions that match, child identity aside, create both children.
         let shape = |f: &Function<'_>| -> Vec<u64> { f.shape.iter().map(|&t| t.into()).collect() };
         let (a, b) = (&olds[old_parent], &news[new_parent]);
-        let mut same_site: HashMap<usize, usize> = HashMap::new();
+        let mut shared_sites: HashMap<(usize, usize), usize> = HashMap::new();
         if !old_left.is_empty() && !new_left.is_empty() {
             let sites = align(&shape(a), &shape(b), &mut self.budget.work).unwrap_or_default();
             let child = |f: &Function<'_>, pc| {
@@ -622,44 +677,76 @@ impl Matcher<'_, '_> {
             };
             for (x, y) in sites {
                 if let (Some(o), Some(n)) = (child(a, x), child(b, y)) {
-                    same_site.entry(o).or_insert(n);
+                    *shared_sites.entry((o, n)).or_default() += 1;
                 }
             }
         }
+        let place = |children: &[usize]| -> HashMap<usize, usize> {
+            children
+                .iter()
+                .enumerate()
+                .map(|(at, &f)| (f, at))
+                .collect()
+        };
+        let (old_place, new_place) = (place(&old_left), place(&new_left));
+        let mut by_sites: Vec<(usize, usize)> = shared_sites
+            .keys()
+            .copied()
+            .filter(|&(o, n)| olds[o].digest == news[n].digest)
+            .collect();
+        by_sites.sort_unstable_by_key(|pair| {
+            let sites = std::cmp::Reverse(shared_sites[pair]);
+            (sites, old_place[&pair.0], new_place[&pair.1])
+        });
 
-        // Equal content first. Among equal functions prefer the same name, then the same
-        // creating instruction, then order of first use.
-        for (by_name, by_site) in [(true, true), (true, false), (false, true), (false, false)] {
+        // Equal content first. Among equal functions prefer the same name, then the most
+        // shared creating instructions, then order of first use.
+        let (mut used_old, mut used_new) = (HashSet::new(), HashSet::new());
+        for by_name in [true, false] {
             let key = |f: &Function<'_>| (f.digest, if by_name { f.name } else { None });
+            let mut exact = Vec::new();
+            for &(o, n) in &by_sites {
+                if key(&olds[o]) == key(&news[n])
+                    && !used_old.contains(&o)
+                    && !used_new.contains(&n)
+                {
+                    used_old.insert(o);
+                    used_new.insert(n);
+                    exact.push((o, n));
+                }
+            }
             let mut waiting: HashMap<_, VecDeque<usize>> = HashMap::new();
-            for &n in &new_left {
+            for &n in new_left.iter().filter(|n| !used_new.contains(n)) {
                 waiting.entry(key(&news[n])).or_default().push_back(n);
             }
-            let available: HashSet<usize> = new_left.iter().copied().collect();
-            let mut taken = HashSet::new();
-            old_left.retain(|&o| {
-                let found = if by_site {
-                    let site = same_site.get(&o).copied();
-                    site.filter(|n| !taken.contains(n) && key(&olds[o]) == key(&news[*n]))
-                        .filter(|n| available.contains(n))
-                } else {
-                    let queue = waiting.get_mut(&key(&olds[o]));
-                    queue.and_then(VecDeque::pop_front)
-                };
-                let Some(n) = found else {
-                    return true;
-                };
-                taken.insert(n);
+            for &o in &old_left {
+                if used_old.contains(&o) {
+                    continue;
+                }
+                let queue = waiting.get_mut(&key(&olds[o]));
+                if let Some(n) = queue.and_then(VecDeque::pop_front) {
+                    used_old.insert(o);
+                    used_new.insert(n);
+                    exact.push((o, n));
+                }
+            }
+            for (o, n) in exact {
+                for f in subtree(olds, o) {
+                    self.old_unpaired.remove(&olds[f]);
+                }
+                for f in subtree(news, n) {
+                    self.new_unpaired.remove(&news[f]);
+                }
                 pairs.push(Pairing {
                     old: o,
                     new: n,
                     basis: MatchBasis::Content,
                     similarity: None,
                 });
-                false
-            });
-            new_left.retain(|n| !taken.contains(n));
+            }
         }
+        old_left.retain(|o| !used_old.contains(o));
+        new_left.retain(|n| !used_new.contains(n));
 
         let unique = |functions: &[Function<'_>], left: &[usize]| {
             let mut names: HashMap<StoredName, Option<usize>> = HashMap::new();
@@ -683,6 +770,8 @@ impl Matcher<'_, '_> {
             match (old_names.get(&name), new_names.get(&name)) {
                 (Some(Some(_)), Some(Some(n))) => {
                     taken.insert(*n);
+                    self.old_unpaired.remove(&olds[o]);
+                    self.new_unpaired.remove(&news[*n]);
                     pairs.push(Pairing {
                         old: o,
                         new: *n,
@@ -696,15 +785,11 @@ impl Matcher<'_, '_> {
         });
         new_left.retain(|n| !taken.contains(n));
 
-        // A function whose exact copy sits under another parent has moved. Don't let a
-        // merely similar neighbor claim either end of the move.
-        let (old_copies, new_copies) = (&self.old_copies, &self.new_copies);
-        let count = |copies: &HashMap<_, usize>, f: &Function<'_>| {
-            copies.get(&(f.digest, f.name)).copied().unwrap_or(0)
-        };
-        let stays = |f: &Function<'_>, own, other| count(other, f) < count(own, f).max(1);
-        old_left.retain(|&o| stays(&olds[o], old_copies, new_copies));
-        new_left.retain(|&n| stays(&news[n], new_copies, old_copies));
+        // A function whose exact copy sits under another parent has moved. Reserve both ends
+        // of the move, so that a merely similar neighbor can't claim either.
+        let spare_old = self.old_unpaired.spare(&self.new_unpaired, olds, &old_left);
+        let spare_new = self.new_unpaired.spare(&self.old_unpaired, news, &new_left);
+        let (old_left, new_left) = (spare_old, spare_new);
 
         let mut candidates = Vec::new();
         let sorted = |functions: &[Function<'_>], f: usize| {
@@ -734,15 +819,18 @@ impl Matcher<'_, '_> {
                 for (j, b) in new_tokens.iter().enumerate() {
                     let score = shared_share(a, b);
                     if score >= MIN_SIMILARITY {
-                        let elsewhere = same_site.get(&old_left[i]) != Some(&new_left[j]);
-                        candidates.push((score, elsewhere, i, j));
+                        let pair = (old_left[i], new_left[j]);
+                        let sites = shared_sites.get(&pair).copied().unwrap_or(0);
+                        candidates.push((score, sites, i, j));
                     }
                 }
             }
         }
+        // Ties go to the candidates nearest in order, whichever file is the old one.
         candidates.sort_by(|a, b| {
-            b.0.total_cmp(&a.0)
-                .then((a.1, a.2, a.3).cmp(&(b.1, b.2, b.3)))
+            let order = |c: &(f64, usize, usize, usize)| (c.2.abs_diff(c.3), c.2 + c.3, c.2);
+            let better = b.0.total_cmp(&a.0).then(b.1.cmp(&a.1));
+            better.then_with(|| order(a).cmp(&order(b)))
         });
         let (mut used_old, mut used_new) =
             (vec![false; old_left.len()], vec![false; new_left.len()]);
@@ -751,6 +839,8 @@ impl Matcher<'_, '_> {
                 continue;
             }
             (used_old[i], used_new[j]) = (true, true);
+            self.old_unpaired.remove(&olds[old_left[i]]);
+            self.new_unpaired.remove(&news[new_left[j]]);
             pairs.push(Pairing {
                 old: old_left[i],
                 new: new_left[j],
@@ -1122,7 +1212,7 @@ fn subtree(functions: &[Function<'_>], root: usize) -> Vec<usize> {
     let mut pending = vec![root];
     while let Some(f) = pending.pop() {
         out.push(f);
-        pending.extend(functions[f].children.iter().rev());
+        pending.extend(functions[f].ordered_children.iter().rev());
     }
     out
 }
@@ -1192,8 +1282,8 @@ pub fn align_chunks(old: &Chunk, new: &Chunk) -> Result<AlignedDiff, AlignError>
     let mut matcher = Matcher {
         old: &olds,
         new: &news,
-        old_copies: copies(&olds),
-        new_copies: copies(&news),
+        old_unpaired: Unpaired::new(&olds),
+        new_unpaired: Unpaired::new(&news),
         budget: Budget {
             work: WORK_BUDGET,
             listed: MAX_LISTED,
@@ -1237,8 +1327,16 @@ pub fn align_chunks(old: &Chunk, new: &Chunk) -> Result<AlignedDiff, AlignError>
             old_ids.insert(child.old, id);
             new_ids.insert(child.new, id);
         }
-        lost.extend(a.children.iter().filter(|c| !old_ids.contains_key(c)));
-        gained.extend(b.children.iter().filter(|c| !new_ids.contains_key(c)));
+        lost.extend(
+            a.ordered_children
+                .iter()
+                .filter(|c| !old_ids.contains_key(c)),
+        );
+        gained.extend(
+            b.ordered_children
+                .iter()
+                .filter(|c| !new_ids.contains_key(c)),
+        );
         match compare_pair(a, b, &pair, (&old_ids, &new_ids), &mut matcher.budget) {
             Some(diff) => {
                 matcher.complete &= diff.alignment_complete;
@@ -1256,48 +1354,45 @@ pub fn align_chunks(old: &Chunk, new: &Chunk) -> Result<AlignedDiff, AlignError>
     };
     let lost = all_within(&olds, &lost);
     let gained = all_within(&news, &gained);
-    let mut arrivals: HashMap<u32, VecDeque<usize>> = HashMap::new();
-    for &n in &gained {
-        arrivals.entry(news[n].digest).or_default().push_back(n);
-    }
     let old_sizes = subtree_sizes(&olds);
     let mut by_size = lost.clone();
-    // Among equals, those that keep their name choose first.
-    let arriving: HashSet<_> = gained
-        .iter()
-        .map(|&n| (news[n].digest, news[n].name))
-        .collect();
-    by_size.sort_by_key(|&o| {
-        let keeps_name = arriving.contains(&(olds[o].digest, olds[o].name));
-        (std::cmp::Reverse(old_sizes[o]), !keeps_name)
-    });
-    let mut arrivals_by_name: HashMap<_, VecDeque<usize>> = HashMap::new();
-    for &n in &gained {
-        let key = (news[n].digest, news[n].name);
-        arrivals_by_name.entry(key).or_default().push_back(n);
-    }
+    by_size.sort_by_key(|&o| std::cmp::Reverse(old_sizes[o]));
     let (mut left, mut arrived) = (HashSet::new(), HashSet::new());
-    for o in by_size {
-        if left.contains(&o) {
-            continue;
+    let queues = |by_name: bool| {
+        let key = move |f: &Function<'_>| (f.digest, if by_name { f.name } else { None });
+        let mut queues: HashMap<_, VecDeque<usize>> = HashMap::new();
+        for &n in &gained {
+            queues.entry(key(&news[n])).or_default().push_back(n);
         }
-        let next = |queue: Option<&mut VecDeque<usize>>| {
-            let queue = queue?;
-            std::iter::from_fn(|| queue.pop_front()).find(|n| !arrived.contains(n))
-        };
-        let named = next(arrivals_by_name.get_mut(&(olds[o].digest, olds[o].name)));
-        let Some(n) = named.or_else(|| next(arrivals.get_mut(&olds[o].digest))) else {
-            continue;
-        };
-        left.extend(subtree(&olds, o));
-        arrived.extend(subtree(&news, n));
-        summary.unchanged += old_sizes[o] - 1;
-        functions.push(FunctionDiff {
-            matched_by: Some(MatchBasis::Content),
-            old: Some(function_ref(&olds[o])),
-            new: Some(function_ref(&news[n])),
-            ..FunctionDiff::empty(FunctionStatus::Moved)
-        });
+        (key, queues)
+    };
+    let (named, unnamed) = (queues(true), queues(false));
+    let mut passes = [named, unnamed];
+    for group in by_size.chunk_by(|&a, &b| old_sizes[a] == old_sizes[b]) {
+        // Within one size, everything that can keep its name does so first.
+        for (key, queues) in &mut passes {
+            for &o in group {
+                if left.contains(&o) {
+                    continue;
+                }
+                let Some(queue) = queues.get_mut(&key(&olds[o])) else {
+                    continue;
+                };
+                let next = std::iter::from_fn(|| queue.pop_front());
+                let Some(n) = next.into_iter().find(|n| !arrived.contains(n)) else {
+                    continue;
+                };
+                left.extend(subtree(&olds, o));
+                arrived.extend(subtree(&news, n));
+                summary.unchanged += old_sizes[o] - 1;
+                functions.push(FunctionDiff {
+                    matched_by: Some(MatchBasis::Content),
+                    old: Some(function_ref(&olds[o])),
+                    new: Some(function_ref(&news[n])),
+                    ..FunctionDiff::empty(FunctionStatus::Moved)
+                });
+            }
+        }
     }
     for &o in lost.iter().filter(|o| !left.contains(o)) {
         functions.push(one_sided(
@@ -1342,6 +1437,7 @@ pub fn align_chunks(old: &Chunk, new: &Chunk) -> Result<AlignedDiff, AlignError>
         not_compared: [
             "source names, line numbers, and names of local and captured variables",
             "unused instruction bits",
+            "how a constant's value is encoded, such as a nonstandard byte for true",
             "constant-pool order and function numbering",
         ]
         .map(String::from)

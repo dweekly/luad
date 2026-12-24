@@ -94,7 +94,7 @@
           }
         },
         "is_complete": {
-          "description": "False when a limit stopped matching or alignment.",
+          "description": "False when a limit stopped matching or alignment, or left entries out of the report.",
           "type": "boolean"
         },
         "is_identical": {
@@ -494,7 +494,7 @@
       }
     },
     "FunctionStatus": {
-      "description": "Outcome for one function or pair of functions. The first that applies is reported, so a changed function may also have a different `stored_as` on each side.",
+      "description": "Outcome for one function or pair of functions. The first that applies is reported, so a changed or moved function may also have a different `stored_as` on each side.",
       "oneOf": [
         {
           "description": "Compared content differs.",
@@ -511,17 +511,17 @@
           ]
         },
         {
-          "description": "Equal content stored under a different name.",
-          "type": "string",
-          "enum": [
-            "renamed"
-          ]
-        },
-        {
-          "description": "Equal content under a different parent function.",
+          "description": "Equal content under a different parent function. The name may differ too.",
           "type": "string",
           "enum": [
             "moved"
+          ]
+        },
+        {
+          "description": "Equal content stored under a different name by the same parent.",
+          "type": "string",
+          "enum": [
+            "renamed"
           ]
         },
         {

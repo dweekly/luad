@@ -179,6 +179,8 @@ fn a_retargeted_jump_is_reported() {
     let changes = &diff.functions[0].jump_changes;
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].new_target, changes[0].old_target + 1);
+    assert_eq!((changes[0].old_pc, changes[0].new_pc), (jump, jump));
+    assert!(!changes[0].registers_differ);
     assert!(diff.functions[0].instruction_hunks.is_empty());
 }
 
@@ -343,6 +345,10 @@ fn command_reports_offsets_that_hold_the_named_words() {
     let text = String::from_utf8(run(&["diff", "--align", old, new]).stdout).unwrap();
     assert!(text.lines().count() < 100, "{text}");
     assert!(text.contains("removed .__newindex proto:0/5"), "{text}");
+    let coxpcall = &document["data"]["functions"][2]["instruction_hunks"][0]["removed"];
+    assert_eq!(coxpcall[8]["text"], "SETTABLE R6 R5 R7");
+    let not_compared = document["data"]["not_compared"].to_string();
+    assert!(not_compared.contains("names of local and captured variables"));
 }
 
 #[test]
@@ -435,6 +441,16 @@ fn a_changed_number_model_is_not_equality() {
     let output = run(&["diff", "--align", old, new, "--format", "json"]);
     let document: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(document["data"]["is_identical"], false);
+    // Without a numeric constant, the header is the only difference.
+    let source = "return x / y";
+    let mut bytes = compile_source_lua51(source, true).unwrap();
+    std::fs::write(&paths[0], &bytes).unwrap();
+    bytes[11] = 1;
+    std::fs::write(&paths[1], &bytes).unwrap();
+    let output = run(&["diff", "--align", old, new, "--format", "json"]);
+    let only_header: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(only_header["data"]["functions"], serde_json::json!([]));
+    assert_eq!(only_header["data"]["is_identical"], false);
     let changes = document["data"]["header_changes"].as_array().unwrap();
     assert!(
         changes[0].as_str().unwrap().starts_with("layout: "),
@@ -608,7 +624,13 @@ fn stored_nan_bits_and_large_whole_numbers_are_compared() {
     // Both 4-byte NaNs widen to the same 8-byte value on some machines.
     old.main_proto.constants[0].value = number(f64::NAN, "0100807f");
     new.main_proto.constants[0].value = number(f64::NAN, "0100c07f");
-    assert!(!align_chunks(&old, &new).unwrap().is_identical);
+    let diff = align_chunks(&old, &new).unwrap();
+    assert!(!diff.is_identical);
+    let root = &diff.functions[0];
+    assert_eq!(root.constants_removed, ["nan (0x0100807f)"]);
+    assert_eq!(root.constants_added, ["nan (0x0100c07f)"]);
+    let hunk = &root.instruction_hunks[0];
+    assert_eq!(hunk.removed[0].text, "LOADK R0 nan (0x0100807f)");
 
     let whole = |val: i64| ConstantValue::Integer {
         val,
@@ -664,6 +686,27 @@ fn limits_are_reported_as_an_incomplete_comparison() {
     let left_out = added.omitted.as_ref().unwrap().added_constants;
     assert_eq!(added.constants_added.len() + left_out, 60_000);
     assert!(added.constants_added.len() < 50_000 && !diff.is_complete);
+
+    // Changed jumps count too: 50,001 that differ, in one function that aligns fully.
+    let words = |distance| {
+        let mut chunk = parse("local a = b");
+        let word = chunk.main_proto.instructions[0].clone();
+        chunk.main_proto.instructions = vec![word; 50_004];
+        for pc in 0..50_004 {
+            let word = match pc {
+                0..=50_000 => jump(22, 0, 50_001 - pc as i32 + distance),
+                50_003 => abc(30, 0, 1, 0),
+                _ => abc(0, 0, 0, 0),
+            };
+            set_word(&mut chunk.main_proto, pc, word);
+        }
+        chunk
+    };
+    let diff = align_chunks(&words(0), &words(-1)).unwrap();
+    let root = &diff.functions[0];
+    assert!(root.alignment_complete && !diff.is_complete);
+    assert_eq!(root.jump_changes.len(), 50_000);
+    assert_eq!(root.omitted.as_ref().unwrap().jump_changes, 1);
 
     // Every pair of these functions is equally similar.
     let functions = "function() end,".repeat(4_000);
@@ -795,4 +838,189 @@ fn a_changed_skip_is_reported_with_the_jumps() {
         panic!("{:?}", diff.functions)
     };
     assert_eq!((change.old_target, change.new_target), (2, 2));
+}
+
+/// A main function that creates these children in this order. Each child loads one number.
+fn closures(children: &[f64], sites: &[usize]) -> Chunk {
+    let functions = "function() return 1 end,".repeat(children.len());
+    let mut chunk = parse(&format!("return {{{functions}}}"));
+    let main = &mut chunk.main_proto;
+    for (child, value) in main.protos.iter_mut().zip(children) {
+        child.constants[0].value = ConstantValue::Float {
+            val: *value,
+            raw_hex: hex::encode(value.to_le_bytes()),
+            is_nan: false,
+            is_inf: false,
+        };
+    }
+    let word = main.instructions[0].clone();
+    main.instructions = vec![word; sites.len() + 1];
+    for (pc, child) in sites.iter().enumerate() {
+        set_word(main, pc, 36 | (*child as u32) << 14);
+    }
+    set_word(main, sites.len(), abc(30, 0, 1, 0));
+    let (_, findings) = luad_dialect_lua51::validate_chunk_lua51(&chunk);
+    assert!(findings.is_empty(), "{findings:?}");
+    chunk
+}
+
+#[test]
+fn the_most_shared_creating_instructions_decide_between_equal_functions() {
+    for repeats in [3, 1_001] {
+        let sites = |second: usize| [&[0, second][..], &vec![1; repeats]].concat();
+        let old = closures(&[1.0, 1.0], &sites(1));
+        let new = closures(&[2.0, 1.0], &sites(0));
+        for (a, b) in [(&old, &new), (&new, &old)] {
+            let diff = align_chunks(a, b).unwrap();
+            assert!(diff.is_complete);
+            let [root, child] = &diff.functions[..] else {
+                panic!("{:?}", diff.summary)
+            };
+            let [hunk] = &root.instruction_hunks[..] else {
+                panic!()
+            };
+            assert_eq!((hunk.removed.len(), hunk.added.len()), (1, 1));
+            assert_eq!((hunk.removed[0].pc, hunk.added[0].pc), (1, 1));
+            for side in [&child.old, &child.new] {
+                assert_eq!(side.as_ref().unwrap().id.to_string(), "proto:0/0");
+            }
+        }
+    }
+}
+
+/// `(status, old name, new name)` for every function except the main one.
+fn moves(old: &str, new: &str) -> Vec<(FunctionStatus, String, String)> {
+    let rows = outline(&compare(old, new)).into_iter();
+    let nested = rows.filter(|row| row.1 != Some(MatchBasis::Root));
+    nested
+        .map(|(status, _, old, new)| (status, old, new))
+        .collect()
+}
+
+#[test]
+fn exact_copies_are_paired_before_similar_functions() {
+    use FunctionStatus::{Added, Changed, Moved, Removed};
+    let row = |status, old: &str, new: &str| (status, old.to_string(), new.to_string());
+    let (old, new) = (
+        "function g() return 1 end",
+        "function f() function h() return 1 end return 1 end",
+    );
+    assert_eq!(
+        moves(old, new),
+        [row(Added, "absent", "f"), row(Moved, "g", "h")]
+    );
+    assert_eq!(
+        moves(new, old),
+        [row(Moved, "h", "g"), row(Removed, "f", "absent")]
+    );
+    // Two copies and one place to go. The other copy is free to match `k`.
+    let (old, new) = (
+        "function g() return 1 end function g() return 1 end",
+        "function f() function g() return 1 end return 1 end function k() return 2 end",
+    );
+    let found = moves(old, new);
+    assert!(found.contains(&row(Moved, "g", "g")), "{found:?}");
+    assert_eq!(found.iter().filter(|r| r.0 == Changed).count(), 1);
+    let found = moves(new, old);
+    assert!(found.contains(&row(Moved, "g", "g")), "{found:?}");
+    // Every copy that can keep its name does.
+    let (g, h) = ("function g() return 1 end", "function h() return 1 end");
+    let new = format!("function f() {g} {h} end");
+    for old in [format!("{g} {g} {h}"), format!("{h} {g} {g}")] {
+        assert_eq!(
+            moves(&old, &new),
+            [
+                row(Added, "absent", "f"),
+                row(Moved, "g", "g"),
+                row(Moved, "h", "h"),
+                row(Removed, "g", "absent"),
+            ]
+        );
+    }
+}
+
+/// Number the children of every function differently without changing what it means.
+fn renumber(proto: &mut Prototype, random: &mut impl FnMut(usize) -> usize) {
+    let mut order: Vec<usize> = (0..proto.protos.len()).collect();
+    for at in (1..order.len()).rev() {
+        order.swap(at, random(at + 1));
+    }
+    let old = std::mem::take(&mut proto.protos);
+    proto.protos = order.iter().map(|&child| old[child].clone()).collect();
+    for word in &mut proto.instructions {
+        if word.raw_word & 0x3f == 36 {
+            let child = (word.raw_word >> 14) as usize;
+            let new = order.iter().position(|&old| old == child).unwrap();
+            word.raw_word = word.raw_word & 0x3fff | (new as u32) << 14;
+        }
+    }
+    let children = proto.protos.iter_mut();
+    children.for_each(|child| renumber(child, random));
+}
+
+/// Function numbering is not compared, so it must not change what is reported either. Few
+/// bodies and names make most functions here duplicates of others.
+#[test]
+fn numbering_never_changes_the_report() {
+    let mut seed = 1u64;
+    let mut random = move |below: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as usize % below
+    };
+    fn functions(depth: usize, random: &mut impl FnMut(usize) -> usize) -> String {
+        let one = |random: &mut _| {
+            let random: &mut dyn FnMut(usize) -> usize = random;
+            let name = ["f", "g", "h"][random(3)];
+            let body = ["", "return 1", "return 2", "return x(1, 2)"][random(4)];
+            (name, body)
+        };
+        let count = random(5);
+        let mut out = String::new();
+        for _ in 0..count {
+            let (name, body) = one(random);
+            let nested = if depth < 2 && random(3) == 0 {
+                functions(depth + 1, random)
+            } else {
+                String::new()
+            };
+            out += &format!("function {name}() {nested} {body} end ");
+        }
+        out
+    }
+    for case in 0..400 {
+        let old = parse(&functions(0, &mut random));
+        let new = parse(&functions(0, &mut random));
+        let expected = align_chunks(&old, &new).unwrap();
+        let (mut old2, mut new2) = (old.clone(), new.clone());
+        renumber(&mut old2.main_proto, &mut random);
+        renumber(&mut new2.main_proto, &mut random);
+        assert!(align_chunks(&old, &old2).unwrap().is_identical, "{case}");
+        let found = align_chunks(&old2, &new2).unwrap();
+        let sorted = |diff: &AlignedDiff| {
+            let mut rows: Vec<String> = diff
+                .functions
+                .iter()
+                .map(|f| {
+                    let name = |side: &Option<luad_analysis::FunctionRef>| {
+                        side.as_ref()
+                            .map(|f| (f.stored_as.clone(), f.instruction_count))
+                    };
+                    let sides = (name(&f.old), name(&f.new));
+                    format!(
+                        "{:?} {:?} {:?} {sides:?}",
+                        f.status, f.matched_by, f.similarity
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+        assert_eq!(sorted(&expected), sorted(&found), "{case}");
+        assert_eq!(expected.summary, found.summary, "{case}");
+        // No exact copy is left on both sides unless something larger claimed one of them.
+        let backward = align_chunks(&new, &old).unwrap().summary;
+        let forward = expected.summary;
+        let difference = |s: &luad_analysis::AlignmentSummary| s.added as i64 - s.removed as i64;
+        assert_eq!(difference(&forward), -difference(&backward), "{case}");
+    }
 }

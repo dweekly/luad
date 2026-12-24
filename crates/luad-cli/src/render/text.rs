@@ -1260,7 +1260,7 @@ pub fn render_aligned_diff(
         writeln!(
             writer,
             "{}",
-            "Incomplete: a limit was reached, so some pairs, alignments or instructions are missing."
+            "Incomplete: a limit was reached, so some differences are missing or shown as larger blocks."
                 .yellow()
         )?;
     }

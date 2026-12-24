@@ -496,7 +496,7 @@ own schema, `luad schema diff-align`. Formats are `text` and `json`. It can't be
 with `--semantic`, and other dialects exit 4.
 
 - `functions` lists only functions with a difference. `status` is `changed`,
-  `registers-only`, `renamed`, `moved`, `added` or `removed`: the first of these that
+  `registers-only`, `moved`, `renamed`, `added` or `removed`: the first of these that
   applies. A changed or moved function can also have been renamed, which shows as a
   different `stored_as` on each side. A changed nested function does not make its parent
   `changed`. Entries follow the new file, parents first, then the removed functions.
