@@ -3,44 +3,41 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
-
-use colored::Colorize;
+use std::path::{Path, PathBuf};
 
 use crate::args::ConvertArgs;
 use crate::exit_codes::ExitCode;
-use crate::folder::{collect, read, unreadable, Failure, Input, OtherFiles, MAX_PATHS};
+use crate::folder::{collect, read, report, unreadable, Failure, Input, OtherFiles, MAX_PATHS};
 
 /// Writes a standard copy of every compiled file below `args.file` to the same place below
 /// `args.output`, which must not exist yet. A file that can't be converted is reported and
 /// the others are still written.
 pub(crate) fn convert_folder(args: &ConvertArgs, writer: &mut impl Write) -> io::Result<ExitCode> {
-    let (from, to) = (Path::new(&args.file), Path::new(&args.output));
+    let from = Path::new(&args.file);
+    // Without a final `/`, which would create the folder that a dangling link points to.
+    let to = &Path::new(&args.output).components().collect::<PathBuf>();
     let mut inputs = Vec::new();
     let mut others = OtherFiles::default();
     // Everything is found first, so an output folder inside the input is not converted again.
     if !collect(from, &mut MAX_PATHS.clone(), &mut inputs, &mut others) {
-        eprintln!(
-            "{}: {} holds more than {MAX_PATHS} files and folders",
-            "error".red(),
+        report(format_args!(
+            "{} holds more than {MAX_PATHS} files and folders",
             args.file
-        );
+        ));
         return Ok(ExitCode::LimitExceeded);
     }
     if inputs.is_empty() {
-        eprintln!(
-            "{}: {} holds no compiled Lua files",
-            "error".red(),
-            args.file
-        );
+        report(format_args!(
+            "{} holds no compiled Lua, only {} other files, {} of them named .lua",
+            args.file, others.count, others.named_lua
+        ));
         return Ok(ExitCode::InvalidInput);
     }
     if let Err(error) = fs::create_dir(to) {
-        eprintln!(
-            "{}: could not create the folder '{}': {error}",
-            "error".red(),
+        report(format_args!(
+            "could not create the folder '{}': {error}",
             args.output
-        );
+        ));
         return Ok(ExitCode::IoError);
     }
 
@@ -66,44 +63,70 @@ pub(crate) fn convert_folder(args: &ConvertArgs, writer: &mut impl Write) -> io:
                 with_trailing_bytes += usize::from(has_trailing_bytes);
             }
             Err((code, message, _)) => {
-                eprintln!("{}: {}: {message}", "error".red(), path.display());
+                report(format_args!("{}: {message}", path.display()));
                 first_failure.get_or_insert(code);
                 failed += 1;
             }
         }
     }
 
-    for (dialect, files) in &converted {
-        writeln!(
-            writer,
-            "Converted {files} files from {dialect} to lua5.1, {}-byte size_t.",
-            args.size_t
-        )?;
+    let code = first_failure.unwrap_or(ExitCode::Success);
+    let summary = Summary {
+        converted,
+        with_trailing_bytes,
+        failed,
+        others,
+    };
+    match summary.write(args, writer) {
+        // Nothing reads the summary, but the exit code still says whether a file failed.
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(code),
+        written => written.map(|()| code),
     }
-    if !converted.is_empty() {
-        writeln!(
-            writer,
-            "The copies are in {}. Instructions, constants and debug data match the originals.",
-            args.output
-        )?;
+}
+
+struct Summary {
+    /// Files converted, by the profile they were read as.
+    converted: BTreeMap<String, usize>,
+    with_trailing_bytes: usize,
+    failed: usize,
+    others: OtherFiles,
+}
+
+impl Summary {
+    fn write(&self, args: &ConvertArgs, writer: &mut impl Write) -> io::Result<()> {
+        for (dialect, files) in &self.converted {
+            writeln!(
+                writer,
+                "Converted {files} files from {dialect} to lua5.1, {}-byte size_t.",
+                args.size_t
+            )?;
+        }
+        if !self.converted.is_empty() {
+            writeln!(
+                writer,
+                "The copies are in {}. Instructions, constants and debug data match the originals.",
+                args.output
+            )?;
+        }
+        if self.with_trailing_bytes > 0 {
+            writeln!(
+                writer,
+                "Left out the bytes after the end of the chunk in {} files.",
+                self.with_trailing_bytes
+            )?;
+        }
+        if self.failed > 0 {
+            writeln!(writer, "{} files could not be converted.", self.failed)?;
+        }
+        if self.others.count > 0 {
+            writeln!(
+                writer,
+                "Skipped {} files that aren't compiled Lua, {} of them named .lua.",
+                self.others.count, self.others.named_lua
+            )?;
+        }
+        writer.flush()
     }
-    if with_trailing_bytes > 0 {
-        writeln!(
-            writer,
-            "Left out the bytes after the end of the chunk in {with_trailing_bytes} files."
-        )?;
-    }
-    if failed > 0 {
-        writeln!(writer, "{failed} files could not be converted.")?;
-    }
-    if others.count > 0 {
-        writeln!(
-            writer,
-            "Skipped {} files that aren't compiled Lua, {} of them named .lua.",
-            others.count, others.named_lua
-        )?;
-    }
-    Ok(first_failure.unwrap_or(ExitCode::Success))
 }
 
 /// Returns the profile the file was read as, and whether bytes after the chunk were left out.

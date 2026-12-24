@@ -1,12 +1,20 @@
 //! Finding and reading the compiled Lua files in a folder.
 
+use std::fmt::Display;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
+use colored::Colorize;
 use luad_core::envelope::JsonlRecordContext;
 
 use crate::exit_codes::ExitCode;
+
+/// Name a problem on stderr. The run goes on when nothing reads it, as after `2>&1 | head`,
+/// because the other files still matter.
+pub(crate) fn report(problem: impl Display) {
+    let _ = writeln!(io::stderr(), "{}: {problem}", "error".red());
+}
 
 /// Most files and folders that one run looks at, as for `--input-list`.
 pub(crate) const MAX_PATHS: usize = 1_000_000;
@@ -29,9 +37,14 @@ pub(crate) struct OtherFiles {
 
 /// Whether a file starts like a compiled chunk, with or without a `#!` line before it.
 fn starts_like_bytecode(path: &Path) -> io::Result<bool> {
+    let limit = luad_core::limits::ResourceLimits::default().max_input_bytes as u64;
+    let mut file = io::BufReader::new(fs::File::open(path)?.take(limit));
+    if file.fill_buf()?.first() == Some(&b'#') {
+        file.skip_until(b'\n')?;
+    }
     let mut start = Vec::new();
-    fs::File::open(path)?.take(4096).read_to_end(&mut start)?;
-    Ok(start[super::script_line_length(&start)..].starts_with(b"\x1bLua"))
+    file.take(4).read_to_end(&mut start)?;
+    Ok(start == b"\x1bLua")
 }
 
 /// What a folder holds, in reverse name order. Takes as many entries as there is `room` for,

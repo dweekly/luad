@@ -529,8 +529,9 @@ and writes each copy to the same place below `COPIES`, which must not exist yet.
 found as `calls` finds them: by how they start, whatever their name, without following links
 inside the folder. Each file's format is worked out separately unless `--dialect` names one.
 A file that can't be converted is reported on stderr, the others are still written, and the
-exit code is that of the first failure. A folder without compiled Lua exits 1 and creates
-nothing.
+exit code is that of the first failure. `COPIES` then stays, with the copies that were made.
+A folder without compiled Lua exits 1 and creates nothing. Nothing else should change either
+folder while luad runs: it doesn't guard against files or links swapped in meanwhile.
 
 ### `callees`
 

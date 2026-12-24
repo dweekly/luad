@@ -405,41 +405,104 @@ fn a_folder_is_converted_file_by_file() {
     // Inside the input, to check that copies are not converted again.
     let to = from.join("standard");
     std::fs::create_dir_all(from.join("usr/lib/lua")).unwrap();
-    let stock = compile_source_lua51("print('a')", true).unwrap();
-    let (vendor, _) = vendor_build(&stock, true);
-    let with_script_line = [b"#!/usr/bin/lua\n", &vendor[..]].concat();
-    std::fs::write(from.join("usr/lib/lua/a.lua"), &vendor).unwrap();
-    std::fs::write(from.join("script"), with_script_line).unwrap();
+    let mut stock = Vec::new();
+    // The first line, if any, is longer than one read.
+    let script_line = format!("#!{}\n", "x".repeat(20_000));
+    for (name, before, renumber) in [
+        ("usr/lib/lua/a.lua", "", true),
+        ("usr/lib/lua/b.luac", "", false),
+        ("script", &*script_line, true),
+    ] {
+        let copy = compile_source_lua51(&format!("print('{name}')"), true).unwrap();
+        let (vendor, _) = vendor_build(&copy, renumber);
+        std::fs::write(from.join(name), [before.as_bytes(), &vendor].concat()).unwrap();
+        stock.push((name, copy));
+    }
     std::fs::write(from.join("source.lua"), "print('a')").unwrap();
+    std::fs::write(from.join("empty"), "").unwrap();
     let result = convert(&from, &to, &[]);
     let text = String::from_utf8(result.stdout).unwrap();
     assert_eq!(result.status.code(), Some(0), "{text}");
-    assert!(text.contains("Converted 2 files"), "{text}");
-    assert!(text.contains("1 of them named .lua"), "{text}");
-    for copy in ["usr/lib/lua/a.lua", "script"] {
-        assert_eq!(std::fs::read(to.join(copy)).unwrap(), stock, "{copy}");
+    assert!(text.contains("Converted 2 files from lua5.1-lnum32-tplink"));
+    assert!(text.contains("Converted 1 files from lua5.1-lnum32 "));
+    assert!(text.contains("Skipped 2 files that aren't compiled Lua, 1 of them named .lua"));
+    for (name, copy) in &stock {
+        assert_eq!(std::fs::read(to.join(name)).unwrap(), *copy, "{name}");
     }
-    assert!(!to.join("source.lua").exists() && !to.join("standard").exists());
-
-    // One damaged file is named, and the rest are converted.
-    std::fs::write(from.join("damaged.lua"), &vendor[..vendor.len() / 2]).unwrap();
-    let again = dir.path().join("again");
-    let result = convert(&from.join("usr"), &again, &[]);
-    assert_eq!(result.status.code(), Some(0), "{result:?}");
-    let second = dir.path().join("second");
-    let result = convert(&from, &second, &[]);
-    assert_eq!(result.status.code(), Some(1), "{result:?}");
-    assert!(String::from_utf8_lossy(&result.stderr).contains("damaged.lua"));
-    assert!(second.join("script").exists() && !second.join("damaged.lua").exists());
+    assert_eq!(std::fs::read_dir(&to).unwrap().count(), 2);
 
     // An existing folder is left alone.
-    let result = convert(&from, &again, &[]);
+    let lua = from.join("usr");
+    let result = convert(&lua, &to, &[]);
     assert_eq!(result.status.code(), Some(3), "{result:?}");
-    assert!(!again.join("script").exists());
+    assert_eq!(std::fs::read_dir(&to).unwrap().count(), 2);
+
+    // Options apply to every file.
+    let narrow = dir.path().join("narrow");
+    assert!(convert(&lua, &narrow, &["--size-t", "4"]).status.success());
+    assert_eq!(std::fs::read(narrow.join("lib/lua/a.lua")).unwrap()[8], 4);
 
     let empty = dir.path().join("empty");
     std::fs::create_dir(&empty).unwrap();
     let output = dir.path().join("nothing");
     assert_eq!(convert(&empty, &output, &[]).status.code(), Some(1));
     assert!(!output.exists());
+}
+
+/// Damaged files come first and nothing reads the messages about them, as in
+/// `luad convert … 2>&1 | head -1`.
+#[cfg(unix)]
+#[test]
+fn a_folder_with_damaged_files_still_converts_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("in");
+    std::fs::create_dir(&from).unwrap();
+    let stock = compile_source_lua51("print('a')", true).unwrap();
+    let (vendor, _) = vendor_build(&stock, true);
+    for index in 0..300 {
+        let damaged = &vendor[..vendor.len() / 2];
+        std::fs::write(from.join(format!("{index:03}")), damaged).unwrap();
+    }
+    std::fs::write(from.join("good"), &vendor).unwrap();
+    for (name, script) in [
+        ("both", "\"$@\" 2>&1 | true; exit ${PIPESTATUS[0]}"),
+        ("out", "\"$@\" 2>/dev/null | true; exit ${PIPESTATUS[0]}"),
+    ] {
+        let to = dir.path().join(name);
+        let status = Command::new("bash")
+            .args(["-c", script, "bash"])
+            .arg(luad_binary_path())
+            .arg("convert")
+            .args([&from, &std::path::PathBuf::from("-o"), &to])
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(1), "{name}");
+        assert_eq!(std::fs::read(to.join("good")).unwrap(), stock, "{name}");
+        assert_eq!(std::fs::read_dir(&to).unwrap().count(), 1, "{name}");
+    }
+    let named = convert(&from, &dir.path().join("named"), &[]);
+    let errors = String::from_utf8(named.stderr).unwrap();
+    assert_eq!(errors.lines().count(), 300);
+    assert!(errors.contains("299"), "{errors}");
+}
+
+/// `-o out/` must not create the folder that a dangling link named `out` points to.
+#[cfg(unix)]
+#[test]
+fn a_folder_is_not_written_through_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("in");
+    std::fs::create_dir(&from).unwrap();
+    let stock = compile_source_lua51("print('a')", true).unwrap();
+    std::fs::write(from.join("a"), stock).unwrap();
+    std::os::unix::fs::symlink("elsewhere", dir.path().join("out")).unwrap();
+    std::os::unix::fs::symlink(&from, from.join("loop")).unwrap();
+    for name in ["out", "out/", "out//."] {
+        let result = convert(&from, &dir.path().join(name), &[]);
+        assert_eq!(result.status.code(), Some(3), "{name}: {result:?}");
+        assert!(!dir.path().join("elsewhere").exists(), "{name}");
+    }
+    let to = dir.path().join("copies");
+    assert!(convert(&from, &to, &[]).status.success());
+    assert_eq!(std::fs::read_dir(&to).unwrap().count(), 1);
 }

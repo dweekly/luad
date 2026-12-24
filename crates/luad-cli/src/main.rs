@@ -725,10 +725,11 @@ fn main() {
 
     match result {
         Ok(code) => {
-            if let Err(err) = writer.flush() {
-                handle_write_error(&err);
+            match writer.flush() {
+                // A reader that stopped early doesn't hide that something failed.
+                Err(err) if err.kind() != io::ErrorKind::BrokenPipe => handle_write_error(&err),
+                _ => code.exit(),
             }
-            code.exit();
         }
         Err(err) => {
             handle_write_error(&err);

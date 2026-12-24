@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::args::{CallsArgs, OutputFormat};
 use crate::exit_codes::ExitCode;
-use crate::folder::{collect, read, unreadable, Input, OtherFiles, MAX_PATHS};
+use crate::folder::{collect, read, report, unreadable, Input, OtherFiles, MAX_PATHS};
 
 /// What reading one file produced. It follows the calls listed from that file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -195,7 +195,7 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
                 context
             }
             Err((code, message, context)) => {
-                eprintln!("{}: {path}: {message}", "error".red());
+                report(format_args!("{path}: {message}"));
                 file.error = Some(message);
                 first_failure.get_or_insert(code);
                 summary.files_failed += 1;
