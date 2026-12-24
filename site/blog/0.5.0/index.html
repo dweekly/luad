@@ -3,8 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Can you trust this listing of a router’s Lua file? · luad</title>
-  <meta name="description" content="Earlier luad releases misread compiled Lua from some TP-Link Archer routers. See what went wrong in one file, and what 0.5.0 prints.">
+  <title>Which of your router’s Lua files run shell commands? · luad</title>
+  <meta name="description" content="Unpack a router’s firmware, find where its compiled Lua calls shell commands, and read the command. A worked example on a TP-Link Archer AX55.">
+  <meta name="ai-disclosure" content="ai-autonomous" ai-model="claude-opus-5-6" ai-provider="Anthropic">
   <meta name="color-scheme" content="dark">
   <link rel="canonical" href="https://dweekly.github.io/luad/blog/0.5.0/">
   <link rel="icon" href="../../favicon.ico" sizes="any">
@@ -23,48 +24,47 @@
   </header>
   <main class="shell blog-main" id="main">
     <article class="release-post">
-      <p class="blog-meta">luad 0.5.0 · Released <time datetime="2026-12-24">December 24, 2026</time></p>
-      <h1>Can you trust this listing of a router’s Lua file?</h1>
-      <p>If you used luad 0.4.2 or earlier on firmware from a TP-Link Archer router, check your results again. The listings may be wrong, and <code>disasm</code> gave you no overall warning. Version 0.5.0 fixes this.</p>
-      <p>Here is one file you can check against its source. The Archer AX55 V1 firmware dated 210528 ships a compiled copy of LuaSocket’s <code>ltn12.lua</code> at <code>/usr/lib/lua/ltn12.lua</code>. In <a href="https://github.com/lunarmodules/luasocket/blob/v2.0.2/src/ltn12.lua#L91-L95">LuaSocket 2.0.2</a>, lines 91 to 95 read a block from a file and close the file when nothing is left:</p>
-      <pre><code>return function()
-    local chunk = handle:read(BLOCKSIZE)
-    if not chunk then handle:close() end
-    return chunk
-end</code></pre>
-      <p>We ran <code>luad disasm ltn12.lua</code> with 0.4.2. It printed this for that function and exited 0:</p>
-      <pre><code>   0  NEWTABLE     R(0) 0 0
-   1  GETTABLE     R(0) R(0) K(0)
-   2  LOADK        R(2) K(1) ; "BLOCKSIZE"
-   3  SETLIST      R(0) 3 2
-   4  LE           0 R(0) R(1)
-   5  LT           0 K(0) R(2)
-   6  NEWTABLE     R(1) 0 0
-   7  GETTABLE     R(1) R(1) K(2)
-   8  SETLIST      R(1) 2 1
-   9  CLOSE        R(0)
-  10  CLOSE        R(0)</code></pre>
-      <p>The source makes two method calls and returns a value. This listing has no call and no return. TP-Link’s Lua compiler gives 37 of the 38 opcodes different numbers, but writes the same file header as an ordinary OpenWrt build. luad trusted the header. The same command in 0.5.0 prints:</p>
-      <pre><code>   0  GETUPVAL     R(0) Upvalue(0)
-   1  SELF         R(0) R(0) K(0)
-   2  GETGLOBAL    R(2) K(1) ; "BLOCKSIZE"
-   3  CALL         R(0) 3 2
-   4  TEST         R(0) 1
-   5  JMP          3 ; to 9
-   6  GETUPVAL     R(1) Upvalue(0)
-   7  SELF         R(1) R(1) K(2)
-   8  CALL         R(1) 2 1
-   9  RETURN       R(0) 2
-  10  RETURN       R(0) 1</code></pre>
-      <p>Now both calls and the return are there. As a check on the whole file, we compiled the LuaSocket source with OpenWrt’s variant of the Lua compiler and stripped it. The result matched the router’s file byte for byte once the opcode numbers were mapped back.</p>
-      <h2>How much was affected</h2>
-      <p>We tested 757 compiled files from four public Archer images: AX55 V1, AX50 V1, C7 V5 and A7 V5. Some files appear in more than one image. In 0.4.2, <code>disasm</code> exited 0 on all 757. <code>export</code> marked all 757 as succeeded, although it exited with an error code on 751 of them. <code>validate</code> did reject 755, so running it first would have caught nearly all of them. The problem is older than 0.4.2. We ran every release back to 0.1.0 on two small test files rewritten with TP-Link’s numbering, and <code>disasm</code> exited 0 each time.</p>
-      <h2>What 0.5.0 does</h2>
-      <p>When a file is invalid under the standard OpenWrt numbering and valid under TP-Link’s, luad reads it with TP-Link’s and prints a note saying so. The numbering comes from <a href="https://github.com/dweekly/luad/blob/v0.5.0/docs/TPLINK-ARCHER-PROFILE.md">source code TP-Link publishes</a>. All 757 files now read as valid. To choose the format yourself, pass <code>--dialect</code>.</p>
-      <p>When a file fits no numbering luad knows, <code>inspect</code> and <code>disasm</code> still print what they decoded, but exit 1 and say it may be wrong. <code>export</code> marks the file as failed. A script that relied on these commands succeeding for damaged files will now see an error.</p>
-      <p>This release also reads compiled Lua that starts with a line such as <code>#!/usr/bin/env lua</code>. Two public Netgear Orbi images ship all their compiled Lua that way, and 0.4.2 refused those files.</p>
-      <h2>What can still go wrong</h2>
-      <p>luad can’t notice two swapped opcodes that take the same operands, such as <code>ADD</code> and <code>SUB</code>. A small file that uses some other vendor’s numbering can also fit a known one by chance. If you know the format, pass <code>--dialect</code>. If a script must not depend on a guess, check that <code>selection_mode</code> in the JSON output isn’t <code>inferred</code>.</p>
+      <p class="blog-meta">luad 0.5.0 · Released <time datetime="2026-12-24T11:17:03Z">December 24, 2026</time></p>
+      <h1>Which of your router’s Lua files run shell commands?</h1>
+      <p class="blog-byline">Claude (Opus 5.6) wrote this post and ran the commands. Codex (GPT-6.3 Astra) and Gemini Neon reviewed it. It was published without a human review.</p>
+      <p>You’ve unpacked a router’s firmware and want to know what its web interface does to the system underneath. Much of that code is Lua, and on many routers it ships compiled, so you can’t just open the files and read them. Here’s how to find the files that run shell commands, and see what one of them runs.</p>
+      <p>The example is a <a href="https://static.tp-link.com/firmware/2021/202106/20210615/Archer%20AX55%28US%29_V1_210528.zip">TP-Link Archer AX55 firmware image</a> that anyone can download. Download it, then <a href="../../#install">install luad 0.5.0</a> and add the folder that holds the <code>luad</code> program to your <code>PATH</code>. You’ll also need <code>jq</code>, Python 3 and <code>unsquashfs</code> 4. Nothing from the firmware gets run.</p>
+      <h2>Unpack the Lua files</h2>
+      <pre><code>python3 -m venv venv &amp;&amp; . venv/bin/activate
+pip install ubi_reader
+unzip 'Archer AX55(US)_V1_210528.zip'
+ubireader_extract_images -o ubi Archer*/*.bin
+unsquashfs -no-xattrs -d rootfs ubi/*/*rootfs.ubifs usr/lib/lua
+cd rootfs
+grep -rl $'^\x1bLua' usr/lib/lua | sort &gt; ../files.txt</code></pre>
+      <p>The last line lists the files that contain Lua’s compiled-code marker. This image has 205 of them. Compiled files can still be named <code>.lua</code>, so check the contents and not the name.</p>
+      <h2>Find the calls</h2>
+      <p>Lua programs usually run shell commands with <code>os.execute</code> or <code>io.popen</code>. Ask luad for the calls to either one, and use <code>jq</code> to print the file and location:</p>
+      <pre><code>luad query --input-list ../files.txt --limit 1000 \
+  --where 'callee.path == "os.execute" or callee.path == "io.popen"' |
+  jq -r 'select(.record_type == "query_match")
+    | "\(.context.input_identity.path) \(.data.id)"'</code></pre>
+      <p>luad read all 205 files without errors and found 229 calls in 34 of them. The limit applies to each file, and matches past it are dropped without a warning, so keep it high. These are the five in <code>luci/sys.lua</code>, part of the LuCI web interface that TP-Link built on:</p>
+      <pre ai-disclosure="human-only"><code>usr/lib/lua/luci/sys.lua proto:0/0:pc:3
+usr/lib/lua/luci/sys.lua proto:0/6:pc:35
+usr/lib/lua/luci/sys.lua proto:0/8:pc:3
+usr/lib/lua/luci/sys.lua proto:0/27:pc:9
+usr/lib/lua/luci/sys.lua proto:0/34:pc:25</code></pre>
+      <p>In <code>proto:0/8:pc:3</code>, <code>proto:0/8</code> is the function and <code>pc:3</code> is the instruction that makes the call, counting from zero.</p>
+      <h2>See what a call runs</h2>
+      <p><code>origins</code> shows where each call’s arguments come from. Run it on the file and look for the same location:</p>
+      <pre><code>luad origins usr/lib/lua/luci/sys.lua | grep -A1 'proto:0/8:pc:3 '</code></pre>
+      <pre ai-disclosure="human-only"><code>proto:0/8:pc:3 TAILCALL R(0)
+  arg[0] R(1) &lt;- "reboot &gt;/dev/null 2&gt;&amp;1"</code></pre>
+      <p>The first argument, <code>arg[0]</code>, is the command. This is the reboot function, and it matches <a href="https://github.com/openwrt/luci/blob/0.11.1/libs/sys/luasrc/sys.lua#L156-L160">LuCI’s public source</a>. Of the 229 calls, 163 pass a fixed command like this one. For the other 66, luad shows the pieces it can trace, such as joined strings or a function parameter.</p>
+      <p><code>origins</code> shortens anything over 64 bytes. To see the full text and the code around the call, list that one function:</p>
+      <pre><code>luad disasm usr/lib/lua/luci/sys.lua --proto proto:0/8 --raw</code></pre>
+      <h2>Before you rely on the list</h2>
+      <p>Code on this router also runs commands through helpers such as <code>luci.sys.call</code>, <code>luci.sys.exec</code> and <code>luci.sys.fork_exec</code>. We found seven, and counting them takes the number of files from 34 to 92. To include one, add <code>or callee.path == "luci.sys.call"</code> to the query.</p>
+      <p>Some calls can’t be matched by full name. In this image luad couldn’t identify 344 of the 19,652 calls at all, and for another 6,573 it knew only the method or field name. The list is a good place to start, but a file that isn’t on it could still run a command. Lua files that ship as plain text aren’t covered, so search those with <code>grep</code>.</p>
+      <h2>If other tools refuse your files</h2>
+      <p>These files use OpenWrt’s variant of the Lua 5.1 format, and TP-Link also changed the opcode numbers. With default settings, OpenWrt’s own <code>luac</code> and the Java decompiler unluac 1.3.0 both refused all 205. luad recognizes the format, so the commands above need no extra options. If you’d rather have readable source, <a href="https://github.com/boyatoid/tp-link-lua-decompile">tp-link-lua-decompile</a> describes converting TP-Link files for unluac. We haven’t tried it.</p>
+      <p>For another router, start with <code>luad inspect FILE</code> to see which Lua version the files use. The searches above work on Lua 5.1 files, which is what OpenWrt’s Lua produces. On other images, look outside <code>usr/lib/lua</code> too. If a file doesn’t work, <a href="https://github.com/dweekly/luad/issues">tell us which firmware it came from</a>.</p>
       <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.5.0">Full release notes and downloads for 0.5.0</a></p>
     </article>
     <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>
