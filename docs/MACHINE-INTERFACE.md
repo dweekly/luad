@@ -175,6 +175,13 @@ constants are right and the instructions are not. Validation can't detect every 
 change. Swapping two opcodes that take the same operands, such as ADD and SUB, leaves a
 valid chunk, so exit 0 doesn't prove that the opcode numbering is standard.
 
+One such numbering has a profile: `--dialect lua5.1-lnum32-tplink` reads
+[TP-Link Archer files](TPLINK-ARCHER-PROFILE.md). It is never selected automatically. A
+file that is invalid as `lua5.1-lnum32` but valid under that profile still fails, with the
+warning `L51-PROFILE-001` naming the profile to try. Under that profile, `raw_word`,
+`raw_hex` and `opcode_num` keep the stored values, instruction words in chunk JSON add
+`standard_opcode`, and `interpretation.profile_version_or_hash` identifies the mapping.
+
 Operational diagnostics use stderr. A mixed `export` follows its separately documented
 aggregate rule and emits a terminal record for every requested input.
 

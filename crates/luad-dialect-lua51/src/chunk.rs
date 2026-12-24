@@ -66,20 +66,19 @@ pub fn decode_chunk_lua51_with_profile(
         Verdict::ValidForParser
     };
 
-    let dialect_name = match profile {
-        Lua51Profile::Lnum32 => "lua5.1-lnum32",
-        Lua51Profile::Stock32 => "lua5.1-stock32",
-        Lua51Profile::Stock => "lua5.1",
-    };
+    let dialect_name = profile.name();
 
     let interpretation = luad_core::dialect::ResolvedInterpretation {
         base_dialect: "lua5.1".to_string(),
         patch_or_oracle_version: match profile {
             Lua51Profile::Lnum32 => Some("lnum32".to_string()),
+            Lua51Profile::Lnum32Tplink => Some("lnum32-tplink".to_string()),
             _ => None,
         },
         profile: dialect_name.to_string(),
-        profile_version_or_hash: None,
+        profile_version_or_hash: profile
+            .opcode_map()
+            .map(|map| format!("sha256:{}", hex::encode(Sha256::digest(map)))),
         validated_layout: Some(format!(
             "int={},sizet={},inst={},num={},endian={},integral_flag={}",
             layout.sizeof_int,
@@ -115,8 +114,47 @@ pub fn decode_chunk_lua51_with_profile(
     let (v, d) = validate_chunk_lua51(&chunk);
     chunk.verdict = v;
     chunk.diagnostics = d;
+    if profile == Lua51Profile::Lnum32 && chunk.verdict == Verdict::Invalid {
+        suggest_renumbered_profile(&mut chunk);
+    }
 
     Ok(chunk)
+}
+
+/// Point to the TP-Link profile when a chunk that is invalid as LNUM32 is valid under it.
+///
+/// The two share a header, so this is advice: the chunk keeps its LNUM32 reading and its
+/// failed verdict.
+fn suggest_renumbered_profile(chunk: &mut Chunk) {
+    let candidate = Lua51Profile::Lnum32Tplink;
+    let diagnostics = std::mem::take(&mut chunk.diagnostics);
+    renumber_opcodes(&mut chunk.main_proto, candidate);
+    let (verdict, _) = validate_chunk_lua51(chunk);
+    renumber_opcodes(&mut chunk.main_proto, Lua51Profile::Lnum32);
+    chunk.diagnostics = diagnostics;
+    if verdict != Verdict::ValidForParser {
+        return;
+    }
+    let hint = Diagnostic::warning(
+        "L51-PROFILE-001",
+        DiagnosticCategory::Structure,
+        StableId::Chunk,
+        format!(
+            "This chunk is invalid as 'lua5.1-lnum32' but valid as '{}', which has the same header",
+            candidate.name()
+        ),
+    )
+    .with_suggested_action(format!("Try --dialect {}", candidate.name()));
+    chunk.diagnostics.insert(0, hint);
+}
+
+fn renumber_opcodes(proto: &mut Prototype, profile: Lua51Profile) {
+    for word in &mut proto.instructions {
+        word.standard_opcode = profile.standard_opcode((word.raw_word & 0x3f) as u8);
+    }
+    for child in &mut proto.protos {
+        renumber_opcodes(child, profile);
+    }
 }
 
 fn load_string_51(
@@ -199,6 +237,7 @@ fn load_proto_51(
             id: StableId::instruction(path.clone(), pc),
             pc,
             raw_word,
+            standard_opcode: layout.profile.standard_opcode((raw_word & 0x3f) as u8),
             raw_hex,
             source: SourceLocation::new(inst_pos, raw_bytes),
         });
@@ -282,9 +321,9 @@ fn load_proto_51(
                     .unwrap_or(ConstantValue::Nil)
             }
             // OpenWrt/eLua LNUM patch adds LUA_TINT = 9: a 4-byte little-endian signed integer
-            // constant. Explicitly gated behind Lua51Profile::Lnum32.
+            // constant. Explicitly gated behind the LNUM32 profiles.
             9 => {
-                if layout.profile == Lua51Profile::Lnum32 {
+                if layout.profile.is_lnum32() {
                     let i_val = reader.read_i32_le()?;
                     ConstantValue::Integer {
                         val: i_val as i64,
@@ -422,7 +461,7 @@ fn load_proto_51(
         if !role_map.is_executable(pc) {
             continue;
         }
-        let raw = crate::opcodes::RawInstruction51::decode(inst.raw_word);
+        let raw = crate::opcodes::RawInstruction51::from_word(inst);
         if raw.opcode == Some(crate::opcodes::Opcode51::Closure) {
             let child_idx = raw.bx as usize;
             if let Some(child) = protos.get_mut(child_idx) {
@@ -438,9 +477,8 @@ fn load_proto_51(
                             } if owner_pc == pc && upvalue_index == j
                         )
                     {
-                        let desc_raw = crate::opcodes::RawInstruction51::decode(
-                            instructions[desc_pc].raw_word,
-                        );
+                        let desc_raw =
+                            crate::opcodes::RawInstruction51::from_word(&instructions[desc_pc]);
                         if let Some(u) = child.upvalues.get_mut(j) {
                             if desc_raw.opcode == Some(crate::opcodes::Opcode51::Move) {
                                 u.instack = 1;

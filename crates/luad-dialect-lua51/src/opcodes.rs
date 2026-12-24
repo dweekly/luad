@@ -304,6 +304,18 @@ impl RawInstruction51 {
         }
     }
 
+    /// Decode a stored instruction word, honoring its profile's opcode numbering.
+    ///
+    /// `opcode_num` stays the number encoded in the file; `opcode` is what it means.
+    #[must_use]
+    pub fn from_word(word: &luad_core::model::InstructionWord) -> Self {
+        let mut raw = Self::decode(word.raw_word);
+        if let Some(standard) = word.standard_opcode {
+            raw.opcode = Opcode51::from_u8(standard);
+        }
+        raw
+    }
+
     #[must_use]
     pub fn encode_iabc(opcode: Opcode51, a: u8, b: u16, c: u16) -> u32 {
         ((opcode as u32) & 0x3F)

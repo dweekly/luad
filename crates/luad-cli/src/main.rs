@@ -402,6 +402,16 @@ fn finish_with_validity(file_path: &str, chunk: &Chunk) -> ExitCode {
         chunk.dialect,
         error_diagnostic_count(&chunk.diagnostics)
     );
+    if let Some(hint) = chunk
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "L51-PROFILE-001")
+    {
+        eprintln!("{}: {}", "hint".yellow().bold(), hint.message);
+        if let Some(action) = &hint.suggested_action {
+            eprintln!("{}: {action}", "hint".yellow().bold());
+        }
+    }
     code
 }
 
@@ -453,6 +463,9 @@ fn parse_chunk_detailed(
     let lua51_lnum = luad_dialect_lua51::Lua51Dialect {
         profile: luad_dialect_lua51::Lua51Profile::Lnum32,
     };
+    let lua51_tplink = luad_dialect_lua51::Lua51Dialect {
+        profile: luad_dialect_lua51::Lua51Profile::Lnum32Tplink,
+    };
     let lua51_stock32 = luad_dialect_lua51::Lua51Dialect {
         profile: luad_dialect_lua51::Lua51Profile::Stock32,
     };
@@ -468,6 +481,7 @@ fn parse_chunk_detailed(
             "lua5.1" => &lua51,
             "lua5.1-stock32" => &lua51_stock32,
             "lua5.1-lnum32" => &lua51_lnum,
+            "lua5.1-lnum32-tplink" => &lua51_tplink,
             "lua5.1-lnum" => {
                 if report_errors {
                     eprintln!(
@@ -723,12 +737,8 @@ fn handle_inspect(args: InspectArgs, writer: &mut impl io::Write) -> io::Result<
     Ok(finish_with_validity(&args.file, &chunk))
 }
 
-fn is_lua51_profile(dialect: &str) -> bool {
-    matches!(dialect, "lua5.1" | "lua5.1-lnum32" | "lua5.1-stock32")
-}
-
 fn has_structured_disassembly(dialect: &str) -> bool {
-    is_lua51_profile(dialect) || dialect == "lua5.4"
+    luad_dialect_lua51::is_lua51_profile(dialect) || dialect == "lua5.4"
 }
 
 fn has_unverified_text_disassembly(dialect: &str) -> bool {
@@ -741,7 +751,7 @@ fn get_disasm_proto(
 ) -> Option<DisassembledPrototype> {
     match dialect {
         "lua5.4" => Some(luad_dialect_lua54::disassemble_proto_lua54(proto)),
-        profile if is_lua51_profile(profile) => {
+        profile if luad_dialect_lua51::is_lua51_profile(profile) => {
             Some(luad_dialect_lua51::disassemble_proto_lua51(proto))
         }
         _ => None,
@@ -938,7 +948,7 @@ fn handle_validate(args: ValidateArgs, writer: &mut impl io::Write) -> io::Resul
         "lua5.4" => luad_dialect_lua54::validate_chunk_lua54(&chunk),
         "lua5.3" => luad_dialect_lua53::validate_chunk_lua53(&chunk),
         "lua5.2" => luad_dialect_lua52::validate_chunk_lua52(&chunk),
-        "lua5.1" | "lua5.1-lnum32" | "lua5.1-stock32" => {
+        profile if luad_dialect_lua51::is_lua51_profile(profile) => {
             luad_dialect_lua51::validate_chunk_lua51(&chunk)
         }
         _ => (chunk.verdict, chunk.diagnostics.clone()),
@@ -1439,8 +1449,7 @@ fn handle_callees(args: CalleesArgs, writer: &mut impl io::Write) -> io::Result<
             Ok(parsed) => parsed,
             Err(code) => return Ok(code),
         };
-    const LUA51_PROFILES: &[&str] = &["lua5.1", "lua5.1-lnum32", "lua5.1-stock32"];
-    if !LUA51_PROFILES.contains(&chunk.dialect.as_str()) {
+    if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
         eprintln!(
             "{}: Symbolic callee analysis currently requires a Lua 5.1 profile",
             "error".red()
@@ -1530,8 +1539,7 @@ fn handle_callgraph(args: CallgraphArgs, writer: &mut impl io::Write) -> io::Res
             Ok(parsed) => parsed,
             Err(code) => return Ok(code),
         };
-    const LUA51_PROFILES: &[&str] = &["lua5.1", "lua5.1-lnum32", "lua5.1-stock32"];
-    if !LUA51_PROFILES.contains(&chunk.dialect.as_str()) {
+    if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
         eprintln!(
             "{}: Call-relation analysis currently requires a Lua 5.1 profile",
             "error".red()
@@ -1621,8 +1629,7 @@ fn handle_origins(args: OriginsArgs, writer: &mut impl io::Write) -> io::Result<
             Ok(parsed) => parsed,
             Err(code) => return Ok(code),
         };
-    const LUA51_PROFILES: &[&str] = &["lua5.1", "lua5.1-lnum32", "lua5.1-stock32"];
-    if !LUA51_PROFILES.contains(&chunk.dialect.as_str()) {
+    if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
         eprintln!(
             "{}: Call-argument origin analysis currently requires a Lua 5.1 profile",
             "error".red()
@@ -2533,8 +2540,8 @@ fn handle_diff(args: DiffArgs, writer: &mut impl io::Write) -> io::Result<ExitCo
 }
 
 fn export_family_available(dialect: &str, family: ExportFactFamily) -> bool {
-    let known =
-        is_lua51_profile(dialect) || matches!(dialect, "lua5.2" | "lua5.3" | "lua5.4" | "lua5.5");
+    let known = luad_dialect_lua51::is_lua51_profile(dialect)
+        || matches!(dialect, "lua5.2" | "lua5.3" | "lua5.4" | "lua5.5");
     if !known {
         return false;
     }
@@ -2548,7 +2555,7 @@ fn export_family_available(dialect: &str, family: ExportFactFamily) -> bool {
         ExportFactFamily::Callee
         | ExportFactFamily::Origin
         | ExportFactFamily::CallRelation
-        | ExportFactFamily::PrototypeIdentity => is_lua51_profile(dialect),
+        | ExportFactFamily::PrototypeIdentity => luad_dialect_lua51::is_lua51_profile(dialect),
     }
 }
 
@@ -2610,7 +2617,7 @@ impl ExportFactSelection {
     fn interprets_instructions(&self, dialect: &str) -> bool {
         self.families.iter().any(|family| match family {
             ExportFactFamily::Prototype | ExportFactFamily::Constant => false,
-            ExportFactFamily::Upvalue => is_lua51_profile(dialect),
+            ExportFactFamily::Upvalue => luad_dialect_lua51::is_lua51_profile(dialect),
             _ => true,
         })
     }
@@ -3248,7 +3255,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                 "Chunk failed validation as '{}' ({} errors), so instruction-derived facts were not exported; run validate for details or export --facts {}",
                 chunk.dialect,
                 error_diagnostic_count(&chunk.diagnostics),
-                if is_lua51_profile(&chunk.dialect) {
+                if luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
                     "prototype,constant"
                 } else {
                     "prototype,constant,upvalue"
@@ -3294,7 +3301,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
         } else {
             None
         };
-        let is_lua51_profile = is_lua51_profile(&chunk.dialect);
+        let is_lua51_profile = luad_dialect_lua51::is_lua51_profile(&chunk.dialect);
         let prototype_identity_analysis =
             if fact_selection.includes(ExportFactFamily::PrototypeIdentity) && is_lua51_profile {
                 match luad_analysis::analyze_chunk_prototype_identities(&chunk) {

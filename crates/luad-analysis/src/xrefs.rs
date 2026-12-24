@@ -7,8 +7,6 @@ use luad_core::id::StableId;
 use luad_core::ir::EffectTarget;
 use luad_core::model::{Chunk, Prototype};
 
-const LUA51_PROFILES: &[&str] = &["lua5.1", "lua5.1-lnum32", "lua5.1-stock32"];
-
 /// Semantic nature of a reference.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
@@ -71,7 +69,7 @@ impl XrefIndex {
     pub fn build(chunk: &Chunk) -> Self {
         let mut index = Self::default();
         index.index_proto(&chunk.dialect, &chunk.main_proto);
-        if LUA51_PROFILES.contains(&chunk.dialect.as_str()) {
+        if luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
             let call_relations = crate::analyze_chunk_call_relations(chunk);
             for fact in call_relations
                 .prototypes
@@ -150,7 +148,7 @@ impl XrefIndex {
                         });
 
                         if let Some(child_proto) = proto.protos.get(*child_idx) {
-                            if LUA51_PROFILES.contains(&dialect) {
+                            if luad_dialect_lua51::is_lua51_profile(dialect) {
                                 for upval_idx in 0..child_proto.upvalues.len() {
                                     let child_upval_id =
                                         StableId::upvalue(child_proto.path.clone(), upval_idx);

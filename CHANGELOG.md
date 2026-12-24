@@ -5,6 +5,14 @@ is promoted to a supported tier and no interface carries a compatibility promise
 
 ## Unreleased
 
+- Read compiled Lua from TP-Link Archer firmware that renumbers 37 of the 38 opcodes, with
+  `--dialect lua5.1-lnum32-tplink`. The order comes from
+  [source TP-Link publishes](docs/TPLINK-ARCHER-PROFILE.md). The header is the same as for
+  ordinary OpenWrt files, so luad never picks this profile itself. If a file is invalid
+  as `lua5.1-lnum32` but valid under it, luad still fails and names the profile to try.
+- Instruction words in chunk JSON have an optional `standard_opcode` field, present only
+  under a profile that renumbers opcodes. Refresh saved chunk schemas. Rust code that
+  builds `InstructionWord` must set the new field.
 - Commands no longer report success for a file they could not read correctly. Some vendor
   firmware renumbers Lua opcodes behind an ordinary header. On 757 such files from four
   public TP-Link Archer images, 0.4.2 `disasm` and `inspect` exited 0 with wrong

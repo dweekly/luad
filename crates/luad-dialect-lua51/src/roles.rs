@@ -108,7 +108,7 @@ pub(crate) fn discover_roles_from_parts_lua51(
             continue;
         }
 
-        let raw = RawInstruction51::decode(instructions[pc].raw_word);
+        let raw = RawInstruction51::from_word(&instructions[pc]);
         match raw.opcode {
             Some(Opcode51::Closure) => {
                 let child_bx = raw.bx as usize;

@@ -30,8 +30,6 @@ use crate::exit_codes::ExitCode;
 /// Total corpus bytes read before any analysis; repeated per-file work is charged here.
 pub const MAX_CALLERS_CORPUS_BYTES: usize = 512 * 1024 * 1024;
 
-const LUA51_PROFILES: &[&str] = &["lua5.1", "lua5.1-lnum32", "lua5.1-stock32"];
-
 /// The prototype whose callers are listed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CallersTarget {
@@ -218,7 +216,7 @@ pub(crate) fn handle_callers(
         Ok(parsed) => parsed,
         Err(code) => return Ok(code),
     };
-    if !LUA51_PROFILES.contains(&target_chunk.dialect.as_str()) {
+    if !luad_dialect_lua51::is_lua51_profile(&target_chunk.dialect) {
         eprintln!(
             "{}: caller attribution currently requires a Lua 5.1 profile target",
             "error".red()
@@ -281,7 +279,7 @@ pub(crate) fn handle_callers(
             false,
         ) {
             Ok((chunk, identity, _config, interpretation)) => {
-                let valid = if LUA51_PROFILES.contains(&chunk.dialect.as_str()) {
+                let valid = if luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
                     validate_for_analysis(&chunk)
                 } else {
                     Ok(())
@@ -385,7 +383,7 @@ pub(crate) fn handle_callers(
                     interpretation,
                     valid,
                 } => {
-                    if !LUA51_PROFILES.contains(&chunk.dialect.as_str()) {
+                    if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
                         CallersFileCoverage {
                             path,
                             input_identity: Some(identity.clone()),

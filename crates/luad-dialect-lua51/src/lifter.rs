@@ -15,16 +15,16 @@ pub fn lift_proto_lua51(proto: &Prototype) -> Vec<SemanticInstruction> {
     let role_map = discover_roles_lua51(proto);
 
     for (pc, inst) in proto.instructions.iter().enumerate() {
-        let raw = RawInstruction51::decode(inst.raw_word);
+        let raw = RawInstruction51::from_word(inst);
         let next_word = proto
             .instructions
             .get(pc + 1)
-            .map(|i| RawInstruction51::decode(i.raw_word));
+            .map(RawInstruction51::from_word);
         let prev_word = if pc > 0 {
             proto
                 .instructions
                 .get(pc - 1)
-                .map(|i| RawInstruction51::decode(i.raw_word))
+                .map(RawInstruction51::from_word)
         } else {
             None
         };
@@ -620,7 +620,7 @@ fn lift_instruction_51(
             for j in 0..nups {
                 let desc_pc = pc + 1 + j;
                 if let Some(desc_inst) = proto.instructions.get(desc_pc) {
-                    let desc_raw = RawInstruction51::decode(desc_inst.raw_word);
+                    let desc_raw = RawInstruction51::from_word(desc_inst);
                     if desc_raw.opcode == Some(Opcode51::Move) {
                         reads.push(EffectTarget::Register {
                             index: desc_raw.b as u8,

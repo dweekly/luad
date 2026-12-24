@@ -25,6 +25,67 @@ pub enum Lua51Profile {
     Stock32,
     /// OpenWrt / eLua LNUM profile with 32-bit integer constant extension (tag 9).
     Lnum32,
+    /// LNUM32 layout with the opcode numbers of TP-Link's published Archer Lua source.
+    #[serde(rename = "lnum32-tplink")]
+    Lnum32Tplink,
+}
+
+/// Standard Lua 5.1 opcode number for each number TP-Link's Archer compiler writes.
+///
+/// Taken from `enum OpCode` in `ibase/lua/src/src/lopcodes.h`, identical in the source
+/// TP-Link publishes for Archer AX55 V1, AX50 V1, C7 V5, AX21 V5 and AX1800 V5. See
+/// `docs/TPLINK-ARCHER-PROFILE.md` for the archives and hashes.
+pub const TPLINK_STANDARD_OPCODES: [u8; 38] = [
+    6, 5, 7, 8, 9, 10, 11, 3, 1, 2, 4, 24, 25, 23, 15, 14, 13, 12, 16, 17, 18, 19, 20, 21, 22, 26,
+    27, 0, 31, 32, 33, 34, 35, 36, 28, 30, 29, 37,
+];
+
+/// Every selectable Lua 5.1 profile.
+pub const LUA51_PROFILES: [Lua51Profile; 4] = [
+    Lua51Profile::Stock,
+    Lua51Profile::Stock32,
+    Lua51Profile::Lnum32,
+    Lua51Profile::Lnum32Tplink,
+];
+
+/// Whether `name` is the identifier of a Lua 5.1 profile.
+#[must_use]
+pub fn is_lua51_profile(name: &str) -> bool {
+    LUA51_PROFILES.iter().any(|profile| profile.name() == name)
+}
+
+impl Lua51Profile {
+    /// Profile identifier, as used by `--dialect` and in output documents.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Stock => "lua5.1",
+            Self::Stock32 => "lua5.1-stock32",
+            Self::Lnum32 => "lua5.1-lnum32",
+            Self::Lnum32Tplink => "lua5.1-lnum32-tplink",
+        }
+    }
+
+    /// Whether the chunk uses the LNUM32 layout and its integer constant tag.
+    #[must_use]
+    pub const fn is_lnum32(self) -> bool {
+        matches!(self, Self::Lnum32 | Self::Lnum32Tplink)
+    }
+
+    /// Published opcode renumbering, or `None` when the profile uses standard numbers.
+    #[must_use]
+    pub const fn opcode_map(self) -> Option<&'static [u8; 38]> {
+        match self {
+            Self::Lnum32Tplink => Some(&TPLINK_STANDARD_OPCODES),
+            _ => None,
+        }
+    }
+
+    /// Standard number for an encoded opcode, when the profile renumbers it.
+    #[must_use]
+    pub fn standard_opcode(self, encoded: u8) -> Option<u8> {
+        self.opcode_map()?.get(usize::from(encoded)).copied()
+    }
 }
 
 /// Immutable validated chunk layout descriptor.
@@ -85,7 +146,7 @@ impl ChunkLayout {
         // slot for sizeof(lua_Integer), which is 4 on the 32-bit targets that carry
         // it. Validating it as a stock flag rejects every LNUM chunk.
         match profile {
-            Lua51Profile::Lnum32 => {
+            Lua51Profile::Lnum32 | Lua51Profile::Lnum32Tplink => {
                 if integral_flag != 4 {
                     return Err(format!(
                         "Invalid lua_Integer size {integral_flag} for LNUM32 profile: expected 4 (stock integral flag 0 or 1 not accepted in explicit LNUM mode; use --dialect lua5.1)"
@@ -263,7 +324,7 @@ pub fn parse_header_lua51(
     let header_bytes = reader.slice_from_cursor(start_cursor)?;
     let loc = SourceLocation::new(start_pos, header_bytes);
 
-    let lua_integer_size = if layout.profile == Lua51Profile::Lnum32 {
+    let lua_integer_size = if layout.profile.is_lnum32() {
         4
     } else {
         sizeof_int

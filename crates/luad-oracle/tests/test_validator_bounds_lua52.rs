@@ -19,6 +19,7 @@ fn make_inst(pc: usize, raw_word: u32) -> InstructionWord {
         id: StableId::instruction(ProtoPath::root(), pc),
         pc,
         raw_word,
+        standard_opcode: None,
         raw_hex: hex::encode(raw_word.to_le_bytes()),
         source: SourceLocation::new(pc * 4, &raw_word.to_le_bytes()),
     }

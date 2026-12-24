@@ -117,7 +117,7 @@ pub struct InspectArgs {
     #[arg(short, long)]
     pub summary: bool,
 
-    /// Explicit dialect override (e.g. 'lua5.1', 'lua5.1-lnum32', 'lua5.4', 'lua5.5').
+    /// Explicit dialect override (e.g. 'lua5.1', 'lua5.1-lnum32', 'lua5.1-lnum32-tplink', 'lua5.4', 'lua5.5').
     #[arg(short, long)]
     pub dialect: Option<String>,
 
@@ -139,7 +139,7 @@ pub struct DisasmArgs {
     #[arg(short, long)]
     pub proto: Option<String>,
 
-    /// Explicit dialect override (e.g. 'lua5.1', 'lua5.1-lnum32', 'lua5.4').
+    /// Explicit dialect override (e.g. 'lua5.1', 'lua5.1-lnum32', 'lua5.1-lnum32-tplink', 'lua5.4').
     #[arg(short, long)]
     pub dialect: Option<String>,
 
@@ -169,7 +169,7 @@ pub struct ValidateArgs {
     #[arg(short, long, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
 
-    /// Explicit dialect override (e.g. 'lua5.1', 'lua5.1-lnum32', 'lua5.4').
+    /// Explicit dialect override (e.g. 'lua5.1', 'lua5.1-lnum32', 'lua5.1-lnum32-tplink', 'lua5.4').
     #[arg(short, long)]
     pub dialect: Option<String>,
 

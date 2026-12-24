@@ -282,6 +282,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         suggested_action: "Check dialect version or decompilation flags for modified opcode mappings.",
     },
     StaticDiagnosticDescriptor {
+        code: "L51-PROFILE-001",
+        severity: Severity::Warning,
+        category: DiagnosticCategory::Structure,
+        semantics: "A chunk that is invalid as 'lua5.1-lnum32' is valid under a vendor profile with the same header and different opcode numbers.",
+        suggested_action: "If the file comes from that vendor's firmware, select the named profile with --dialect.",
+    },
+    StaticDiagnosticDescriptor {
         code: "L51-PROTO-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Parse,

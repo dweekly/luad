@@ -177,6 +177,7 @@ fn load_proto_53(
             id: StableId::instruction(path.clone(), pc),
             pc,
             raw_word: word,
+            standard_opcode: None,
             raw_hex: hex::encode(word.to_le_bytes()),
             source: SourceLocation::new(inst_pos, raw_bytes),
         });
