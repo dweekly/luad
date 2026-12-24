@@ -5,6 +5,17 @@ is promoted to a supported tier and no interface carries a compatibility promise
 
 ## Unreleased
 
+- `convert FILE -o COPY` writes a standard Lua 5.1 copy of a vendor chunk, for tools
+  that only read the standard format, such as many decompilers. It works on every Lua 5.1
+  profile luad reads that stores 8-byte floating-point numbers, including TP-Link Archer
+  files with renumbered opcodes. Before anything is written, instructions, constants and
+  debug data are compared with the original, and the copy is checked against stock Lua's
+  loading rules. Given a folder, it converts every compiled
+  Lua 5.1 file in it and keeps the layout.
+- luad no longer crashes when it has something to say on stderr and nothing reads it, as in
+  `luad … 2>&1 | head -1`. If the reader leaves once a command has finished its work,
+  luad exits with that command's usual code; it used to exit 0. If the reader leaves sooner,
+  luad stops and exits 0, as before, except that `convert` finishes first.
 - luad reads compiled Lua from EdgeTX and OpenTX radios and from GL.iNet routers' Lua 5.3
   and 5.4 packages. Release 0.5.0 refuses every one of the 549 files we collected. They are
   the `lua5.2`, `lua5.3` and `lua5.4` dialects with a different file layout, so no option is

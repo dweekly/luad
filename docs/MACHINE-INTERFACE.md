@@ -115,9 +115,9 @@ header is refused even though a nonfinite constant remains readable.
 
 ### Stream lifecycle and early termination
 
-Output writes to stdout are checked across all CLI output formats (incremental text, JSON, streaming JSONL, Graphviz DOT, schema dumps, diagnostic catalogs, and shell completions). When downstream consumers close the receiving pipe early (e.g. `head -n 1`, `grep -q`, or an early-exiting subscriber process), `luad` handles `io::ErrorKind::BrokenPipe` (`EPIPE`) by terminating quietly with exit code 0 (`ExitCode::Success`) without printing backtraces or diagnostics to stderr. Non-pipe output write errors (such as disk full or permission errors) return exit code 3 (`ExitCode::IoError`).
+Output writes to stdout are checked across all CLI output formats (incremental text, JSON, streaming JSONL, Graphviz DOT, schema dumps, diagnostic catalogs, and shell completions). When downstream consumers close the receiving pipe early (e.g. `head -n 1`, `grep -q`, or an early-exiting subscriber process), `luad` handles `io::ErrorKind::BrokenPipe` (`EPIPE`) by terminating quietly with exit code 0 (`ExitCode::Success`) without printing backtraces or diagnostics to stderr. The exception is a command that had finished its work and had only buffered output left to write: it exits with the code for its result. `convert` finishes its work first, so its exit code always says whether a file failed. Non-pipe output write errors (such as disk full or permission errors) return exit code 3 (`ExitCode::IoError`).
 
-Callers consuming streaming JSONL output (e.g. `luad export --format jsonl`) must note that an early-closed or abandoned stream will lack its terminal completion records (`file_end` and/or `export_end`), even though the process terminated cleanly with exit code 0. Consumers that require complete batch verification must assert the presence of terminal records in the stream.
+Callers consuming streaming JSONL output (e.g. `luad export --format jsonl`) must note that an early-closed or abandoned stream will lack its terminal completion records (`file_end` and/or `export_end`), even if the process exited 0. Consumers that require complete batch verification must assert the presence of terminal records in the stream.
 
 Structured disassembly, instruction effects and explanation are available only for the
 known Lua 5.1 profiles and Lua 5.4. On Lua 5.2/5.3/5.5, plain text disassembly without
@@ -138,7 +138,7 @@ corpus immutable during capture.
 
 | Code | Meaning |
 |---:|---|
-| 0 | Command completed successfully, or downstream consumer closed output pipe early |
+| 0 | Command completed successfully, or downstream consumer closed the output pipe before the command had finished |
 | 1 | Input was parsed but failed the requested validity condition |
 | 2 | Usage, selector, schema, or option error |
 | 3 | Input/output failure (file read failure, storage write failure, permission, etc.; non-pipe I/O) |
@@ -156,7 +156,7 @@ The following outcome rules apply at the process boundary:
 | Outcome | Exit | Stdout |
 |---|---:|---|
 | Successful command, including a query with zero matches | 0 | Complete output in the requested format |
-| Downstream closed output pipe early (`BrokenPipe`) | 0 | Truncated output up to pipe close point; no stderr commentary |
+| Downstream closed output pipe before the command had finished (`BrokenPipe`) | 0 | Truncated output up to pipe close point; no stderr commentary |
 | Parsed input with validation findings | 1 | Complete validation result |
 | `inspect`, `disasm` or `explain` on a chunk that fails validation | 1 | Complete output, which may be wrong; one explanatory line on stderr |
 | Parse failure after a format has been recognized, such as a truncated chunk body | 1 | Empty for single-input analysis commands |
@@ -522,6 +522,43 @@ descriptor-instruction `binds` edges. The descriptor's `reads` edge identifies t
 site-specific parent register or upvalue, including when one child prototype is
 instantiated more than once. A convenience `upvalues` rendering can be added, but it
 must be a view of the same capture facts rather than a second analysis implementation.
+
+### `convert`
+
+`luad convert FILE -o COPY [--size-t 4|8]` writes a Lua 5.1 chunk in the layout an unmodified
+little-endian `luac` uses: 8-byte floating-point numbers, standard opcode numbers and, by
+default, an 8-byte `size_t`. `--size-t 4` suits a 32-bit `luac`. The input can be any Lua 5.1
+profile luad reads, within the limits below.
+
+Function order, instructions, registers, constants and debug data are kept, so every
+`proto:…:pc:…` ID means the same thing in both files. Byte offsets and hashes can differ. A
+script line before the chunk and bytes after it are left out. Before writing, luad decodes
+the copy, compares it with the original, and applies the checks that Lua 5.1.5 makes when it
+loads a compiled file. Loading is all those checks cover: `luac -l` also prints upvalue names,
+and crashes on a loadable file that lists only some of them. Compilers don't write such files.
+
+Whole numbers that OpenWrt's compiler stored as integers become floating-point numbers of
+the same value. A file has no faithful copy, and `convert` exits 4, when it holds an integer
+beyond 2^53, uses numbers that aren't 8 bytes wide, or was built for integer-only
+arithmetic. It also exits 4 when Lua 5.1.5 would refuse to load the copy, which can happen to
+a file that `validate` passes: Lua's loader has rules about code that never runs. An existing
+output file is never overwritten: that exits 3. Other failures use the exit codes of every
+command that reads a chunk, such as 1 for an invalid chunk and 5 for a resource limit.
+None of these creates `COPY`, with three exceptions. If the copy was made and only the message
+on stdout couldn't be written, the complete copy stays, and the exit code is 3, or 0 for a
+closed pipe. If luad is killed while it writes, `COPY` can be incomplete. The same goes for a
+failed write, exit code 3, if luad can't delete what it wrote. Delete an incomplete `COPY`
+before trying again, because luad won't overwrite it. The copy gets your default file
+permissions, not those of `FILE`. There is no JSON
+output.
+
+`luad convert FOLDER -o COPIES` does the same for every compiled Lua 5.1 file below `FOLDER`
+and writes each copy to the same place below `COPIES`, which must not exist yet. Files are
+found by how they start, whatever their name, without following links inside the folder. Each file's format is worked out separately unless `--dialect` names one.
+A file that can't be converted is reported on stderr, the others are still written, and the
+exit code is that of the first failure. `COPIES` then stays, with the copies that were made.
+A folder without compiled Lua exits 1 and creates nothing. Nothing else should change either
+folder while luad runs: it doesn't guard against files or links swapped in meanwhile.
 
 ### `callees`
 

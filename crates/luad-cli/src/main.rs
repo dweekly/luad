@@ -11,16 +11,28 @@ use colored::Colorize;
 use schemars::schema_for;
 use sha2::{Digest, Sha256};
 
+/// The standard `eprintln!` panics when nothing reads stderr, as after `2>&1 | head`, and
+/// takes the command's work and exit code with it. Every message here is commentary, so a
+/// message that can't be written is dropped. Defined before the modules so they use it too.
+macro_rules! eprintln {
+    ($($message:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr(), $($message)*);
+    }};
+}
+
 mod args;
 mod callers;
+mod convert;
 mod exit_codes;
+mod folder;
 mod listing;
 mod render;
 
 use args::{
     CalleesArgs, CallgraphArgs, CapabilitiesArgs, CfgArgs, Cli, Commands, CompletionsArgs,
-    DiagnosticsArgs, DiffArgs, DisasmArgs, ExplainArgs, ExportArgs, InspectArgs, OriginsArgs,
-    OutputFormat, QueryArgs, SchemaArgs, ValidateArgs, XrefsArgs,
+    ConvertArgs, DiagnosticsArgs, DiffArgs, DisasmArgs, ExplainArgs, ExportArgs, InspectArgs,
+    OriginsArgs, OutputFormat, QueryArgs, SchemaArgs, ValidateArgs, XrefsArgs,
 };
 use exit_codes::ExitCode;
 use listing::{ProtoListing, TreeListing};
@@ -708,6 +720,7 @@ fn main() {
         Commands::Diagnostics(args) => handle_diagnostics(args, &mut writer),
         Commands::Schema(args) => handle_schema(args, &mut writer),
         Commands::Completions(args) => handle_completions(args, &mut writer),
+        Commands::Convert(args) => handle_convert(&args, &mut writer),
         Commands::Cfg(args) => handle_cfg(args, &mut writer),
         Commands::Callees(args) => handle_callees(args, &mut writer),
         Commands::Callgraph(args) => handle_callgraph(args, &mut writer),
@@ -722,10 +735,11 @@ fn main() {
 
     match result {
         Ok(code) => {
-            if let Err(err) = writer.flush() {
-                handle_write_error(&err);
+            match writer.flush() {
+                // A reader that stopped early doesn't hide that something failed.
+                Err(err) if err.kind() != io::ErrorKind::BrokenPipe => handle_write_error(&err),
+                _ => code.exit(),
             }
-            code.exit();
         }
         Err(err) => {
             handle_write_error(&err);
@@ -2342,6 +2356,65 @@ fn handle_batch_query(
     } else {
         Ok(ExitCode::Success)
     }
+}
+
+/// Creates `path` and writes `bytes` to it. Anything already at `path` is an error and stays
+/// as it is. If writing fails, the unfinished file is removed.
+fn write_new_file(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(bytes).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
+}
+
+fn handle_convert(args: &ConvertArgs, writer: &mut impl io::Write) -> io::Result<ExitCode> {
+    if !matches!(args.size_t, 4 | 8) {
+        eprintln!("{}: --size-t must be 4 or 8", "error".red());
+        return Ok(ExitCode::UsageError);
+    }
+    if std::path::Path::new(&args.file).is_dir() {
+        return convert::convert_folder(args, writer);
+    }
+    let bytes = match read_input_bytes(&args.file) {
+        Ok(bytes) => bytes,
+        Err(code) => return Ok(code),
+    };
+    let (chunk, ..) = match parse_chunk(&args.file, &bytes, false, args.dialect.as_deref()) {
+        Ok(parsed) => parsed,
+        Err(code) => return Ok(code),
+    };
+    if let Err(diagnostics) = validate_for_analysis(&chunk) {
+        return Ok(handle_analysis_validation_failure("chunk", &diagnostics));
+    }
+    let dialect = chunk.dialect.clone();
+    let has_trailing_bytes = chunk.trailing_bytes.is_some();
+    let copy = match luad_dialect_lua51::write_stock_chunk_lua51(chunk, args.size_t) {
+        Ok(copy) => copy,
+        Err(error) => {
+            eprintln!("{}: {error}", "error".red());
+            return Ok(ExitCode::UnsupportedFormat);
+        }
+    };
+    if let Err(error) = write_new_file(std::path::Path::new(&args.output), &copy) {
+        eprintln!(
+            "{}: could not write '{}': {error}",
+            "error".red(),
+            args.output
+        );
+        return Ok(ExitCode::IoError);
+    }
+    writeln!(
+        writer,
+        "Wrote {} ({} to lua5.1, {}-byte size_t). Instructions, constants and debug data match the original.",
+        args.output, dialect, args.size_t
+    )?;
+    if has_trailing_bytes {
+        writeln!(writer, "Left out the bytes after the end of the chunk.")?;
+    }
+    Ok(ExitCode::Success)
 }
 
 fn handle_diff(args: DiffArgs, writer: &mut impl io::Write) -> io::Result<ExitCode> {
