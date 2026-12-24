@@ -3,6 +3,13 @@
 All notable changes are documented here. `luad` is a 0.x experimental tool: no dialect
 is promoted to a supported tier and no interface carries a compatibility promise yet.
 
+## Unreleased
+
+- `query --where 'effect.read.register == 4'` and its `write` counterpart now find
+  instructions that use the register as part of a range, such as a call's arguments. They
+  were left out without a word, and `!=` listed them by mistake. Lua 5.1
+  still misses ranges that run up to the stack top.
+
 ## 0.6.0 — 2026-12-24
 
 - `luad convert FILE -o COPY` writes a standard Lua 5.1 copy of a router's compiled Lua, for
