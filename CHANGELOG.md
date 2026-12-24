@@ -3,24 +3,13 @@
 All notable changes are documented here. `luad` is a 0.x experimental tool: no dialect
 is promoted to a supported tier and no interface carries a compatibility promise yet.
 
-## Unreleased
+## 0.5.0 — 2026-12-24
 
-- Read compiled Lua from TP-Link Archer firmware that renumbers 37 of the 38 opcodes. The
-  order comes from [source TP-Link publishes](docs/TPLINK-ARCHER-PROFILE.md). The header is
-  the same as for ordinary OpenWrt files, so luad reads a file as `lua5.1-lnum32-tplink`
-  only when it is invalid as `lua5.1-lnum32` and valid in this order. The output then has
-  the new `selection_mode` value `inferred`. `--dialect` always overrides the choice.
-- `export` warns when some files with a Lua 5.1 LNUM32 header fit no known numbering, because
-  others from the same firmware may then fit one by chance and be misread.
-- `diff` accepts `--dialect`, applied to both files.
-- Instruction words in chunk JSON have an optional `standard_opcode` field, present only
-  under a profile that renumbers opcodes. Refresh saved schemas for this field and for
-  `inferred`. Rust code that builds `InstructionWord` must set the new field.
 - Commands no longer report success for a file they could not read correctly. Some vendor
   firmware renumbers Lua opcodes behind an ordinary header. On 757 such files from four
   public TP-Link Archer images, 0.4.2 `disasm` and `inspect` exited 0 with wrong
-  instructions, and `export` marked every file `succeeded`. For a chunk that fails
-  validation:
+  instructions, and `export` marked every file `succeeded`. Earlier releases do the same.
+  For a chunk that fails validation:
   - `inspect`, `disasm` and `explain` still print their output, but exit 1 and say why on
     stderr. Text disassembly starts with a warning, and JSON disassembly includes the
     validation errors.
@@ -28,6 +17,20 @@ is promoted to a supported tier and no interface carries a compatibility promise
     `prototype` and `constant` facts, or `upvalue` facts on Lua 5.2 and later. Lua 5.1
     upvalue captures and `--link-convention` records are derived from instructions, so
     they are withheld too.
+- Read compiled Lua from TP-Link Archer firmware that renumbers 37 of the 38 opcodes. The
+  order comes from [source TP-Link publishes](docs/TPLINK-ARCHER-PROFILE.md). The header is
+  the same as for ordinary OpenWrt files, so luad reads a file as `lua5.1-lnum32-tplink`
+  only when it is invalid as `lua5.1-lnum32` and valid in this order. The output then has
+  the new `selection_mode` value `inferred`. `--dialect` always overrides the choice.
+- Compiled Lua that starts with a script line such as `#!/usr/bin/env lua` is now read.
+  Two public Netgear Orbi images ship all their compiled Lua this way. Byte offsets and
+  hashes still describe the whole file.
+- `export` warns when some files with a Lua 5.1 LNUM32 header fit no known numbering, because
+  others from the same firmware may then fit one by chance and be misread.
+- `diff` accepts `--dialect`, applied to both files.
+- Instruction words in chunk JSON have an optional `standard_opcode` field, present only
+  under a profile that renumbers opcodes. Refresh saved schemas for this field and for
+  `inferred`. Rust code that builds `InstructionWord` must set the new field.
 - Lua 5.1 validation requires every function to end in RETURN, as the official loader does.
   The new code is `L51-RETURN-001`. This catches a swap of RETURN and CLOSE, which 0.4.2
   passed even under `--strict`. A swap of two opcodes with the same operands, such as ADD
@@ -39,9 +42,6 @@ is promoted to a supported tier and no interface carries a compatibility promise
   found only by `disasm`, which now exits 1 for them.
 - `validate` and the analysis commands no longer count each Lua 5.1 validation error twice.
   A file with 5,001 to 10,000 errors exits 1 as invalid, not 5 as a resource limit.
-- Compiled Lua that starts with a script line such as `#!/usr/bin/env lua` is now read.
-  Two public Netgear Orbi images ship all their compiled Lua this way. Byte offsets and
-  hashes still describe the whole file.
 
 ## 0.4.2 — 2026-11-22
 
