@@ -145,8 +145,8 @@ has the details.
 
 Also available, and more experimental still: `cfg`, `callees`, `callgraph`, `callers`,
 `origins`, `xrefs`, `query` and `diff`. Their output is useful, but its format and
-meaning may change without notice. `callees`, `callgraph`, `callers` and `origins` only
-work on Lua 5.1 for now, and say so if you give them anything else. `callers` lists the
+meaning may change without notice. `callees`, `callgraph` and `origins` work on Lua 5.1 and
+5.4, and `callers` only on 5.1. They say so if you give them anything else. `callers` lists the
 direct callers it finds for one function across a set of files, with where each
 argument came from and how much of each file it covered. An empty list doesn't prove
 nothing calls the function.

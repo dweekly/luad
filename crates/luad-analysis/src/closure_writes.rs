@@ -7,6 +7,7 @@ use luad_core::{EffectTarget, ProtoPath, SemanticInstruction, TypedOperand};
 use crate::call_frame::invalidation_start;
 use crate::key_loads::KeyLoads;
 use crate::later_writes::IndexSet;
+use crate::value_view::{captured_variables, is_close};
 use crate::ControlFlowGraph;
 
 /// For every call of one function, the registers that a closure existing by then captured.
@@ -49,6 +50,8 @@ pub(crate) struct Captures<'a, T> {
     pub(crate) upvalues: &'a BTreeMap<u8, T>,
     /// The function's own variables that its calls may change.
     pub(crate) closure_writes: &'a ClosureWrites,
+    /// Whether the main function's first upvalue is the table of globals.
+    pub(crate) globals_are_an_upvalue: bool,
     /// The lookup keys that the function's instructions couldn't name.
     pub(crate) key_loads: &'a KeyLoads,
     /// Whether a limit stopped the search for the closures that change variables.
@@ -65,12 +68,10 @@ impl<T> Clone for Captures<'_, T> {
 impl<T> Copy for Captures<'_, T> {}
 
 impl ClosureWrites {
-    /// `is_capture_descriptor` selects the pseudo-instructions after a `CLOSURE`, and
-    /// `assigns_slot` the upvalues of a nested function that running it may change.
+    /// `assigns_slot` selects the upvalues of a nested function that running it may change.
     pub(crate) fn new(
         instructions: &[SemanticInstruction],
         cfg: &ControlFlowGraph,
-        is_capture_descriptor: impl Fn(&SemanticInstruction) -> bool,
         assigns_slot: impl Fn(&ProtoPath, u8) -> bool,
     ) -> Self {
         let mut captured = BTreeMap::new();
@@ -79,13 +80,10 @@ impl ClosureWrites {
                 TypedOperand::Prototype { path, .. } => Some(path),
                 _ => None,
             });
-            let set = instructions
-                .iter()
-                .skip(closure.pc + 1)
-                .take_while(|descriptor| is_capture_descriptor(descriptor))
+            let set = captured_variables(instructions, closure.pc)
                 .zip(0..=u8::MAX)
-                .filter_map(|(descriptor, slot)| match descriptor.reads.first() {
-                    Some(EffectTarget::Register { index }) => {
+                .filter_map(|(captured, slot)| match captured.variable {
+                    EffectTarget::Register { index } => {
                         let register = IndexSet::range(*index, *index);
                         let writes = child.is_none_or(|child| assigns_slot(child, slot));
                         Some(CapturedRegisters {
@@ -113,9 +111,9 @@ impl ClosureWrites {
             }
             match instructions
                 .get(pc)
-                .map(|i| (i.mnemonic.as_str(), i.operands.first()))
+                .map(|i| (is_close(i), i.operands.first()))
             {
-                Some(("CLOSE", Some(TypedOperand::Register { index }))) => set.below(*index),
+                Some((true, Some(TypedOperand::Register { index }))) => set.below(*index),
                 _ => set,
             }
         };
@@ -145,7 +143,7 @@ impl ClosureWrites {
             let mut set = before[block.index];
             for &pc in &block.instruction_pcs {
                 let asked = instructions.get(pc).is_some_and(|instruction| {
-                    instruction.mnemonic == "CLOSE" || invalidation_start(instruction).is_some()
+                    is_close(instruction) || invalidation_start(instruction).is_some()
                 });
                 if asked && set != CapturedRegisters::default() {
                     before_instruction.insert(pc, set);

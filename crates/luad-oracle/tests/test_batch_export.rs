@@ -262,12 +262,15 @@ fn test_batch_export_jsonl_record_structure_and_discriminators() {
     assert_eq!(
         inventory,
         BTreeMap::from([
+            ("call_relation".to_string(), 1),
+            ("callee".to_string(), 1),
             ("constant".to_string(), 3),
             ("export_end".to_string(), 1),
             ("export_start".to_string(), 1),
             ("file_end".to_string(), 1),
             ("file_start".to_string(), 1),
             ("instruction".to_string(), 10),
+            ("origin".to_string(), 1),
             ("prototype".to_string(), 1),
             ("upvalue".to_string(), 1),
             ("xref".to_string(), 4),

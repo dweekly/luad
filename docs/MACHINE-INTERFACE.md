@@ -517,8 +517,8 @@ complete retrieval vocabulary is:
 | `opcode` / `mnemonic` | Mnemonic | `==`, `!=` | Instruction |
 | `effect.read.register`, `effect.write.register`, `effect.read.upvalue`, `effect.write.upvalue` | Nonnegative byte index | `==`, `!=` | Instruction |
 
-The `callee.*`, `call.*`, `origin.*`, and `prototype.digest` fields require a Lua 5.1
-interpretation. Using them with another dialect is a usage error, not a zero-match result.
+The `callee.*`, `call.*` and `origin.*` fields require a Lua 5.1 or 5.4 interpretation, and
+`prototype.digest` a Lua 5.1 one. Using them with another dialect is a usage error, not a zero-match result.
 Closed members are discoverable from the corresponding schema. An operand that cannot
 be applied to its field is a usage error; it never degrades to an empty or unfiltered
 answer. Results use structural prototype order, then physical PC or constant order.
@@ -577,7 +577,7 @@ folder while luad runs: it doesn't guard against files or links swapped in meanw
 
 ### `callees`
 
-Emits exactly one fact for every physical Lua 5.1 `CALL` and `TAILCALL`, across the
+Emits exactly one fact for every physical `CALL` and `TAILCALL` of a Lua 5.1 or 5.4 file, across the
 entire prototype tree. A resolution is a tagged union: `lookup-label` carries a lookup
 form (`gettable` or `self`), exact typed constant key, and stable instruction evidence;
 `resolved-path` carries a global or module label, ordered path segments, and stable
@@ -601,8 +601,8 @@ a summary. Text is a human rendering of the same typed facts.
 
 ### `callgraph`
 
-Emits exactly one caller-to-prototype result for every physical Lua 5.1 `CALL` and
-`TAILCALL`. A `resolved` result carries an exact child-prototype path, a closed
+Emits exactly one caller-to-prototype result for every physical `CALL` and `TAILCALL` of a
+Lua 5.1 or 5.4 file. A `resolved` result carries an exact child-prototype path, a closed
 resolution basis, and sorted stable instruction evidence. An `unresolved` result carries
 a typed stop reason (including `lookup-label-only`) and the available evidence;
 constant-key lookup labels and symbolic names without a unique prototype store do not
@@ -697,7 +697,7 @@ its own artifact's context.
 
 ### `origins`
 
-Emits one call-origin fact for every physical Lua 5.1 `CALL` and `TAILCALL`. A fixed
+Emits one call-origin fact for every physical `CALL` and `TAILCALL` of a Lua 5.1 or 5.4 file. A fixed
 argument window contains exactly one owner-qualified, evidence-linked expression for
 each argument register. A top-dependent argument window is represented explicitly and
 never guessed.
@@ -789,7 +789,7 @@ arguments the `argument_window` is `open` with the same reason and no list, and
 `argument_count` gives the number of arguments. `origin.argument.index` queries use that number.
 
 A conditional register write is resolved per edge rather than per instruction. `TESTSET` is
-the only Lua 5.1 instruction whose sole effect is a write that one outgoing edge skips, and
+the only instruction whose sole effect is a write that one outgoing edge skips, and
 its two outcomes reach different successors: the assigned value on the edge that performs the
 write, the destination's prior contents on the edge that skips it. Both therefore appear as
 options at a later join only when both can actually reach it, so the `a or b` and `a and b`
@@ -852,6 +852,25 @@ same variable captured on a path without the CLOSE still counts. Table reconstru
 same call-frame invalidation to both definition scans and retained aliases. Arbitrary C/reflection/debug
 mutation and every implicit metamethod/VM temporary effect are outside qualification.
 
+#### Lua 5.4 value flow
+
+Values are followed through Lua 5.4 code by the same rules, with these differences.
+
+- Lua 5.4 has no instructions for globals. It reads `os` as the field `os` of the variable
+  `_ENV`, which is the first upvalue of the main function, and loading a file stores the table
+  of globals there. A field of that table is reported as a global, also through a copy such as
+  `local env = _ENV`. A field of another table called `_ENV` is not: it is a lookup by name in
+  `callees` and a `field` in `origins`. If a file assigns to the `_ENV` of its main function,
+  no name in it is known to be a global.
+- A generic `for` calls its iterator with TFORCALL from A+4, so the control variable at A+2
+  keeps its value across the call.
+- A CLOSE that ends the scope of a `<close>` variable or of a generic `for` may run a
+  `__close` metamethod. It counts as a call: it may change the variables that closures assign
+  to, and the tables they can reach.
+- Arithmetic with a constant is reported as written, from the metamethod instruction after it.
+  The compiler turns `x - 1` into an addition of -1, and `3 * x` into `x * 3`.
+- Integer keys and numbers inside an instruction are literals without a constant ID.
+
 A clobbered call target has an unresolved callee fact. Cross-chunk links enumerate
 eligible labels, so that call can have no link record; join the callee uncertainty.
 Omitted links do not prove absent functions or unreachable code.
@@ -884,7 +903,8 @@ Fact availability depends on the exact profile:
 |---|---|
 | `prototype`, `constant`, `upvalue` | Currently read PUC profiles |
 | `instruction`, `xref` | Known Lua 5.1 profiles and Lua 5.4 |
-| `callee`, `origin`, `call_relation`, `prototype_identity` | Known Lua 5.1 profiles |
+| `callee`, `origin`, `call_relation` | Known Lua 5.1 profiles and Lua 5.4 |
+| `prototype_identity` | Known Lua 5.1 profiles |
 
 An explicit selection containing an unavailable family fails that input before any
 facts are emitted. The stream retains its identity/interpretation, an

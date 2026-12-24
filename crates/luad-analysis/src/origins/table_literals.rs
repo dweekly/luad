@@ -6,13 +6,14 @@ use luad_core::{EffectTarget, SemanticInstruction, StableId, TypedOperand};
 
 use super::{
     bounded_expression, contains_table, count_operands, expression_operand, forget_tables,
-    is_closure_binding, is_table, origin_from_flow, origin_literal, proto_from_instruction,
-    register_operand, unknown, ArgumentBudget, FlowValue, OriginExpression, OriginExpressionKind,
-    OriginLiteral, OriginUnknownReason, TableLiteralField,
+    is_table, origin_from_flow, origin_literal, proto_from_instruction, register_operand, unknown,
+    ArgumentBudget, FlowValue, OriginExpression, OriginExpressionKind, OriginLiteral,
+    OriginUnknownReason, TableLiteralField,
 };
-use crate::call_frame::invalidation_start;
+use crate::call_frame::runs_functions_from;
 use crate::closure_writes::ClosureWrites;
 use crate::later_writes::IndexSet;
+use crate::value_view::{captured_variables, immediate_constant, is_close};
 
 /// Instructions after which a table may have more fields than were followed.
 const MAX_TABLE_SCAN_STEPS: usize = 64;
@@ -86,7 +87,7 @@ impl<'a> BlockTables<'a> {
                 _ => {}
             }
         }
-        if let Some(start) = invalidation_start(inst) {
+        if let Some(start) = runs_functions_from(inst) {
             let changed = self.closure_writes.registers_changed_by(inst.pc);
             self.created_at
                 .retain(|register, _| *register < start && !changed.contains(*register));
@@ -201,12 +202,9 @@ impl TableScan {
     ) {
         let pc = inst.pc;
         if inst.mnemonic == "CLOSURE" && !self.reachable_elsewhere {
-            // Blocks leave out the captures, which follow the instruction.
-            self.reachable_elsewhere = instructions[pc + 1..]
-                .iter()
-                .take_while(|capture| is_closure_binding(capture))
-                .any(|capture| match capture.reads.first() {
-                    Some(EffectTarget::Register { index }) => self.aliases.contains(*index),
+            self.reachable_elsewhere =
+                captured_variables(instructions, pc).any(|captured| match captured.variable {
+                    EffectTarget::Register { index } => self.aliases.contains(*index),
                     _ => false,
                 });
         }
@@ -260,6 +258,9 @@ impl TableScan {
                                 origin_literal(value),
                                 Some(StableId::constant(proto, *index)),
                             ))
+                        }
+                        Some(operand) if immediate_constant(operand).is_some() => {
+                            immediate_constant(operand).map(|value| (origin_literal(&value), None))
                         }
                         // The compiler loads a key into a register when the function has more
                         // constants than an instruction can name.
@@ -360,7 +361,20 @@ impl TableScan {
             }
         }
 
-        if matches!(inst.mnemonic.as_str(), "SETGLOBAL" | "SETUPVAL") {
+        // The table in the upvalue may be this one, or one that a field holds.
+        if inst.mnemonic == "SETTABUP" {
+            if self.reachable_elsewhere {
+                self.last_escape_pc = Some(pc);
+            }
+            for (key, _) in self.nested.drain(..) {
+                forget_nested_table(&mut self.fields, &key, inst);
+            }
+        }
+
+        if matches!(
+            inst.mnemonic.as_str(),
+            "SETGLOBAL" | "SETUPVAL" | "SETTABUP"
+        ) {
             if let Some(src) = register_operand(inst, 0) {
                 if self.aliases.contains(src) {
                     self.reachable_elsewhere = true;
@@ -370,11 +384,16 @@ impl TableScan {
         }
 
         // An iterator is called with the two registers after it.
-        if let Some(start) = invalidation_start(inst) {
-            if inst.mnemonic == "TFORLOOP" {
-                let first = start.saturating_sub(2);
+        if let Some(start) = runs_functions_from(inst) {
+            let called_from = match inst.mnemonic.as_str() {
+                "TFORLOOP" => Some(start.saturating_sub(2)),
+                "TFORCALL" => Some(start.saturating_sub(4)),
+                _ => None,
+            };
+            if let Some(first) = called_from {
+                let last = first.saturating_add(2);
                 self.reachable_elsewhere |=
-                    self.aliases.iter().any(|r| (first..=start).contains(&r));
+                    self.aliases.iter().any(|r| (first..=last).contains(&r));
             }
             // The table may have been put in a captured variable after the closure was made.
             let captured = closure_writes.registers_captured_at(pc);
@@ -391,7 +410,7 @@ impl TableScan {
         }
 
         // A closure keeps what is in the variable when its scope ends.
-        if inst.mnemonic == "CLOSE" {
+        if is_close(inst) {
             let kept = closure_writes.registers_captured_at(pc);
             let first = register_operand(inst, 0).unwrap_or(0);
             self.reachable_elsewhere |= self
@@ -455,7 +474,9 @@ impl TableScan {
                     "NEWTABLE" => {
                         self.newer_tables.insert(dest, pc);
                     }
-                    "GETTABLE" | "SELF" | "GETGLOBAL" | "GETUPVAL" if self.reachable_elsewhere => {
+                    "GETTABLE" | "SELF" | "GETGLOBAL" | "GETTABUP" | "GETUPVAL"
+                        if self.reachable_elsewhere =>
+                    {
                         self.possible_aliases.insert(dest);
                     }
                     _ => {}
@@ -476,7 +497,7 @@ impl TableScan {
 
         // Reconstructed aliases obey the same lifetime boundary as dataflow.
         // A discarded result does not preserve aliases in callee scratch slots.
-        if let Some(start) = invalidation_start(inst) {
+        if let Some(start) = runs_functions_from(inst) {
             self.aliases = self.aliases.below(start);
             self.newer_tables.retain(|register, _| *register < start);
             self.possible_aliases = self.possible_aliases.below(start);

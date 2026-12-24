@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use luad_core::{EffectTarget, SemanticInstruction, TypedOperand};
 
 use crate::call_frame::invalidation_start;
+use crate::value_view::{is_close, is_closure_binding};
 use crate::ControlFlowGraph;
 
 /// A set of `u8` register or upvalue indices.
@@ -121,8 +122,8 @@ struct Stretch {
 impl Stretch {
     /// Put one more instruction in front of the stretch.
     fn prepend(&mut self, instruction: &SemanticInstruction) {
-        if let ("CLOSE", Some(TypedOperand::Register { index })) =
-            (instruction.mnemonic.as_str(), instruction.operands.first())
+        if let (true, Some(TypedOperand::Register { index })) =
+            (is_close(instruction), instruction.operands.first())
         {
             self.writes = self.writes.captured_below(*index);
             let lowest = self.closes_from.map_or(*index, |from| from.min(*index));
@@ -154,20 +155,15 @@ pub(crate) struct LaterWrites {
 }
 
 impl LaterWrites {
-    /// `is_capture_descriptor` selects the pseudo-instructions after a `CLOSURE`, which write
-    /// nothing.
-    pub(crate) fn new(
-        instructions: &[SemanticInstruction],
-        cfg: &ControlFlowGraph,
-        is_capture_descriptor: impl Fn(&SemanticInstruction) -> bool,
-    ) -> Self {
+    pub(crate) fn new(instructions: &[SemanticInstruction], cfg: &ControlFlowGraph) -> Self {
         let mut after_closure = BTreeMap::new();
         if !instructions.iter().any(is_closure) {
             return Self { after_closure };
         }
         let runs = |pc: usize| {
             let instruction = instructions.get(pc)?;
-            (!is_capture_descriptor(instruction)).then_some(instruction)
+            // The words after a `CLOSURE` that name its captures write nothing.
+            (!is_closure_binding(instruction)).then_some(instruction)
         };
 
         let mut in_a_block = vec![false; instructions.len()];
@@ -260,7 +256,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use luad_core::id::{ProtoPath, StableId};
-    use luad_core::{Confidence, SourceLocation, TypedOperand};
+    use luad_core::{Confidence, ImplicitEffect, SourceLocation, TypedOperand};
 
     use super::*;
 
@@ -350,7 +346,7 @@ mod tests {
             let mut closed = false;
             for &pc in block.instruction_pcs.iter().filter(|&&pc| pc >= from) {
                 let instruction = &instructions[pc];
-                if instruction.mnemonic != "MOVE" && writes(instruction, target) {
+                if instruction.mnemonic != "BINDING" && writes(instruction, target) {
                     return true;
                 }
                 closed = matches!(
@@ -421,12 +417,20 @@ mod tests {
                             close.operands = vec![TypedOperand::Register { index }];
                             close
                         }
-                        7 => instruction(pc, "MOVE", vec![EffectTarget::Register { index }]),
+                        7 => {
+                            let mut binding =
+                                instruction(pc, "BINDING", vec![EffectTarget::Register { index }]);
+                            binding.implicit_effects = vec![ImplicitEffect::CompanionPair {
+                                companion_pc: pc,
+                                companion_role: "closure_binding".to_string(),
+                            }];
+                            binding
+                        }
                         _ => instruction(pc, "CLOSURE", vec![EffectTarget::Register { index }]),
                     }
                 })
                 .collect();
-            let found = LaterWrites::new(&instructions, &cfg, |i| i.mnemonic == "MOVE");
+            let found = LaterWrites::new(&instructions, &cfg);
             for closure in instructions.iter().filter(|i| i.mnemonic == "CLOSURE") {
                 for index in indices {
                     let register = may_run_a_write_after(

@@ -95,6 +95,11 @@ is promoted to a supported tier and no interface carries a compatibility promise
   binary files, and now do about text with non-English characters near its start.
 - The guide's recipes for paging through results, checking output against a schema and
   searching a folder for callers now work as written.
+- `callees`, `callgraph` and `origins` work on Lua 5.4 files, such as those in GL.iNet routers:
+  `luad callees` names `os.execute(cmd)`, and `luad origins` says where `cmd` came from. `query`,
+  `xrefs` and `export` include these facts for 5.4 too. 2,500 scripts compiled for both versions
+  give the same names for 128,706 calls, apart from scripts that use `_ENV` or other
+  5.4 features.
 - In Lua 5.1 functions with more than 256 constants, `callees` names calls such as
   `os.execute(cmd)`, and `origins` describes arguments such as `{name = "eth0"}`. Lua keeps a
   field's name in a register there, and luad lost track of it.
