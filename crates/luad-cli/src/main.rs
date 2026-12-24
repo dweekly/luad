@@ -2604,14 +2604,14 @@ impl ExportFactSelection {
 
     /// Whether any selected family interprets instruction words. The remaining families
     /// copy length-delimited fields, so a wrong opcode reading cannot affect them.
-    fn interprets_instructions(&self) -> bool {
-        self.families.iter().any(|family| {
-            !matches!(
-                family,
-                ExportFactFamily::Prototype
-                    | ExportFactFamily::Constant
-                    | ExportFactFamily::Upvalue
-            )
+    ///
+    /// Lua 5.1 stores no capture descriptors. Its upvalue facts come from the MOVE and
+    /// GETUPVAL words after each CLOSURE, so there they count as interpreted.
+    fn interprets_instructions(&self, dialect: &str) -> bool {
+        self.families.iter().any(|family| match family {
+            ExportFactFamily::Prototype | ExportFactFamily::Constant => false,
+            ExportFactFamily::Upvalue => is_lua51_profile(dialect),
+            _ => true,
         })
     }
 
@@ -3240,12 +3240,19 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
             eprintln!("error: {}: {message}", identity.path);
             continue;
         }
-        if failed_validation_exit(&chunk).is_some() && fact_selection.interprets_instructions() {
+        if failed_validation_exit(&chunk).is_some()
+            && fact_selection.interprets_instructions(&chunk.dialect)
+        {
             failed_count += 1;
             let message = format!(
-                "Chunk failed validation as '{}' ({} errors), so instruction-derived facts were not exported; run validate for details or export --facts prototype,constant,upvalue",
+                "Chunk failed validation as '{}' ({} errors), so instruction-derived facts were not exported; run validate for details or export --facts {}",
                 chunk.dialect,
-                error_diagnostic_count(&chunk.diagnostics)
+                error_diagnostic_count(&chunk.diagnostics),
+                if is_lua51_profile(&chunk.dialect) {
+                    "prototype,constant"
+                } else {
+                    "prototype,constant,upvalue"
+                }
             );
             let context = JsonlRecordContext::successful(identity.clone(), interp);
             for item in &chunk.diagnostics {

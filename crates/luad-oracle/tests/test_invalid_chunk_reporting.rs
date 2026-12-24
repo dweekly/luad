@@ -246,23 +246,65 @@ fn export_fails_invalid_files_and_emits_no_interpreted_facts() {
     }
 }
 
+fn facts(path: &str, family: &str) -> Vec<Value> {
+    let (output, records) = export(&[path, "--facts", family]);
+    assert_eq!(output.status.code(), Some(0), "{family}");
+    assert_eq!(of_type(&records, "file_end")[0]["status"], "succeeded");
+    of_type(&records, family)
+        .into_iter()
+        .map(|record| {
+            let mut data = record["data"].clone();
+            // A prototype's source digest covers its instruction bytes, which differ.
+            data.as_object_mut().expect("fact object").remove("source");
+            data
+        })
+        .collect()
+}
+
 #[test]
-fn structural_export_still_reads_constants_from_renumbered_code() {
+fn stored_facts_still_export_from_renumbered_code() {
     let control = fixture(LNUM32);
     let good = saved(&control);
     let bad = saved(&renumber(&control, rotate_all));
-    let constants = |path: &str| {
-        let (output, records) = export(&[path, "--facts", "constant"]);
-        assert_eq!(output.status.code(), Some(0));
-        assert_eq!(of_type(&records, "file_end")[0]["status"], "succeeded");
-        of_type(&records, "constant")
-            .into_iter()
-            .map(|record| record["data"].clone())
-            .collect::<Vec<_>>()
-    };
-    let expected = constants(good.path().to_str().unwrap());
-    assert!(!expected.is_empty());
-    assert_eq!(constants(bad.path().to_str().unwrap()), expected);
+    for family in ["prototype", "constant"] {
+        let expected = facts(good.path().to_str().unwrap(), family);
+        assert!(!expected.is_empty(), "{family}");
+        assert_eq!(facts(bad.path().to_str().unwrap(), family), expected);
+    }
+}
+
+#[test]
+fn lua51_upvalue_facts_are_withheld_from_renumbered_code() {
+    // Lua 5.1 captures are read from the words after each CLOSURE, not from stored fields.
+    let control = fixture(LNUM32);
+    let good = saved(&control);
+    let good = good.path().to_str().unwrap();
+    assert!(facts(good, "upvalue")
+        .iter()
+        .any(|fact| fact["instack"] == 1));
+
+    let bad = saved(&renumber(&control, rotate_all));
+    let bad = bad.path().to_str().unwrap();
+    for selection in ["upvalue", "prototype,constant,upvalue"] {
+        let (output, records) = export(&[bad, "--facts", selection]);
+        assert_eq!(output.status.code(), Some(1), "{selection}");
+        assert_eq!(of_type(&records, "file_end")[0]["status"], "failed");
+        for family in ["prototype", "constant", "upvalue"] {
+            assert!(
+                of_type(&records, family).is_empty(),
+                "{selection}: {family}"
+            );
+        }
+        let message = text(&output.stderr);
+        assert!(
+            message.contains("--facts prototype,constant\n"),
+            "{message}"
+        );
+    }
+
+    // Lua 5.4 stores captures, so the same selection still works there.
+    let lua54 = saved(&invalid_lua54());
+    assert!(!facts(lua54.path().to_str().unwrap(), "upvalue").is_empty());
 }
 
 #[test]

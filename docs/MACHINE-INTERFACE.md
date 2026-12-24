@@ -707,10 +707,11 @@ mixed-version structural inventory choose `--facts prototype,constant,upvalue`.
 Opt-in link records preserve their existing explicit unsupported statuses.
 
 A chunk that fails validation also fails its input when the selection includes any family
-other than `prototype`, `constant` and `upvalue`. The stream keeps every diagnostic and a
-failed `file_end` with zero fact counts. Those three families copy length-delimited fields
-rather than interpreting instructions, so `--facts prototype,constant,upvalue` still
-exports them; check the diagnostics before relying on the rest of the file.
+that depends on instructions. The stream keeps every diagnostic and a failed `file_end`
+with zero fact counts. `prototype` and `constant` facts copy stored fields, so
+`--facts prototype,constant` still exports them; check the diagnostics before relying on
+the rest of the file. `upvalue` facts are also stored fields in Lua 5.2 and later. Lua 5.1
+stores no capture details, so luad derives them from instructions and withholds them.
 
 `--facts FAMILY,...` selects a non-empty subset of those nine counted families. Names
 are exact and may appear only once; an unknown, duplicate, or empty name is a usage

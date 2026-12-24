@@ -14,7 +14,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
     stderr. Text disassembly starts with a warning, and JSON disassembly includes the
     validation errors.
   - `export` marks the file `failed` and emits no facts, unless you select only
-    `prototype`, `constant` and `upvalue` facts.
+    `prototype` and `constant` facts, or `upvalue` facts on Lua 5.2 and later. Lua 5.1
+    upvalue captures are derived from instructions, so they are withheld too.
 - Lua 5.1 validation requires every function to end in RETURN, as the official loader does.
   The new code is `L51-RETURN-001`. This catches a swap of RETURN and CLOSE, which 0.4.2
   passed even under `--strict`. A swap of two opcodes with the same operands, such as ADD
