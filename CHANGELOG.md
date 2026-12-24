@@ -37,14 +37,16 @@ is promoted to a supported tier and no interface carries a compatibility promise
   and SUB, still can't be detected.
 - More damaged Lua 5.1 files are now refused. Validation rejects a conditional skip past the
   end of a function (`L51-JMP-001`) and a global whose name isn't a string (`L51-CONST-008`).
-  A string constant stored without a string fails to parse (`L51-CONST-007`); it used to be
-  reported as nil. A header with a nonzero format byte or an 8-byte `int` exits 4, because
-  luad can't read those layouts.
+  It also rejects a comparison, test or `TFORLOOP` that isn't followed by its jump
+  (`L51-JMP-003`), and a line table whose length doesn't match the function (`L51-LINE-001`);
+  the official loader refuses both. A string constant stored without a string fails to parse
+  (`L51-CONST-007`); it used to be reported as nil. A header with a nonzero format byte or an
+  8-byte `int` exits 4, because luad can't read those layouts.
 - Two new warnings mark values Lua accepts but its compiler never writes: a boolean stored as
   something other than 0 or 1 (`L51-CONST-009`), and a string that doesn't end in a zero byte
   (`L51-STR-002`). `validate --strict` fails on them.
-- Text `disasm` of a large function takes time proportional to its size. The time used to grow
-  with the square of the instruction count.
+- Text `disasm` of a large Lua 5.1 function takes time proportional to its size. The time used
+  to grow with the square of the instruction count, and faster with a damaged line table.
 - An out-of-range Lua 5.1 upvalue index (`L51-UPVAL-001`) exits 1 as invalid input. It used
   to exit 5, the code for resource limits.
 - `inspect` reports validation errors in its verdict for Lua 5.4, as it already did for

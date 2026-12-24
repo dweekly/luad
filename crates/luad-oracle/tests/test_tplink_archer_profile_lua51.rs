@@ -8,8 +8,10 @@
 use std::collections::BTreeSet;
 use std::process::{Command, Output};
 
+use luad_analysis::{analyze_corpus_links, LinkConvention, LinkStatus};
 use luad_core::diagnostic::Verdict;
 use luad_core::dialect::SelectionMode;
+use luad_core::envelope::InputIdentity;
 use luad_core::limits::{ParseMode, ResourceLimits};
 use luad_core::model::{Chunk, Prototype};
 use luad_core::reader::SafeReader;
@@ -289,6 +291,7 @@ fn assert_same_meaning(archer: &Prototype, control: &Prototype) {
         assert_eq!(a.source.byte_offset, b.source.byte_offset);
         assert_eq!(a.source.byte_length, b.source.byte_length);
         assert_eq!(a.source.raw_hex, hex::encode(a.raw_word.to_le_bytes()));
+        assert_eq!(a.raw_hex, a.source.raw_hex);
         a.raw_word = b.raw_word;
         a.raw_hex.clone_from(&b.raw_hex);
         a.source = b.source.clone();
@@ -304,6 +307,7 @@ fn assert_same_meaning(archer: &Prototype, control: &Prototype) {
             .zip(&archer.upvalues)
             .map(|(mut expected, actual)| {
                 // Capture descriptors are instruction words, so only their stored bytes differ.
+                assert_eq!(expected.source.byte_offset, actual.source.byte_offset);
                 expected.source = actual.source.clone();
                 expected
             })
@@ -375,6 +379,7 @@ fn setlist_batch_word_is_not_treated_as_an_opcode() {
     let mut chunk = standard;
     chunk.main_proto.protos.clear();
     chunk.main_proto.line_info.clear();
+    chunk.main_proto.abs_line_info.clear();
     let template = chunk.main_proto.instructions[0].clone();
     let archer = |word: u32| (word & !0x3f) | archer_number(word & 0x3f);
     chunk.main_proto.instructions = [archer(setlist), batch, archer(end)]
@@ -551,6 +556,69 @@ fn output_records_how_the_profile_was_chosen() {
     let detected = interpretation(&standard, &[]);
     assert_eq!(detected["profile"], "lua5.1-lnum32");
     assert_eq!(detected["selection_mode"], "detected");
+}
+
+#[test]
+fn every_exported_record_says_the_profile_was_inferred() {
+    let archer = saved(&renumber(&fixture(FIXTURES[0]), archer_number));
+    let output = run(&["export", archer.path().to_str().unwrap()]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    let mut checked = BTreeSet::new();
+    for line in text.lines() {
+        let row: Value = serde_json::from_str(line).unwrap();
+        let kind = row["record_type"].as_str().unwrap().to_string();
+        if ["export_start", "file_end", "export_end"].contains(&kind.as_str()) {
+            continue;
+        }
+        let holder = if kind == "file_start" {
+            &row
+        } else {
+            &row["context"]
+        };
+        let interpretation = &holder["interpretation"];
+        assert_eq!(interpretation["selection_mode"], "inferred", "{line}");
+        let evidence = interpretation["detection_evidence"].as_str().unwrap();
+        assert!(evidence.contains("same header but fails"), "{line}");
+        checked.insert(kind);
+    }
+    for kind in ["file_start", "instruction", "callee", "prototype_identity"] {
+        assert!(checked.contains(kind), "{checked:?}");
+    }
+}
+
+#[test]
+fn modules_link_as_in_the_standard_control() {
+    fn renumber_words(proto: &mut Prototype) {
+        for word in &mut proto.instructions {
+            let encoded = archer_number(word.raw_word & 0x3f);
+            word.raw_word = (word.raw_word & !0x3f) | encoded;
+            word.standard_opcode = Lua51Profile::Lnum32Tplink.standard_opcode(encoded as u8);
+        }
+        proto.protos.iter_mut().for_each(renumber_words);
+    }
+    let control = ["mod_svc", "caller_svc_a", "caller_svc_b"].map(|name| {
+        let bytes = fixture(&format!("tests/fixtures/cross_chunk/{name}.luac"));
+        let identity = InputIdentity {
+            path: name.to_string(),
+            sha256: hex::encode(Sha256::digest(&bytes)),
+            byte_length: bytes.len(),
+        };
+        (identity, decode(&bytes, Lua51Profile::Stock))
+    });
+    let mut archer = control.clone();
+    for (_, chunk) in &mut archer {
+        chunk.dialect = PROFILE.to_string();
+        renumber_words(&mut chunk.main_proto);
+    }
+    let links = |chunks: &[(InputIdentity, Chunk)]| {
+        analyze_corpus_links(chunks, LinkConvention::LuciModuleSetglobal)
+    };
+    let expected = links(&control);
+    let resolved = expected
+        .iter()
+        .filter(|link| link.status == LinkStatus::Resolved);
+    assert_eq!(resolved.count(), 4);
+    assert_eq!(links(&archer), expected);
 }
 
 #[test]

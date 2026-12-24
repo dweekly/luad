@@ -97,6 +97,19 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
         diags.push(diag);
     }
 
+    // The official loader accepts a line table only if it is empty or has a line for each word.
+    let lines = proto.abs_line_info.len();
+    if lines != 0 && lines != num_insts {
+        let diag = Diagnostic::error(
+            "L51-LINE-001",
+            DiagnosticCategory::Structure,
+            proto.id.clone(),
+            format!("Line table has {lines} entries for {num_insts} instructions"),
+        )
+        .with_source(proto.source.clone());
+        diags.push(diag);
+    }
+
     // 2. Validate instructions
     for (pc, inst) in proto.instructions.iter().enumerate() {
         if diags.len() >= MAX_DIAGNOSTICS {
@@ -182,6 +195,23 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 )
                 .with_source(inst.source.clone());
                 diags.push(diag);
+            }
+        }
+
+        // A test takes its jump from the next word, so that word must be a JMP.
+        let takes_next_jump = is_conditional_skip && op != Opcode51::LoadBool;
+        if takes_next_jump {
+            if let Some(next) = proto.instructions.get(pc + 1) {
+                if RawInstruction51::from_word(next).opcode != Some(Opcode51::Jmp) {
+                    let diag = Diagnostic::error(
+                        "L51-JMP-003",
+                        DiagnosticCategory::ControlFlow,
+                        inst.id.clone(),
+                        format!("{} at PC {pc} is not followed by a JMP", op.name()),
+                    )
+                    .with_source(inst.source.clone());
+                    diags.push(diag);
+                }
             }
         }
 
@@ -536,8 +566,18 @@ mod tests {
         // Every compiled function ends in RETURN, so the fixtures do too. The second one is
         // where a conditional skip in the last tested instruction lands.
         let terminator = RawInstruction51::encode_iabc(Opcode51::Return, 0, 1, 0);
+        // A test instruction must be followed by the jump it takes.
+        let jump = instructions
+            .last()
+            .and_then(|word| RawInstruction51::decode(*word).opcode)
+            .filter(|op| {
+                use Opcode51::{Eq, Le, Lt, TForLoop, Test, TestSet};
+                matches!(op, Eq | Lt | Le | Test | TestSet | TForLoop)
+            })
+            .map(|_| RawInstruction51::encode_iasbx(Opcode51::Jmp, 0, 0));
         let inst_words = instructions
             .into_iter()
+            .chain(jump)
             .chain([terminator; 2])
             .enumerate()
             .map(|(pc, raw_word)| InstructionWord {

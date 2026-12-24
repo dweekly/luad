@@ -6,9 +6,9 @@
 
 use std::process::{Command, Output};
 
-use luad_core::diagnostic::Severity;
+use luad_core::diagnostic::{Severity, Verdict};
 use luad_core::limits::{ParseMode, ResourceLimits};
-use luad_core::model::Prototype;
+use luad_core::model::{ConstantValue, Prototype};
 use luad_core::reader::SafeReader;
 use luad_core::Dialect;
 use luad_oracle::luad_binary_path;
@@ -406,6 +406,28 @@ fn function_with_constants(words: &[u32], count: u32, constants: &[u8]) -> Vec<u
 }
 
 const END: u32 = (1 << 23) | OP_RETURN;
+/// Where a chunk from `lnum32_chunk` stores its main function's stack size.
+const STACK_SIZE: usize = 12 + 12 + 3;
+
+fn decode(bytes: &[u8], archer: bool) -> luad_core::model::Chunk {
+    let profile = if archer {
+        luad_dialect_lua51::Lua51Profile::Lnum32Tplink
+    } else {
+        luad_dialect_lua51::Lua51Profile::Lnum32
+    };
+    luad_dialect_lua51::Lua51Dialect { profile }
+        .decode_chunk(&mut SafeReader::new(bytes))
+        .expect("decode")
+}
+
+fn error_codes(bytes: &[u8], archer: bool) -> Vec<String> {
+    decode(bytes, archer)
+        .diagnostics
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.code.to_string())
+        .collect()
+}
 
 #[test]
 fn a_skip_past_the_end_is_invalid_in_both_numberings() {
@@ -421,10 +443,28 @@ fn a_skip_past_the_end_is_invalid_in_both_numberings() {
         assert!(!message.contains("read as"), "{message}");
         let (validate, _, message) = outcome(&words(&[skip, END, END]));
         assert_eq!(validate, Some(0), "{message}");
-        for conditional in [23, 24, 25, 26, 27, 33] {
-            let short = outcome(&words(&[conditional, END]));
-            assert_eq!(short.1, Some(1), "{conditional}");
+        // EQ, LT, LE, TEST, TESTSET, TFORLOOP with one result
+        for conditional in [23, 24, 25, 26, 27, 33 | (1 << 14)] {
+            let codes = |list: &[u32]| {
+                let mut bytes = words(list);
+                bytes[STACK_SIZE] = 4; // the TFORLOOP uses R0 to R3
+                error_codes(&bytes, number(END) != END)
+            };
+            assert_eq!(
+                codes(&[conditional, END]),
+                ["L51-JMP-001", "L51-JMP-003"],
+                "{conditional}"
+            );
+            let copy = 0; // MOVE R0 R0
+            assert_eq!(
+                codes(&[conditional, copy, END]),
+                ["L51-JMP-003"],
+                "{conditional}"
+            );
+            assert!(codes(&[conditional, jump, END]).is_empty(), "{conditional}");
         }
+        let (validate, inspect, message) = outcome(&words(&[26, 0, END]));
+        assert_eq!((validate, inspect), (Some(1), Some(1)), "{message}");
         let test = outcome(&words(&[26, jump, END]));
         assert_eq!(test.0, Some(0), "{}", test.2);
     }
@@ -482,6 +522,91 @@ fn malformed_constants_are_reported() {
         codes(b"\x01\x02"),
         found("L51-CONST-009", Severity::Warning)
     );
+    for number in [std::convert::identity, archer] {
+        let chunk = |constant: &[u8]| {
+            lnum32_chunk(function_with_constants(
+                &[number(1), number(END)],
+                1,
+                constant,
+            ))
+        };
+        let value = |constant: &[u8]| {
+            let mut main = decode(&chunk(constant), number(END) != END).main_proto;
+            main.constants.remove(0).value
+        };
+        assert_eq!(value(b"\x01\x02"), ConstantValue::Boolean(true));
+        assert_eq!(value(b"\x04\x02\0\0\0AB"), value(b"\x04\x02\0\0\0A\0"));
+        for odd in [&b"\x01\x02"[..], b"\x04\x02\0\0\0AB"] {
+            let (strict, inspect, message) = outcome(&chunk(odd));
+            assert_eq!((strict, inspect), (Some(1), Some(0)), "{message}");
+        }
+    }
+}
+
+#[test]
+fn a_line_table_of_another_length_is_invalid_and_never_read_as_deltas() {
+    let with_lines = |count: usize| {
+        let mut bytes = function(&[0, 0, END], &[]);
+        let at = bytes.len() - 12;
+        bytes[at..at + 4].copy_from_slice(&(count as u32).to_le_bytes());
+        bytes.splice(
+            at + 4..at + 4,
+            std::iter::repeat_n([0x80, 0x80, 0x80, 0], count).flatten(),
+        );
+        lnum32_chunk(bytes)
+    };
+    for count in [0, 3] {
+        assert!(error_codes(&with_lines(count), false).is_empty(), "{count}");
+    }
+    for count in [1, 2, 4] {
+        let bytes = with_lines(count);
+        assert_eq!(error_codes(&bytes, false), ["L51-LINE-001"], "{count}");
+        assert_eq!(outcome(&bytes).0, Some(1), "{count}");
+        let main = decode(&bytes, false).main_proto;
+        let listing = luad_dialect_lua51::disassemble_proto_lua51(&main);
+        let lines: Vec<_> = listing.instructions.iter().map(|i| i.line).collect();
+        let expected: Vec<_> = (0..3).map(|pc| (pc < count).then_some(0x80_8080)).collect();
+        assert_eq!(lines, expected, "{count}");
+    }
+}
+
+#[test]
+fn a_full_diagnostic_list_keeps_its_only_error() {
+    // Valid Archer code with 9,999 odd booleans: as standard Lua it lacks a RETURN.
+    let odd = b"\x01\x02".repeat(9_999);
+    let bytes = lnum32_chunk(function_with_constants(&[archer(END)], 9_999, &odd));
+    let chunk = decode(&bytes, false);
+    assert_eq!(chunk.verdict, Verdict::Invalid);
+    assert_eq!(chunk.diagnostics.len(), 10_000);
+    assert_eq!(error_codes(&bytes, false), ["L51-RETURN-001"]);
+    assert_eq!(chunk.diagnostics[0].code, "L51-PROFILE-001");
+    let hint = &chunk.diagnostics[0].message;
+    assert!(hint.contains("One other diagnostic was left out"), "{hint}");
+}
+
+#[test]
+fn a_validation_that_ran_out_of_room_says_nothing_about_numbering() {
+    let good = saved(&lnum32_chunk(function(&[END], &[])));
+    let odd = b"\x01\x02".repeat(10_000);
+    let full = saved(&lnum32_chunk(function_with_constants(&[END], 10_000, &odd)));
+    let paths = [&good, &full].map(|file| file.path().to_str().unwrap());
+    let (output, _) = export(&paths);
+    assert_eq!(output.status.code(), Some(5));
+    let message = text(&output.stderr);
+    assert!(!message.contains("no known opcode numbering"), "{message}");
+}
+
+#[test]
+fn a_huge_string_length_is_an_error_without_a_string_limit() {
+    let mut bytes = Vec::from(&b"\x1bLua\x51\x00\x01\x04\x08\x04\x08\x00"[..]);
+    bytes.extend([0xff; 8]);
+    let limits = ResourceLimits {
+        max_string_bytes: usize::MAX,
+        ..Default::default()
+    };
+    let mut reader = SafeReader::with_options(&bytes, 0, limits, ParseMode::Strict);
+    let error = luad_dialect_lua51::decode_chunk_lua51(&mut reader).unwrap_err();
+    assert_eq!(error.code, "CORE-OVERFLOW-001");
 }
 
 #[test]

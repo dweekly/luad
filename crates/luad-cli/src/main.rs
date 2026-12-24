@@ -3285,10 +3285,11 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
         }
         // Under --dialect, a failure says nothing about the numberings that weren't tried.
         if args.dialect.is_none() && chunk.dialect.starts_with("lua5.1-lnum32") {
-            if failed_validation_exit(&chunk).is_some() {
-                lnum32_unfit += 1;
-            } else {
-                lnum32_fit += 1;
+            match chunk.verdict {
+                Verdict::Invalid => lnum32_unfit += 1,
+                // Validation stopped at its limit without an error, so nothing is known.
+                Verdict::Incomplete => {}
+                _ => lnum32_fit += 1,
             }
         }
 

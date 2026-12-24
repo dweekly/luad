@@ -296,6 +296,20 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         suggested_action: "Ensure jump and branch destinations target valid executable instructions, not companion words.",
     },
     StaticDiagnosticDescriptor {
+        code: "L51-JMP-003",
+        severity: Severity::Error,
+        category: DiagnosticCategory::ControlFlow,
+        semantics: "A Lua 5.1 comparison, test or TFORLOOP is not followed by the JMP it takes its target from.",
+        suggested_action: "Treat the chunk as damaged, or check whether it uses a different opcode numbering.",
+    },
+    StaticDiagnosticDescriptor {
+        code: "L51-LINE-001",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Structure,
+        semantics: "A Lua 5.1 line table is present but does not have one entry for each instruction.",
+        suggested_action: "Treat the chunk as damaged. The official loader refuses it.",
+    },
+    StaticDiagnosticDescriptor {
         code: "L51-OP-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,

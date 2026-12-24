@@ -6,7 +6,7 @@ use std::process::{Command, Output};
 
 use serde_json::{json, Value};
 
-const PINNED_CODES: [&str; 170] = [
+const PINNED_CODES: [&str; 172] = [
     "ANA-LIMIT-001",
     "ANA-LIMIT-002",
     "ANA-PRECOND-001",
@@ -40,6 +40,8 @@ const PINNED_CODES: [&str; 170] = [
     "L51-HEADER-003",
     "L51-JMP-001",
     "L51-JMP-002",
+    "L51-JMP-003",
+    "L51-LINE-001",
     "L51-OP-001",
     "L51-PROFILE-001",
     "L51-PROTO-001",
@@ -220,9 +222,10 @@ const WARNING_CODES: [&str; 14] = [
     "L55-STACK-001",
 ];
 
-const CONTROL_FLOW_CODES: [&str; 6] = [
+const CONTROL_FLOW_CODES: [&str; 7] = [
     "L51-JMP-001",
     "L51-JMP-002",
+    "L51-JMP-003",
     "L52-JMP-001",
     "L53-JMP-001",
     "L54-VAL-JUMP-001",
@@ -236,9 +239,10 @@ const ANALYSIS_CODES: [&str; 4] = [
     "INTERNAL-IDENTITY-001",
 ];
 
-const STRUCTURE_CODES: [&str; 48] = [
+const STRUCTURE_CODES: [&str; 49] = [
     "IO-001",
     "L51-CHUNK-001",
+    "L51-LINE-001",
     "L51-PROFILE-001",
     "L51-STACK-001",
     "L52-CHUNK-001",

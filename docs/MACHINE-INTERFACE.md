@@ -661,7 +661,7 @@ operation such as `CONCAT A A C` cannot recurse into its own result. JSON uses t
 
 ## Required layout and diagnostic records
 
-Evidence-backed machine output must expose the selected dialect/profile and validated layout, including byte order, declared widths, number-integrality, and how the profile was selected. Vendor constant tags such as LNUM tag 9 must not be reported as stock Lua 5.1 support.
+Evidence-backed machine output must expose the selected dialect/profile and validated layout, including byte order, declared widths, number-integrality, and how the profile was selected, apart from the `explain` and `diff` output described under `selection_mode` above. Vendor constant tags such as LNUM tag 9 must not be reported as stock Lua 5.1 support.
 
 Lua 5.4 declares widths for instructions, Lua integers and Lua numbers. Its
 layout string includes those three widths and the validated endianness. The

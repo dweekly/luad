@@ -2,7 +2,7 @@
 
 use sha2::{Digest, Sha256};
 
-use luad_core::diagnostic::{Diagnostic, DiagnosticCategory, Verdict};
+use luad_core::diagnostic::{Diagnostic, DiagnosticCategory, Severity, Verdict};
 use luad_core::id::{ProtoPath, StableId};
 use luad_core::model::{
     AbsLineInfo, Chunk, Constant, ConstantValue, InstructionWord, LocalVar, LuaString, Prototype,
@@ -145,26 +145,35 @@ fn suggest_renumbered_profile(chunk: &mut Chunk) {
     if verdict != Verdict::ValidForParser {
         return;
     }
+    let mut message = format!(
+        "This chunk is invalid as 'lua5.1-lnum32' but valid as '{}', which has the same header",
+        candidate.name()
+    );
+    // Make room, so that the hint can't push the list past the diagnostic limit. Drop a
+    // warning if there is one, and always keep the record that validation stopped early.
+    if chunk.diagnostics.len() >= MAX_DIAGNOSTICS {
+        let warning = chunk
+            .diagnostics
+            .iter()
+            .rposition(|diagnostic| diagnostic.severity != Severity::Error);
+        let position = warning.or_else(|| {
+            chunk
+                .diagnostics
+                .iter()
+                .rposition(|diagnostic| diagnostic.code != "CORE-LIMIT-003")
+        });
+        if let Some(position) = position {
+            chunk.diagnostics.remove(position);
+            message.push_str(". One other diagnostic was left out to stay within the limit");
+        }
+    }
     let hint = Diagnostic::warning(
         "L51-PROFILE-001",
         DiagnosticCategory::Structure,
         StableId::Chunk,
-        format!(
-            "This chunk is invalid as 'lua5.1-lnum32' but valid as '{}', which has the same header",
-            candidate.name()
-        ),
+        message,
     )
     .with_suggested_action(format!("Try --dialect {}", candidate.name()));
-    // Make room, so that the hint can't push the list past the diagnostic limit.
-    if chunk.diagnostics.len() >= MAX_DIAGNOSTICS {
-        let last_error = chunk
-            .diagnostics
-            .iter()
-            .rposition(|diagnostic| diagnostic.code != "CORE-LIMIT-003");
-        if let Some(position) = last_error {
-            chunk.diagnostics.remove(position);
-        }
-    }
     chunk.diagnostics.insert(0, hint);
 }
 
@@ -200,8 +209,8 @@ fn load_string_51(
             Diagnostic::error("L51-STR-001", DiagnosticCategory::Parse, target, message)
                 .with_source(size_loc)
         })?;
-        let end_pos = reader.position() + content_len;
         let bytes_with_null = reader.read_exact(size)?;
+        let end_pos = reader.position() - 1;
         let string = LuaString::from_bytes(&bytes_with_null[..content_len]);
         let terminator = bytes_with_null[content_len];
         if terminator != 0 {
