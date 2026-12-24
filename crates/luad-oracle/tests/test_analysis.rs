@@ -855,3 +855,54 @@ fn test_cfg_has_no_edge_past_instructions_that_always_transfer() {
         }
     }
 }
+
+#[test]
+fn test_loadbool_that_skips_reaches_its_target_in_lua52_and_lua53() {
+    let source = "local a, b = ...; local x = a == b; print(x)";
+    let lua52 = luad_oracle::compile_and_parse_lua52(source, false).expect("Lua 5.2 chunk");
+    let lua53 = luad_oracle::compile_and_parse_lua53(source, false).expect("Lua 5.3 chunk");
+    for (chunk, lifted) in [
+        (
+            &lua52,
+            luad_dialect_lua52::lifter::lift_proto_lua52(&lua52.main_proto),
+        ),
+        (
+            &lua53,
+            luad_dialect_lua53::lifter::lift_proto_lua53(&lua53.main_proto),
+        ),
+    ] {
+        let cfg = ControlFlowGraph::build(&chunk.main_proto, &lifted);
+        let skipping = lifted
+            .iter()
+            .find(|instruction| instruction.mnemonic == "LOADBOOL" && instruction.always_transfers)
+            .expect("a LOADBOOL that skips");
+        let block = cfg
+            .blocks
+            .iter()
+            .find(|block| block.instruction_pcs.last() == Some(&skipping.pc))
+            .expect("the skip ends its block");
+        assert_eq!(block.successors.len(), 1, "{}", chunk.dialect);
+        let target = &cfg.blocks[block.successors[0].to_block];
+        assert_eq!(target.instruction_pcs.first(), Some(&(skipping.pc + 2)));
+    }
+}
+
+#[test]
+fn test_always_transfers_survives_serialization() {
+    let chunk = luad_oracle::compile_and_parse_lua51("for i = 1, 3 do print(i) end", false)
+        .expect("Lua 5.1 chunk");
+    let lifted = luad_analysis::lift_proto_for_dialect(&chunk.dialect, &chunk.main_proto);
+    assert!(lifted
+        .iter()
+        .any(|instruction| instruction.always_transfers));
+    for instruction in &lifted {
+        let json = serde_json::to_value(instruction).expect("serialize");
+        assert_eq!(
+            json.get("always_transfers").is_some(),
+            instruction.always_transfers
+        );
+        let back: luad_core::SemanticInstruction =
+            serde_json::from_value(json).expect("deserialize");
+        assert_eq!(back.always_transfers, instruction.always_transfers);
+    }
+}

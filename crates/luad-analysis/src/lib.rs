@@ -11,6 +11,7 @@ pub mod diff;
 mod index_set;
 mod later_writes;
 pub mod linking;
+mod merge_tree;
 pub mod origins;
 pub mod prototype_identity;
 pub mod query;

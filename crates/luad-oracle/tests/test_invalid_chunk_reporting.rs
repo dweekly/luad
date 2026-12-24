@@ -786,6 +786,17 @@ fn many_errors_below_the_limit_are_not_a_resource_limit() {
 }
 
 #[test]
+fn disasm_counts_problems_past_the_listing_limit_exactly() {
+    let file = saved(&lnum32_chunk(function(&vec![0x3f_u32; 12_000], &[])));
+    let output = run(&["disasm", file.path().to_str().unwrap(), "-f", "jsonl"]);
+    let summary: serde_json::Value =
+        serde_json::from_str(text(&output.stdout).lines().last().unwrap()).unwrap();
+    assert_eq!(summary["total_records"], 12_000);
+    // Validation stops at 10,000 problems; the listing adds one for each instruction.
+    assert_eq!(summary["diagnostic_count"], 10_000 + 12_000);
+}
+
+#[test]
 fn link_records_are_withheld_from_invalid_chunks() {
     let control = luad_oracle::compile_source_lua51(r#"luci.sys.exec("uname -a")"#, false)
         .expect("compile caller");
