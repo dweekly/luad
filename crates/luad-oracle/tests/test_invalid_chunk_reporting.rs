@@ -450,7 +450,8 @@ fn many_errors_below_the_limit_are_not_a_resource_limit() {
 
 #[test]
 fn link_records_are_withheld_from_invalid_chunks() {
-    let control = fixture("tests/fixtures/cross_chunk/caller_sys.luac");
+    let control = luad_oracle::compile_source_lua51(r#"luci.sys.exec("uname -a")"#, false)
+        .expect("compile caller");
     let good = saved(&control);
     let bad = saved(&renumber(&control, swap_return_and_close));
     let link = |path: &str| {
