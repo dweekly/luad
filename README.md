@@ -302,10 +302,6 @@ reflection or the debug library, and anything a metamethod might do, aren't cove
 Capture analysis can also get less precise after a closed-over variable's register is
 reused. None of these records promise that a call actually happens at run time.
 
-On Lua 5.1, `query --where 'effect.read.register == 4'` misses instructions that use every
-register up to the stack top, such as the outer call in `f(a, g())`, and doesn't say so. The
-`write` filter has the same gap.
-
 A few embedded formats can't be told apart from the header alone. luad marks its choice
 `inferred` when it settles on TP-Link's opcode numbering or OpenTX's constant types. A file
 that is valid as ordinary OpenWrt Lua is read that way and marked `detected`, even though the

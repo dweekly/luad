@@ -538,7 +538,7 @@ This recipe uses a public firmware-shaped fixture tree at `tests/fixtures/firmwa
 - `system_service.luac`: Stock Lua 5.1 bytecode declaring an 8-byte `size_t`.
 - `network_setup.lua`: Plain uncompiled Lua source text.
 - `corrupted_module.luac`: Bytecode with a truncated 10-byte header.
-- `mips_be_legacy.luac`: An unsupported big-endian layout fixture. Its filename does not establish a target CPU.
+- `unusual_int_size.luac`: Bytecode whose header declares an 8-byte `int`, a layout luad does not read.
 
 ### Phase 1: Directory Triage & Streaming Inventory
 
@@ -564,8 +564,8 @@ Output:
 {"file":"tests/fixtures/firmware_tree/dispatcher.lua","status":"succeeded","emitted":184}
 {"file":"tests/fixtures/firmware_tree/network_setup.lua","status":"skipped","emitted":0}
 {"file":"tests/fixtures/firmware_tree/corrupted_module.luac","status":"skipped","emitted":0}
-{"file":"tests/fixtures/firmware_tree/mips_be_legacy.luac","status":"skipped","emitted":0}
 {"file":"tests/fixtures/firmware_tree/system_service.luac","status":"succeeded","emitted":58}
+{"file":"tests/fixtures/firmware_tree/unusual_int_size.luac","status":"skipped","emitted":0}
 {"processed":5,"succeeded":2,"skipped":3,"failed":0,"total_instructions":102}
 ```
 
@@ -599,9 +599,9 @@ luad inspect tests/fixtures/firmware_tree/network_setup.lua
 luad inspect tests/fixtures/firmware_tree/corrupted_module.luac
 # error: Parsing failed at offset 10: Unexpected EOF: requested 1 bytes at offset 10, only 0 available
 
-# 5. Unsupported endianness: refused honestly at offset 6 rather than silently misreading operands (exits with code 4)
-luad inspect tests/fixtures/firmware_tree/mips_be_legacy.luac
-# error: Parsing failed at offset 6: Chunk layout validation failed: Unsupported endianness 0: only Little-Endian (1) is currently supported
+# 5. Unsupported integer size: refused at offset 7 rather than silently misreading operands (exits with code 4)
+luad inspect tests/fixtures/firmware_tree/unusual_int_size.luac
+# error: Parsing failed at offset 7: Chunk layout validation failed: Unsupported sizeof(int): 8 (expected 4)
 ```
 
 ### Phase 3: Targeted Fact Extraction and Static Auditing

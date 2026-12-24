@@ -54,7 +54,7 @@ pub use model::{
     Prototype, UpvalueDesc,
 };
 pub use provenance::{Confidence, ProvenanceRecord, SourceLocation};
-pub use reader::SafeReader;
+pub use reader::{ByteOrder, SafeReader};
 pub use scalar::{
     escape_bytes, render_byte_string, render_constant, render_float, render_integer,
     BYTE_STRING_PREVIEW_BYTES,

@@ -41,8 +41,8 @@ fn test_chunk_layout_validation_32bit_sizet() {
 fn test_chunk_layout_rejects_mismatched_reader() {
     // Unsupported instruction size (e.g. 8)
     assert!(ChunkLayout::validate(4, 8, 8, 8, 1, 0, Lua51Profile::Stock).is_err());
-    // Unsupported endianness (e.g. 0)
-    assert!(ChunkLayout::validate(4, 8, 4, 8, 0, 0, Lua51Profile::Stock).is_err());
+    // Invalid endianness (e.g. 2)
+    assert!(ChunkLayout::validate(4, 8, 4, 8, 2, 0, Lua51Profile::Stock).is_err());
     // Unsupported sizeof(size_t) (e.g. 2)
     assert!(ChunkLayout::validate(4, 2, 4, 8, 1, 0, Lua51Profile::Stock).is_err());
 }
@@ -151,11 +151,11 @@ fn test_negative_control_byte11_non_profile_value_fails() {
 #[test]
 fn test_negative_control_endianness_mismatch() {
     let mut raw_bytes = get_fixture_bytes("lua5.1", "hello", false).expect("fixture failed");
-    raw_bytes[6] = 0; // set endianness to 0 (Big-Endian)
+    raw_bytes[6] = 2; // neither little-endian (1) nor big-endian (0)
 
     let mut reader = SafeReader::new(&raw_bytes);
     let res = parse_header_lua51(&mut reader, Lua51Profile::Stock);
-    assert!(res.is_err(), "Big-endian chunk must fail validation");
+    assert!(res.is_err(), "An unknown byte order must fail validation");
     let diag = res.unwrap_err();
     assert_eq!(diag.code, "L51-HEADER-003");
 }

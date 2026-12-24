@@ -1031,7 +1031,7 @@ fn test_fixture_manifest_records_complete_provenance() {
         serde_json::from_str(&content).expect("Valid JSON provenance manifest");
 
     let fixtures = json["fixtures"].as_array().expect("fixtures array");
-    assert_eq!(fixtures.len(), 53, "Must record all 53 fixtures");
+    assert_eq!(fixtures.len(), 63, "Must record all 63 fixtures");
 
     let empty_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -1081,13 +1081,21 @@ fn test_fixture_manifest_records_complete_provenance() {
             .expect("source_archive_sha256 string");
         let dialect = f["dialect"].as_str().expect("dialect string");
         let expected_archive_sha = match dialect {
-            "lua51" => "2640fc56a795f29d28ef15e13c34a47e223960b0240e8cb0a82d9b0738695333",
-            "lua52" => "b9e2e4aad6789b3b63a056d442f7b39f0ecfca3ae0f1fc0ae4e9614401b69f4b",
-            "lua53" | "lua53_32bit" => {
+            "lua51" | "lua51_big_endian" => {
+                "2640fc56a795f29d28ef15e13c34a47e223960b0240e8cb0a82d9b0738695333"
+            }
+            "lua52" | "lua52_big_endian" => {
+                "b9e2e4aad6789b3b63a056d442f7b39f0ecfca3ae0f1fc0ae4e9614401b69f4b"
+            }
+            "lua53" | "lua53_32bit" | "lua53_big_endian" => {
                 "fc5fd69bb8736323f026672b1b7235da613d7177e72558893a0bdcd320466d60"
             }
-            "lua54" => "4f18ddae154e793e46eeab727c59ef1c0c0c2b744e7b94219710d76f530629ae",
-            "lua55" => "1c4b4068d67061f2a2231ad2b5422e77acea1487ea9890f6320af614f4373dce",
+            "lua54" | "lua54_big_endian" => {
+                "4f18ddae154e793e46eeab727c59ef1c0c0c2b744e7b94219710d76f530629ae"
+            }
+            "lua55" | "lua55_big_endian" => {
+                "1c4b4068d67061f2a2231ad2b5422e77acea1487ea9890f6320af614f4373dce"
+            }
             other => panic!("Unknown dialect in fixture manifest: {other}"),
         };
         assert_eq!(
@@ -1105,6 +1113,21 @@ fn test_fixture_manifest_records_complete_provenance() {
             "lua53_32bit" => "7add827c53141cf44eeef7e7e18fe89966e5df7dcd90fd09635099c4e4b3b806",
             "lua54" => "5a1fb31d912159030a60894276606914f51a186a69aecc1cd92d6619bb2fa80f",
             "lua55" => "2e916949110e641c3aee9922e79d4d4f8e48e0fcfcc42cc5316721bed2cb34e0",
+            "lua51_big_endian" => {
+                "8599541d2545d5310447501165be4751f6c444dc6ac493bdc61261d198d6e91e"
+            }
+            "lua52_big_endian" => {
+                "ee46cad8d22760205dcc54d723c4319b77fb79686acc61ca330ba29e00df9dba"
+            }
+            "lua53_big_endian" => {
+                "29c45fde48d8f37302f8aa6e5168fa1f7a95c37f15193440d66c52b59fd38ca7"
+            }
+            "lua54_big_endian" => {
+                "7ecc61aa7b48683a946e202c05f1c272729465307311708c8a6f60fd83f139a0"
+            }
+            "lua55_big_endian" => {
+                "c81a4b8d4c8b341fe9678113f4b0d263b130342b776115bddbbeb8b771f57004"
+            }
             other => panic!("Unknown dialect in fixture manifest: {other}"),
         };
         assert_eq!(

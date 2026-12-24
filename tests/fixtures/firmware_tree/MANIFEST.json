@@ -52,15 +52,15 @@
       "expected_error_offset": 10
     },
     {
-      "path": "tests/fixtures/firmware_tree/mips_be_legacy.luac",
-      "sha256": "ce6ea60fb7b3537b64ec0849af7afef681f7e34b0940c25aba324ebfeca9fd30",
+      "path": "tests/fixtures/firmware_tree/unusual_int_size.luac",
+      "sha256": "04ee71dab48754bfe9ad33789fdcd4b774ce5799b8544a180c04beba8b837437",
       "byte_length": 253,
-      "role": "unsupported_big_endian_layout",
+      "role": "unsupported_int_size_layout",
       "license": "MIT",
       "expected_outcome": "unsupported_layout",
       "expected_exit_code": 4,
       "expected_diagnostic_code": "PARSE-001",
-      "expected_error_offset": 6
+      "expected_error_offset": 7
     }
   ]
 }

@@ -322,6 +322,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 validate_register_span(diags, inst, op, a, a + 3, max_reg, pc);
             }
             crate::opcodes::Opcode51::TForLoop => {
+                // As in Lua's own bytecode check, which doesn't count the call's scratch registers.
                 validate_register_span(diags, inst, op, a, a + 2 + c, max_reg, pc);
             }
             crate::opcodes::Opcode51::Call => {

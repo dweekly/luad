@@ -118,7 +118,8 @@ pub fn parse_header_lua55(reader: &mut SafeReader) -> Result<Header, Diagnostic>
         reader.record_diagnostic(diag.clone())?;
         return Err(diag);
     }
-    let test_int = reader.read_i32_le()?;
+    reader.detect_big_endian(&(-0x5678_i32).to_be_bytes());
+    let test_int = reader.read_i32()?;
     if test_int != -0x5678 {
         let diag = Diagnostic::error(
             "L55-HEADER-006",
@@ -126,10 +127,7 @@ pub fn parse_header_lua55(reader: &mut SafeReader) -> Result<Header, Diagnostic>
             StableId::Chunk,
             format!("Invalid int test integer: expected -0x5678, found {test_int}"),
         )
-        .with_source(SourceLocation::new(
-            reader.position() - 4,
-            &test_int.to_le_bytes(),
-        ))
+        .with_source(reader.last_read(4)?)
         .with_suggested_action("Check chunk byte order or corruption in int canary");
         reader.record_diagnostic(diag.clone())?;
         return Err(diag);
@@ -149,7 +147,7 @@ pub fn parse_header_lua55(reader: &mut SafeReader) -> Result<Header, Diagnostic>
         reader.record_diagnostic(diag.clone())?;
         return Err(diag);
     }
-    let test_inst = reader.read_u32_le()?;
+    let test_inst = reader.read_u32()?;
     if test_inst != 0x12345678 {
         let diag = Diagnostic::error(
             "L55-HEADER-008",
@@ -157,10 +155,7 @@ pub fn parse_header_lua55(reader: &mut SafeReader) -> Result<Header, Diagnostic>
             StableId::Chunk,
             format!("Invalid Instruction test value: expected 0x12345678, found 0x{test_inst:x}"),
         )
-        .with_source(SourceLocation::new(
-            reader.position() - 4,
-            &test_inst.to_le_bytes(),
-        ))
+        .with_source(reader.last_read(4)?)
         .with_suggested_action("Check chunk byte order or corruption in instruction canary");
         reader.record_diagnostic(diag.clone())?;
         return Err(diag);
@@ -185,7 +180,7 @@ pub fn parse_header_lua55(reader: &mut SafeReader) -> Result<Header, Diagnostic>
         reader.record_diagnostic(diag.clone())?;
         return Err(diag);
     }
-    let luac_int = reader.read_i64_le()?;
+    let luac_int = reader.read_i64()?;
     if luac_int != -0x5678 {
         let diag = Diagnostic::error(
             "L55-HEADER-010",
@@ -193,10 +188,7 @@ pub fn parse_header_lua55(reader: &mut SafeReader) -> Result<Header, Diagnostic>
             StableId::Chunk,
             format!("Invalid lua_Integer test integer: expected -0x5678, found {luac_int}"),
         )
-        .with_source(SourceLocation::new(
-            reader.position() - 8,
-            &luac_int.to_le_bytes(),
-        ))
+        .with_source(reader.last_read(8)?)
         .with_suggested_action("Check chunk byte order or corruption in lua_Integer canary");
         reader.record_diagnostic(diag.clone())?;
         return Err(diag);
@@ -216,7 +208,7 @@ pub fn parse_header_lua55(reader: &mut SafeReader) -> Result<Header, Diagnostic>
         reader.record_diagnostic(diag.clone())?;
         return Err(diag);
     }
-    let luac_num = reader.read_f64_le()?;
+    let luac_num = reader.read_f64()?;
     if luac_num != -370.5 {
         let diag = Diagnostic::error(
             "L55-HEADER-012",
@@ -224,10 +216,7 @@ pub fn parse_header_lua55(reader: &mut SafeReader) -> Result<Header, Diagnostic>
             StableId::Chunk,
             format!("Invalid lua_Number test float: expected -370.5, found {luac_num}"),
         )
-        .with_source(SourceLocation::new(
-            reader.position() - 8,
-            &luac_num.to_le_bytes(),
-        ))
+        .with_source(reader.last_read(8)?)
         .with_suggested_action("Verify that float representation matches IEEE-754 double");
         reader.record_diagnostic(diag.clone())?;
         return Err(diag);
