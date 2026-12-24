@@ -101,7 +101,7 @@ impl<'a> BlockTables<'a> {
         let scan = self
             .scans
             .entry(created_at)
-            .or_insert_with(|| TableScan::new(created_at + 1, register_operand(created, 0)));
+            .or_insert_with(|| TableScan::new(created_at + 1, created));
         while scan.next < self.position {
             if !budget.look_back_one() {
                 let here = self.pcs.get(self.position);
@@ -135,6 +135,8 @@ impl<'a> BlockTables<'a> {
 struct TableScan {
     /// The position in the block to go on from.
     next: usize,
+    /// The instruction that made the table.
+    created: StableId,
     /// Whether nothing can be said of the table from here on.
     lost: bool,
     /// Whether some field could not be described.
@@ -165,9 +167,11 @@ struct TableScan {
 }
 
 impl TableScan {
-    fn new(next: usize, register: Option<u8>) -> Self {
+    fn new(next: usize, created: &SemanticInstruction) -> Self {
+        let register = register_operand(created, 0);
         Self {
             next,
+            created: created.id.clone(),
             lost: false,
             incomplete: false,
             last_escape_pc: None,
@@ -263,7 +267,12 @@ impl TableScan {
                                     }
                                     _ => value,
                                 });
-                                if let Some(val_expr) = stored {
+                                if let Some(mut val_expr) = stored {
+                                    // The value may hold this table, which this write changes.
+                                    let is_this = |value: &OriginExpression| {
+                                        is_table(value) && value.evidence.contains(&self.created)
+                                    };
+                                    forget_tables(&mut val_expr, &is_this, inst);
                                     let replaces = self.fields.contains_key(&key);
                                     self.incomplete |= replaces;
                                     if self.fields.len() >= MAX_TABLE_FIELDS && !replaces {
@@ -360,6 +369,16 @@ impl TableScan {
             for (key, _) in self.nested.drain(..) {
                 forget_nested_table(&mut self.fields, &key, inst);
             }
+        }
+
+        // A closure keeps what is in the variable when its scope ends.
+        if inst.mnemonic == "CLOSE" {
+            let kept = closure_writes.registers_captured_at(pc);
+            let first = register_operand(inst, 0).unwrap_or(0);
+            self.reachable_elsewhere |= self
+                .aliases
+                .iter()
+                .any(|register| register >= first && kept.contains(register));
         }
 
         // `SELF` also copies the table, to the register after the method it loads.

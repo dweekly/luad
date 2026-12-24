@@ -4,7 +4,6 @@ use luad_core::diagnostic::{
     truncate_and_dedup_diagnostics, Diagnostic, DiagnosticCategory, Severity, Verdict,
 };
 use luad_core::model::{Chunk, Prototype};
-use luad_core::provenance::SourceLocation;
 
 use crate::opcodes::{Opcode53, RawInstruction53};
 
@@ -65,20 +64,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
     let num_upvalues = proto.upvalues.len();
     let num_protos = proto.protos.len();
 
-    // 1. Stack bounds check
-    if proto.maxstacksize > 250 {
-        let diag = Diagnostic::warning(
-            "L53-STACK-001",
-            DiagnosticCategory::Structure,
-            proto.id.clone(),
-            format!("Unusually large maxstacksize: {}", proto.maxstacksize),
-        )
-        // The start only: the whole source repeats the bytes of every nested function.
-        .with_source(SourceLocation::new(proto.source.byte_offset, &[]));
-        diags.push(diag);
-    }
-
-    // 2. Validate instructions
+    // Validate instructions
     for (pc, inst) in proto.instructions.iter().enumerate() {
         if diags.len() >= MAX_DIAGNOSTICS {
             *limit_reached = true;
@@ -102,20 +88,21 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
 
         // Companion pairing validation
         match op {
-            Opcode53::LoadKx => {
-                let has_extra = if pc + 1 < num_insts {
-                    let next_raw = RawInstruction53::decode(proto.instructions[pc + 1].raw_word);
-                    next_raw.opcode == Some(Opcode53::ExtraArg)
-                } else {
-                    false
-                };
+            Opcode53::LoadKx | Opcode53::SetList if op == Opcode53::LoadKx || raw.c == 0 => {
+                let next = proto.instructions.get(pc + 1);
+                let has_extra = next.is_some_and(|word| {
+                    RawInstruction53::decode(word.raw_word).opcode == Some(Opcode53::ExtraArg)
+                });
                 if !has_extra {
                     diags.push(
                         Diagnostic::error(
                             "L53-COMPANION-001",
                             DiagnosticCategory::Instruction,
                             inst_id.clone(),
-                            format!("LOADKX at PC {pc} must be followed immediately by EXTRAARG"),
+                            format!(
+                                "{} at PC {pc} must be followed immediately by EXTRAARG",
+                                op.name()
+                            ),
                         )
                         .with_source(inst.source.clone()),
                     );
@@ -217,7 +204,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
             | Opcode53::Not
             | Opcode53::Len
             | Opcode53::TestSet => {
-                if (raw.b as u8) >= proto.maxstacksize {
+                if raw.b >= u16::from(proto.maxstacksize) {
                     diags.push(
                         Diagnostic::error(
                             "L53-REG-002",
@@ -233,7 +220,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 }
             }
             Opcode53::GetTable | Opcode53::SelfOp => {
-                if (raw.b as u8) >= proto.maxstacksize {
+                if raw.b >= u16::from(proto.maxstacksize) {
                     diags.push(
                         Diagnostic::error(
                             "L53-REG-002",
@@ -249,7 +236,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 }
             }
             Opcode53::Concat => {
-                if (raw.b as u8) >= proto.maxstacksize {
+                if raw.b >= u16::from(proto.maxstacksize) {
                     diags.push(
                         Diagnostic::error(
                             "L53-REG-002",
@@ -263,7 +250,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                         .with_source(inst.source.clone()),
                     );
                 }
-                if (raw.c as u8) >= proto.maxstacksize {
+                if raw.c >= u16::from(proto.maxstacksize) {
                     diags.push(
                         Diagnostic::error(
                             "L53-REG-003",
@@ -322,7 +309,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                             .with_source(inst.source.clone()),
                         );
                     }
-                } else if (raw.b as u8) >= proto.maxstacksize {
+                } else if raw.b >= u16::from(proto.maxstacksize) {
                     diags.push(
                         Diagnostic::error(
                             "L53-REG-002",
@@ -408,7 +395,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                             .with_source(inst.source.clone()),
                         );
                     }
-                } else if (raw.c as u8) >= proto.maxstacksize {
+                } else if raw.c >= u16::from(proto.maxstacksize) {
                     diags.push(
                         Diagnostic::error(
                             "L53-REG-003",
@@ -468,6 +455,24 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
             );
         }
 
+        if op == Opcode53::Closure {
+            if let Some(fault) = proto
+                .protos
+                .get(raw.bx as usize)
+                .and_then(|child| proto.missing_capture(child))
+            {
+                diags.push(
+                    Diagnostic::error(
+                        "L53-UPVAL-002",
+                        DiagnosticCategory::Instruction,
+                        inst_id.clone(),
+                        format!("{fault} (PC {pc})"),
+                    )
+                    .with_source(inst.source.clone()),
+                );
+            }
+        }
+
         // Fixed register span checks
         match op {
             Opcode53::LoadNil => {
@@ -507,7 +512,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 }
             }
             Opcode53::Call => {
-                if raw.b > 1 && (raw.a as u16 + raw.b - 1) > proto.maxstacksize as u16 {
+                if raw.b > 1 && (raw.a as u16 + raw.b - 1) >= proto.maxstacksize as u16 {
                     diags.push(
                         Diagnostic::error(
                             "L53-REG-SPAN-001",
@@ -537,7 +542,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 }
             }
             Opcode53::TailCall => {
-                if raw.b > 1 && (raw.a as u16 + raw.b - 1) > proto.maxstacksize as u16 {
+                if raw.b > 1 && (raw.a as u16 + raw.b - 1) >= proto.maxstacksize as u16 {
                     diags.push(
                         Diagnostic::error(
                             "L53-REG-SPAN-001",
@@ -602,7 +607,8 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 }
             }
             Opcode53::TForCall => {
-                if (raw.a as u16 + 2 + raw.c) > proto.maxstacksize as u16 {
+                // The call's three values are copied to A+3 and up, where its C results land.
+                if (raw.a as u16 + 2 + raw.c.max(3)) >= proto.maxstacksize as u16 {
                     diags.push(
                         Diagnostic::error(
                             "L53-REG-SPAN-001",
@@ -634,7 +640,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 }
             }
             Opcode53::SetList => {
-                if raw.b > 0 && (raw.a as u16 + raw.b) > proto.maxstacksize as u16 {
+                if raw.b > 0 && (raw.a as u16 + raw.b) >= proto.maxstacksize as u16 {
                     diags.push(
                         Diagnostic::error(
                             "L53-REG-SPAN-001",

@@ -37,12 +37,12 @@ fn test_lua55_clean_fixture_validates_as_valid_for_parser() {
 }
 
 #[test]
-fn test_lua55_stack_bounds_warning() {
+fn test_lua55_accepts_the_largest_frame() {
     let mut chunk = create_valid_chunk_55();
     chunk.main_proto.maxstacksize = 255;
     let (verdict, diags) = validate_chunk_lua55(&chunk);
     assert_eq!(verdict, Verdict::ValidForParser);
-    assert!(diags.iter().any(|d| d.code == "L55-STACK-001"));
+    assert!(diags.is_empty(), "{diags:?}");
 }
 
 #[test]
@@ -226,4 +226,158 @@ fn limits_at_the_end_of_the_stack_are_exact() {
             "TFORCALL {a} {c}"
         );
     }
+}
+
+/// Error codes for `code`, run in a function with one constant and ten registers.
+fn codes_for(code: &[u32]) -> Vec<String> {
+    let mut chunk = create_valid_chunk_55();
+    chunk.main_proto.maxstacksize = 10;
+    chunk.main_proto.constants.truncate(1);
+    chunk.main_proto.protos.clear();
+    let ret = RawInstruction55::encode_iabc(Opcode55::Return0, 0, 0, 0, 0);
+    chunk.main_proto.instructions = code
+        .iter()
+        .chain(&[ret])
+        .enumerate()
+        .map(|(pc, word)| make_inst(pc, *word))
+        .collect();
+    let (_, diagnostics) = validate_chunk_lua55(&chunk);
+    diagnostics
+        .into_iter()
+        .map(|d| d.code.to_string())
+        .collect()
+}
+
+#[test]
+fn test_lua55_arithmetic_needs_its_own_metamethod_word() {
+    let iabc = RawInstruction55::encode_iabc;
+    let (add, addk) = (
+        iabc(Opcode55::Add, 0, 1, 2, 0),
+        iabc(Opcode55::Addk, 0, 1, 0, 0),
+    );
+    let (mmbin, mmbink) = (
+        iabc(Opcode55::Mmbin, 1, 2, 6, 0),
+        iabc(Opcode55::Mmbink, 1, 0, 6, 0),
+    );
+    assert!(codes_for(&[add, mmbin, addk, mmbink]).is_empty());
+    for damaged in [
+        vec![add],
+        vec![mmbin],
+        vec![add, mmbink],
+        // Event 5 is `__eq`, which arithmetic never falls back to.
+        vec![add, iabc(Opcode55::Mmbin, 1, 2, 5, 0)],
+    ] {
+        assert!(codes_for(&damaged).contains(&"L55-COMPANION-001".to_string()));
+    }
+}
+
+#[test]
+fn test_lua55_table_instructions_need_the_extension_they_declare() {
+    let extra = RawInstruction55::encode_iax(Opcode55::Extraarg, 1);
+    let table = |vb, k| RawInstruction55::encode_ivabc(Opcode55::Newtable, 0, vb, 0, k);
+    let list = |k| RawInstruction55::encode_ivabc(Opcode55::Setlist, 0, 1, 0, k);
+    assert!(codes_for(&[table(31, 1), extra, list(1), extra, list(0)]).is_empty());
+    for damaged in [vec![table(0, 0)], vec![list(1)], vec![list(0), extra]] {
+        assert!(codes_for(&damaged).contains(&"L55-COMPANION-001".to_string()));
+    }
+    let most = RawInstruction55::encode_iax(Opcode55::Extraarg, (1 << 21) + 1);
+    for too_large in [[table(32, 0), extra], [table(0, 1), most]] {
+        assert_eq!(codes_for(&too_large), ["L55-TABLE-001"]);
+    }
+}
+
+#[test]
+fn test_lua55_stored_constant_must_exist() {
+    for op in [Opcode55::Setfield, Opcode55::Settabup, Opcode55::Seti] {
+        let store = |c, k| RawInstruction55::encode_iabc(op, 0, 0, c, k);
+        assert!(codes_for(&[store(0, 1), store(1, 0)]).is_empty(), "{op:?}");
+        assert_eq!(codes_for(&[store(1, 1)]), ["L55-CONST-002"], "{op:?}");
+    }
+}
+
+#[test]
+fn test_lua55_captured_variable_must_exist() {
+    let mut chunk = create_valid_chunk_55();
+    let mut child = chunk.main_proto.clone();
+    child.upvalues[0].instack = 1;
+    child.upvalues[0].idx = 2;
+    chunk.main_proto.maxstacksize = 2;
+    chunk.main_proto.protos = vec![child];
+    let closure = RawInstruction55::encode_iabx(Opcode55::Closure, 0, 0);
+    let ret = RawInstruction55::encode_iabc(Opcode55::Return0, 0, 0, 0, 0);
+    chunk.main_proto.instructions = vec![make_inst(0, closure), make_inst(1, ret)];
+    let has_fault = |chunk: &luad_core::model::Chunk| {
+        let (_, diagnostics) = validate_chunk_lua55(chunk);
+        diagnostics.iter().any(|d| d.code == "L55-UPVAL-002")
+    };
+    assert!(has_fault(&chunk));
+    chunk.main_proto.protos[0].upvalues[0].idx = 1;
+    assert!(!has_fault(&chunk));
+}
+
+#[test]
+fn test_string_constant_without_a_value_is_refused() {
+    // The length bytes of the constant "print" in each version's `hello` fixture, and the
+    // bytes that say "no value" in their place.
+    let cases: [(&str, &[u8], &[u8], &str); 3] = [
+        (
+            "lua5.2",
+            b"\x04\x06\0\0\0\0\0\0\0print\0",
+            b"\x04\0\0\0\0\0\0\0\0",
+            "L52-CONST-004",
+        ),
+        ("lua5.3", b"\x04\x06print", b"\x04\0", "L53-CONST-004"),
+        ("lua5.5", b"\x04\x06print\0", b"\x04\0\0", "L55-CONST-004"),
+    ];
+    for (dialect, stored, without_value, code) in cases {
+        let bytes = get_fixture_bytes(dialect, "hello", false).expect("fixture");
+        let at = bytes
+            .windows(stored.len())
+            .position(|window| window == stored)
+            .unwrap_or_else(|| panic!("{dialect} fixture holds the constant"));
+        let damaged = [&bytes[..at], without_value, &bytes[at + stored.len()..]].concat();
+        let mut reader = SafeReader::new(&damaged);
+        let result = match dialect {
+            "lua5.2" => luad_dialect_lua52::decode_chunk_lua52(&mut reader),
+            "lua5.3" => luad_dialect_lua53::decode_chunk_lua53(&mut reader),
+            _ => luad_dialect_lua55::decode_chunk_lua55(&mut reader),
+        };
+        assert_eq!(result.expect_err("refused").code, code);
+    }
+}
+
+#[test]
+fn setlist_and_vararg_must_fit_the_frame() {
+    let source = "local a, b = ... ; local t = {a, b, a} ; for k, v in pairs(t) do f(k, v) end";
+    let bytes = luad_oracle::compile_source_lua55(source, true).expect("compile");
+    let decode = || {
+        let mut reader = SafeReader::new(&bytes);
+        luad_dialect_lua55::decode_chunk_lua55(&mut reader).expect("decode")
+    };
+    assert_ne!(validate_chunk_lua55(&decode()).0, Verdict::Invalid);
+    // A + number of values for SETLIST, A + C - 2 for VARARG, A + 3 for the loop's fourth register.
+    let last_register = |raw: &RawInstruction55| match raw.opcode? {
+        Opcode55::Setlist => Some(raw.a + raw.vb),
+        Opcode55::Vararg => Some(raw.a + raw.c - 2),
+        Opcode55::Tforprep | Opcode55::Tforloop => Some(raw.a + 3),
+        _ => None,
+    };
+    let mut checked = 0;
+    for word in &decode().main_proto.instructions {
+        let raw = RawInstruction55::decode(word.raw_word);
+        let Some(last) = last_register(&raw) else {
+            continue;
+        };
+        for (frame, refused) in [(last, true), (last + 1, false)] {
+            let mut chunk = decode();
+            chunk.main_proto.maxstacksize = frame;
+            let (_, diags) = validate_chunk_lua55(&chunk);
+            let found = diags
+                .iter()
+                .any(|d| d.code == "L55-REG-SPAN-001" && d.target == word.id);
+            assert_eq!(found, refused, "{:?} with frame {frame}", raw.opcode);
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 4);
 }

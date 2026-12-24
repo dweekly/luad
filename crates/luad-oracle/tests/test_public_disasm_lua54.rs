@@ -34,7 +34,7 @@ const LUA54_FIXTURES: [&str; 10] = [
 ];
 
 const PINNED_DISASM_SCHEMA_SHA256: &str =
-    "b64e2de2eb83165fffd05b94f45a61cadeb2ce79a6786656ea7425988699cd72";
+    "80722fa75acd491f67bfc53a5935e5ec892083a27f4f1ee2bc78a6029be6fa01";
 
 fn load_fixture(rel_path: &str) -> (Vec<u8>, Chunk, LuacDump) {
     let root = find_workspace_root();
@@ -796,5 +796,54 @@ fn test_comments_cut_long_upvalue_names_that_operands_keep_whole() {
             &operand.resolved,
             Some(ResolvedFact::Upvalue { name: Some(whole), .. }) if **whole == *name
         )));
+    }
+}
+
+#[test]
+fn only_matching_pairs_point_at_each_other() {
+    use luad_dialect_lua54::{Opcode54, RawInstruction54};
+    let iabc = |op, k| RawInstruction54::encode_iabc(op, 0, 0, 6, k);
+    let bytes = luad_oracle::compile_source_lua54("local a = 1; return a", true).unwrap();
+    let mut reader = SafeReader::new(&bytes);
+    let mut proto = luad_dialect_lua54::decode_chunk_lua54(&mut reader)
+        .unwrap()
+        .main_proto;
+    let cases = [
+        (iabc(Opcode54::Loadkx, 0), iabc(Opcode54::Extraarg, 0), true),
+        (
+            iabc(Opcode54::Newtable, 0),
+            iabc(Opcode54::Extraarg, 0),
+            true,
+        ),
+        (
+            iabc(Opcode54::Setlist, 1),
+            iabc(Opcode54::Extraarg, 0),
+            true,
+        ),
+        (iabc(Opcode54::Add, 0), iabc(Opcode54::Mmbin, 0), true),
+        (iabc(Opcode54::Addk, 0), iabc(Opcode54::Mmbink, 0), true),
+        // None of these is a pair.
+        (iabc(Opcode54::Loadkx, 0), iabc(Opcode54::Move, 0), false),
+        (
+            iabc(Opcode54::Setlist, 0),
+            iabc(Opcode54::Extraarg, 0),
+            false,
+        ),
+        (iabc(Opcode54::Move, 0), iabc(Opcode54::Extraarg, 0), false),
+        (iabc(Opcode54::Add, 0), iabc(Opcode54::Mmbini, 0), false),
+        (iabc(Opcode54::Move, 0), iabc(Opcode54::Mmbin, 0), false),
+    ];
+    for (first, second, paired) in cases {
+        proto.instructions[0].raw_word = first;
+        proto.instructions[1].raw_word = second;
+        let listed = disassemble_proto_lua54(&proto).instructions;
+        let links = (listed[0].companion_pc, listed[1].companion_pc);
+        let expected = if paired {
+            (Some(1), Some(0))
+        } else {
+            (None, None)
+        };
+        let names = (&listed[0].mnemonic, &listed[1].mnemonic);
+        assert_eq!(links, expected, "{names:?}");
     }
 }
