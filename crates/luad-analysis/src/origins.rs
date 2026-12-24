@@ -1217,8 +1217,6 @@ fn transfer(
         }
         "UNM" | "NOT" | "LEN" => transfer_unary(instruction, &before, state),
         "CONCAT" => transfer_concat(instruction, &before, state),
-        // The loop calls its iterator, which can be any function.
-        "TFORLOOP" => invalidate_table_values(state, instruction, captures),
         "CALL" => {
             invalidate_table_values(state, instruction, captures);
             transfer_call_results(instruction, state, frame_size);
