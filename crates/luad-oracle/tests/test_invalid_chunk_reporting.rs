@@ -37,14 +37,18 @@ fn collect_words(proto: &Prototype, words: &mut Vec<(usize, u32)>) {
 /// Rewrite each Lua 5.1 opcode number, leaving operands and every other byte alone.
 fn renumber(bytes: &[u8], map: impl Fn(u32) -> u32) -> Vec<u8> {
     let dialect = luad_dialect_lua51::Lua51Dialect {
-        profile: luad_dialect_lua51::Lua51Profile::Lnum32,
+        profile: if bytes[11] == 4 {
+            luad_dialect_lua51::Lua51Profile::Lnum32
+        } else {
+            luad_dialect_lua51::Lua51Profile::Stock
+        },
     };
     let mut reader =
         SafeReader::with_options(bytes, 0, ResourceLimits::default(), ParseMode::Strict);
     let chunk = dialect.decode_chunk(&mut reader).expect("decode control");
     let mut words = Vec::new();
     collect_words(&chunk.main_proto, &mut words);
-    assert!(words.len() > 10, "fixture must contain real code");
+    assert!(words.len() > 3, "fixture must contain real code");
     let mut out = bytes.to_vec();
     for (offset, word) in words {
         let changed = (word & !0x3f) | map(word & 0x3f);
@@ -222,10 +226,19 @@ fn export_fails_invalid_files_and_emits_no_interpreted_facts() {
         assert_eq!(ends.len(), 1);
         assert_eq!(ends[0]["status"], "failed", "{name}");
         assert_eq!(ends[0]["emitted_fact_count"], 0, "{name}");
-        assert_eq!(
-            ends[0]["diagnostic_count"].as_u64().unwrap() as usize,
-            of_type(&records, "diagnostic").len(),
-            "{name}"
+        let exported: Vec<_> = of_type(&records, "diagnostic")
+            .into_iter()
+            .map(|record| record["data"].clone())
+            .collect();
+        assert_eq!(ends[0]["diagnostic_count"], exported.len(), "{name}");
+        let inspected = run(&["inspect", bad, "--format", "json"]);
+        let inspected: Value = serde_json::from_slice(&inspected.stdout).expect("JSON");
+        assert_eq!(Value::from(exported.clone()), inspected["diagnostics"]);
+        assert!(
+            exported
+                .iter()
+                .any(|diagnostic| diagnostic["severity"] == "error"),
+            "{name}: the reason for the failure must be exported"
         );
         assert!(records.iter().all(|record| matches!(
             record["record_type"].as_str().unwrap(),
@@ -253,10 +266,8 @@ fn facts(path: &str, family: &str) -> Vec<Value> {
     of_type(&records, family)
         .into_iter()
         .map(|record| {
-            let mut data = record["data"].clone();
-            // A prototype's source digest covers its instruction bytes, which differ.
-            data.as_object_mut().expect("fact object").remove("source");
-            data
+            // Offsets and stored bytes stay in the comparison: renumbering leaves both alone.
+            record["data"].clone()
         })
         .collect()
 }
@@ -307,35 +318,175 @@ fn lua51_upvalue_facts_are_withheld_from_renumbered_code() {
     assert!(!facts(lua54.path().to_str().unwrap(), "upvalue").is_empty());
 }
 
+/// An LNUM32 function with no constants or debug data, holding `words` and `children`.
+fn function(words: &[u32], children: &[Vec<u8>]) -> Vec<u8> {
+    let mut bytes = vec![0; 12]; // no source name, line 0, last line 0
+    bytes.extend_from_slice(&[0, 0, 0, 2]); // upvalues, parameters, vararg, stack
+    bytes.extend_from_slice(&(words.len() as u32).to_le_bytes());
+    for word in words {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0_u32.to_le_bytes()); // constants
+    bytes.extend_from_slice(&(children.len() as u32).to_le_bytes());
+    for child in children {
+        bytes.extend_from_slice(child);
+    }
+    bytes.extend_from_slice(&[0; 12]); // lines, locals, upvalue names
+    bytes
+}
+
+fn lnum32_chunk(function: Vec<u8>) -> Vec<u8> {
+    let mut bytes = Vec::from(&b"\x1bLua\x51\x00\x01\x04\x04\x04\x08\x04"[..]);
+    bytes.extend(function);
+    bytes
+}
+
+fn errors(bytes: &[u8]) -> Vec<(String, Option<usize>)> {
+    let dialect = luad_dialect_lua51::Lua51Dialect {
+        profile: luad_dialect_lua51::Lua51Profile::Lnum32,
+    };
+    let mut reader = SafeReader::new(bytes);
+    let chunk = dialect.decode_chunk(&mut reader).expect("decode");
+    chunk
+        .diagnostics
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| {
+            (
+                d.code.to_string(),
+                d.source.map(|source| source.byte_offset),
+            )
+        })
+        .collect()
+}
+
+const FIRST_WORD: usize = 12 + 12 + 4 + 4;
+
 #[test]
 fn missing_final_return_is_the_only_defect_in_a_two_word_function() {
     // The shape of the two Archer files that passed validation: a function whose only
     // instruction after renumbering still has in-range operands.
-    let mut bytes = Vec::from(&b"\x1bLua\x51\x00\x01\x04\x04\x04\x08\x04"[..]);
-    bytes.extend_from_slice(&[0; 12]); // no source name, line 0, last line 0
-    bytes.extend_from_slice(&[0, 0, 0, 2]); // upvalues, parameters, vararg, stack
-    bytes.extend_from_slice(&2_u32.to_le_bytes());
-    let words = bytes.len();
-    bytes.extend_from_slice(&OP_RETURN.to_le_bytes());
-    bytes.extend_from_slice(&((1 << 23) | OP_RETURN).to_le_bytes());
-    bytes.extend_from_slice(&[0; 20]); // constants, functions, lines, locals, upvalue names
+    let last = |opcode| lnum32_chunk(function(&[OP_RETURN, (1 << 23) | opcode], &[]));
+    assert_eq!(errors(&last(OP_RETURN)), []);
+    assert_eq!(
+        errors(&last(OP_CLOSE)),
+        [("L51-RETURN-001".to_string(), Some(FIRST_WORD + 4))]
+    );
+}
 
-    let errors = |bytes: &[u8]| {
-        let dialect = luad_dialect_lua51::Lua51Dialect {
-            profile: luad_dialect_lua51::Lua51Profile::Lnum32,
-        };
-        let mut reader = SafeReader::new(bytes);
-        let chunk = dialect.decode_chunk(&mut reader).expect("decode");
-        chunk
-            .diagnostics
-            .into_iter()
-            .filter(|d| d.severity == Severity::Error)
-            .map(|d| (d.code.to_string(), d.source.unwrap().byte_offset))
-            .collect::<Vec<_>>()
+#[test]
+fn trailing_setlist_operand_is_not_a_final_return() {
+    const SETLIST_FROM_NEXT_WORD: u32 = (1 << 23) | 34; // A = 0, B = 1, C = 0
+    const BATCH: u32 = 542; // the low six bits are RETURN's number
+    assert_eq!(BATCH & 0x3f, OP_RETURN);
+    assert_eq!(
+        errors(&lnum32_chunk(function(
+            &[SETLIST_FROM_NEXT_WORD, BATCH],
+            &[]
+        ))),
+        [("L51-RETURN-001".to_string(), Some(FIRST_WORD + 4))]
+    );
+    let end = (1 << 23) | OP_RETURN;
+    let complete = function(&[SETLIST_FROM_NEXT_WORD, BATCH, end], &[]);
+    assert_eq!(errors(&lnum32_chunk(complete)), []);
+}
+
+#[test]
+fn nested_empty_functions_do_not_multiply_the_output() {
+    let depth = 16;
+    let mut nested = function(&[], &[]);
+    for _ in 1..depth {
+        nested = function(&[], &[nested]);
+    }
+    let bytes = lnum32_chunk(nested);
+    let found = errors(&bytes);
+    assert_eq!(found.len(), depth);
+    assert!(found.iter().all(|(code, _)| code == "L51-RETURN-001"));
+
+    let file = saved(&bytes);
+    let output = run(&[
+        "validate",
+        file.path().to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    // Each nested function's bytes used to be repeated by every function around it.
+    let repeated = hex::encode(&bytes[bytes.len() / 2..bytes.len() / 2 + 64]);
+    assert!(!text(&output.stdout).contains(&repeated));
+}
+
+#[test]
+fn many_errors_below_the_limit_are_not_a_resource_limit() {
+    // More than half of the 10,000-diagnostic ceiling, so counting them twice exceeds it.
+    let invalid = vec![0x3f_u32; 5_001];
+    let lua51 = lnum32_chunk(function(&invalid, &[]));
+    let lua54 = {
+        let original = fixture(LUA54);
+        // hello.luac: the main function's code starts at byte 64 with a one-byte count before it.
+        let count = usize::from(original[63] & 0x7f);
+        assert_eq!(original[63] & 0x80, 0x80, "one-byte count");
+        let mut bytes = original[..63].to_vec();
+        bytes.extend_from_slice(&[(5_001 >> 7) as u8, (5_001 & 0x7f) as u8 | 0x80]);
+        bytes.extend(std::iter::repeat_n([0x7f, 0, 0, 0], 5_001).flatten());
+        bytes.extend_from_slice(&original[64 + 4 * count..]);
+        bytes
     };
-    assert_eq!(errors(&bytes), []);
-    bytes[words + 4] = (bytes[words + 4] & !0x3f) | OP_CLOSE as u8;
-    assert_eq!(errors(&bytes), [("L51-RETURN-001".to_string(), words + 4)]);
+    for (name, bytes) in [("lua5.1", lua51), ("lua5.4", lua54)] {
+        let file = saved(&bytes);
+        let path = file.path().to_str().unwrap();
+        for args in [
+            &["inspect", path][..],
+            &["validate", path],
+            &["cfg", path],
+            &["export", path],
+        ] {
+            let output = run(args);
+            assert_eq!(output.status.code(), Some(1), "{name} {args:?}");
+            assert!(!text(&output.stdout).contains("CORE-LIMIT-003"), "{name}");
+        }
+    }
+}
+
+#[test]
+fn link_records_are_withheld_from_invalid_chunks() {
+    let control = fixture("tests/fixtures/cross_chunk/caller_sys.luac");
+    let good = saved(&control);
+    let bad = saved(&renumber(&control, swap_return_and_close));
+    let link = |path: &str| {
+        export(&[
+            path,
+            "--facts",
+            "constant",
+            "--link-convention",
+            "luci-module-setglobal",
+        ])
+    };
+    let (output, records) = link(good.path().to_str().unwrap());
+    assert_eq!(output.status.code(), Some(0));
+    assert!(!of_type(&records, "cross_chunk_link").is_empty());
+
+    let (output, records) = link(bad.path().to_str().unwrap());
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(of_type(&records, "file_end")[0]["status"], "failed");
+    assert!(of_type(&records, "cross_chunk_link").is_empty());
+    assert!(text(&output.stderr).contains("without --link-convention"));
+}
+
+#[test]
+fn errors_found_only_by_disassembly_also_fail_it() {
+    let mut bytes = fixture(LUA54);
+    let control = saved(&bytes);
+    let output = run(&["disasm", control.path().to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0));
+
+    bytes[71] = 0xff; // GETTABUP's constant index, in a function with three constants
+    let bad = saved(&bytes);
+    for format in ["text", "json"] {
+        let output = run(&["disasm", bad.path().to_str().unwrap(), "--format", format]);
+        assert_eq!(output.status.code(), Some(1), "{format}");
+        assert!(text(&output.stderr).contains("disassembly as 'lua5.4' found 1 errors"));
+    }
 }
 
 #[test]

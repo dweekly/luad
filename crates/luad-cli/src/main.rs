@@ -903,6 +903,16 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
         }
     }
 
+    let errors = error_diagnostic_count(&disasm_proto.diagnostics);
+    if failed_validation_exit(&chunk).is_none() && errors > 0 {
+        eprintln!(
+            "{}: {}: disassembly as '{}' found {errors} errors; the output may be wrong",
+            "error".red().bold(),
+            args.file,
+            chunk.dialect
+        );
+        return Ok(ExitCode::InvalidInput);
+    }
     Ok(finish_with_validity(&args.file, &chunk))
 }
 
@@ -934,6 +944,11 @@ fn handle_validate(args: ValidateArgs, writer: &mut impl io::Write) -> io::Resul
         };
 
     let (verdict, diagnostics) = match chunk.dialect.as_str() {
+        // Parsing already validated this chunk. Repeating it would count each diagnostic
+        // twice against the diagnostic limit.
+        _ if matches!(chunk.verdict, Verdict::Invalid | Verdict::Incomplete) => {
+            (chunk.verdict, chunk.diagnostics.clone())
+        }
         "lua5.5" => luad_dialect_lua55::validate_chunk_lua55(&chunk),
         "lua5.4" => luad_dialect_lua54::validate_chunk_lua54(&chunk),
         "lua5.3" => luad_dialect_lua53::validate_chunk_lua53(&chunk),
@@ -3241,17 +3256,22 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
             continue;
         }
         if failed_validation_exit(&chunk).is_some()
-            && fact_selection.interprets_instructions(&chunk.dialect)
+            && (link_convention.is_some() || fact_selection.interprets_instructions(&chunk.dialect))
         {
             failed_count += 1;
             let message = format!(
-                "Chunk failed validation as '{}' ({} errors), so instruction-derived facts were not exported; run validate for details or export --facts {}",
+                "Chunk failed validation as '{}' ({} errors), so instruction-derived facts were not exported; run validate for details or export --facts {}{}",
                 chunk.dialect,
                 error_diagnostic_count(&chunk.diagnostics),
                 if is_lua51_profile(&chunk.dialect) {
                     "prototype,constant"
                 } else {
                     "prototype,constant,upvalue"
+                },
+                if link_convention.is_some() {
+                    " without --link-convention"
+                } else {
+                    ""
                 }
             );
             let context = JsonlRecordContext::successful(identity.clone(), interp);
