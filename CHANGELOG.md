@@ -9,6 +9,12 @@ is promoted to a supported tier and no interface carries a compatibility promise
   instructions that use the register as part of a range, such as a call's arguments. They
   were left out without a word, and `!=` listed them by mistake. Lua 5.1
   still misses ranges that run up to the stack top.
+- When you give a command one file and it isn't compiled Lua, the error now says if it is
+  empty, looks like text or is LuaJIT bytecode. `export` and `query` say that text files look "like plain text, such
+  as Lua source", where they called all of them Lua source. They no longer say that about some
+  binary files, and now do about text with non-English characters near its start.
+- The guide's recipes for paging through results, checking output against a schema and
+  searching a folder for callers now work as written.
 
 ## 0.6.0 — 2026-12-24
 
