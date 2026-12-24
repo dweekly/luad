@@ -21,19 +21,10 @@ pub fn disassemble_proto_lua54(proto: &Prototype) -> DisassembledPrototype {
     let mut instructions = Vec::with_capacity(proto.instructions.len());
     let mut proto_diagnostics = Vec::new();
 
-    for (pc, inst) in proto.instructions.iter().enumerate() {
-        let d_inst = disassemble_instruction_lua54(proto, pc, inst.raw_word);
-        proto_diagnostics.extend(d_inst.diagnostics.clone());
-        instructions.push(d_inst);
-    }
-
-    // Link forward companion pointers (e.g. instruction preceding MMBIN or EXTRAARG)
-    for pc in 0..instructions.len() {
-        if pc + 1 < instructions.len() {
-            let next_role = &instructions[pc + 1].role;
-            if next_role == "companion" || next_role == "extra_argument" {
-                instructions[pc].companion_pc = Some(pc + 1);
-            }
+    for pc in 0..proto.instructions.len() {
+        if let Some(instruction) = disassemble_instruction_at_lua54(proto, pc) {
+            proto_diagnostics.extend(instruction.diagnostics.clone());
+            instructions.push(instruction);
         }
     }
 
@@ -56,6 +47,29 @@ pub fn disassemble_proto_lua54(proto: &Prototype) -> DisassembledPrototype {
         diagnostics: proto_diagnostics,
         child_protos,
     }
+}
+
+/// The instruction at `pc` as it appears in the listing of its prototype: one that is
+/// followed by a word that belongs to it points forward to that word.
+///
+/// `None` when `pc` is past the end of the code.
+#[must_use]
+pub fn disassemble_instruction_at_lua54(
+    proto: &Prototype,
+    pc: usize,
+) -> Option<DisassembledInstruction> {
+    let word = proto.instructions.get(pc)?.raw_word;
+    let mut instruction = disassemble_instruction_lua54(proto, pc, word);
+    let next = proto.instructions.get(pc + 1);
+    if next.is_some_and(|next| {
+        matches!(
+            RawInstruction54::decode(next.raw_word).opcode,
+            Some(Opcode54::Mmbin | Opcode54::Mmbini | Opcode54::Mmbink | Opcode54::Extraarg)
+        )
+    }) {
+        instruction.companion_pc = Some(pc + 1);
+    }
+    Some(instruction)
 }
 
 /// Disassemble a single Lua 5.4 instruction word within its owning prototype context.
@@ -213,7 +227,7 @@ pub fn disassemble_instruction_lua54(
                 .upvalues
                 .get(raw.b as usize)
                 .and_then(|u| u.name.as_ref().map(|s| s.display.clone()))
-                .unwrap_or_else(|| "_ENV".to_string());
+                .unwrap_or_else(|| "_ENV".into());
             let prev = res
                 .as_ref()
                 .map(|c| format!("{} {}", upval_name, c.preview));

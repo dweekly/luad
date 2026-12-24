@@ -666,7 +666,7 @@ fn finding_tuples(doc: &MachineDocument<ValidationResponse>, code: &str) -> Vec<
                 diagnostic.target.to_string(),
                 source.byte_offset,
                 source.byte_length,
-                source.raw_hex.clone(),
+                source.raw_hex.to_string(),
                 diagnostic.message.clone(),
             )
         })

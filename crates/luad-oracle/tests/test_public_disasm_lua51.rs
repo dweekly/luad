@@ -142,9 +142,9 @@ fn test_lua51_xrefs_index_binds_relation_for_closures_three_hop_chain() {
 
     // Verify exact multi-hop upvalue capture:
     // Hop 1: proto:0/0 captures parent local R(1) into child upvalue proto:0/0/0:upvalue:0
-    let path_0_0 = luad_core::ProtoPath(vec![0, 0]);
-    let path_0_0_0 = luad_core::ProtoPath(vec![0, 0, 0]);
-    let path_0_0_0_0 = luad_core::ProtoPath(vec![0, 0, 0, 0]);
+    let path_0_0 = luad_core::ProtoPath::from(vec![0, 0]);
+    let path_0_0_0 = luad_core::ProtoPath::from(vec![0, 0, 0]);
+    let path_0_0_0_0 = luad_core::ProtoPath::from(vec![0, 0, 0, 0]);
 
     let has_local_capture = binds_entries.iter().any(|e| {
         e.source

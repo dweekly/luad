@@ -14,7 +14,7 @@ return child
 
 pub fn string_index(chunk: &Chunk, name: &str) -> u32 {
     chunk.main_proto.constants.iter().position(|k| {
-        matches!(&k.value, ConstantValue::ShortString(value) | ConstantValue::LongString(value) if value.raw_bytes == name.as_bytes())
+        matches!(&k.value, ConstantValue::ShortString(value) | ConstantValue::LongString(value) if *value.raw_bytes == *name.as_bytes())
     }).expect("constant in source template") as u32
 }
 

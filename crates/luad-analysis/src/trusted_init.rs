@@ -18,6 +18,7 @@
 //! declaration is an export, and anything else makes that one label dynamic.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use luad_core::model::{Chunk, ConstantValue};
 use luad_core::{EffectTarget, ProtoPath, StableId};
@@ -28,12 +29,12 @@ use crate::cfg::ControlFlowGraph;
 
 /// A module admitted under `trusted-init`.
 pub(crate) struct TrustedModule {
-    pub segments: Vec<String>,
+    pub segments: Vec<Arc<str>>,
     pub declaration_evidence: Vec<StableId>,
     /// `(export name, defining prototype, evidence)` in root order.
-    pub exports: Vec<(String, ProtoPath, Vec<StableId>)>,
+    pub exports: Vec<(Arc<str>, ProtoPath, Vec<StableId>)>,
     /// Dynamic label prefixes with their evidence.
-    pub marks: BTreeMap<Vec<String>, BTreeSet<StableId>>,
+    pub marks: BTreeMap<Vec<Arc<str>>, BTreeSet<StableId>>,
 }
 
 pub(crate) enum TrustedOutcome {
@@ -303,15 +304,15 @@ pub(crate) fn admit_trusted_module(chunk: &Chunk) -> TrustedOutcome {
     if parts.iter().any(|s| s.is_empty()) {
         return refused(&mut std::iter::once(load_pc));
     }
-    let module: Vec<String> = parts.into_iter().map(str::to_owned).collect();
+    let module: Vec<Arc<str>> = parts.into_iter().map(Arc::from).collect();
     let in_module = |name: &str| {
         let mut label = module.clone();
-        label.push(name.to_string());
+        label.push(name.into());
         label
     };
 
-    let mut marks: BTreeMap<Vec<String>, BTreeSet<StableId>> = BTreeMap::new();
-    let mut add_mark = |label: Vec<String>, pc: usize| {
+    let mut marks: BTreeMap<Vec<Arc<str>>, BTreeSet<StableId>> = BTreeMap::new();
+    let mut add_mark = |label: Vec<Arc<str>>, pc: usize| {
         marks
             .entry(label)
             .or_default()
@@ -352,7 +353,7 @@ pub(crate) fn admit_trusted_module(chunk: &Chunk) -> TrustedOutcome {
             continue;
         };
         if !declared(pc, block) {
-            add_mark(vec![name.to_string()], pc);
+            add_mark(vec![name.into()], pc);
             add_mark(in_module(name), pc);
             continue;
         }
@@ -363,14 +364,13 @@ pub(crate) fn admit_trusted_module(chunk: &Chunk) -> TrustedOutcome {
                 .iter()
                 .all(|id| root_pc(id).is_some_and(|e| e <= pc && block_of.get(&e) == Some(&block)))
         };
-        let settled =
-            store_counts[store.name_raw.as_slice()] == 1 && exit_dominance.dominates_exits(block);
+        let settled = store_counts[&*store.name_raw] == 1 && exit_dominance.dominates_exits(block);
         match &store.value {
             GlobalStoreValue::Closure {
                 prototype,
                 evidence,
             } if settled && in_block(evidence) => {
-                exports.push((name.to_string(), prototype.clone(), evidence.clone()));
+                exports.push((name.into(), prototype.clone(), evidence.clone()));
             }
             // Any other value, even a known non-function, may replace a namespace that
             // labels below `M.name` rely on, so it is never treated as proved absence.

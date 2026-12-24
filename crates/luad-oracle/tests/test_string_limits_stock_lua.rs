@@ -732,7 +732,7 @@ fn evaluate_target_string_limits(target: StockTarget) -> Result<(), String> {
         .map_err(|e| format!("{}: exact limit parse failed: {e:?}", target.name()))?;
     assert_eq!(chunk.verdict, Verdict::ValidForParser);
     if let ConstantValue::ShortString(s) = &chunk.main_proto.constants[0].value {
-        assert_eq!(s.raw_bytes, exact_bytes);
+        assert_eq!(*s.raw_bytes, *exact_bytes);
     } else {
         return Err(format!("{}: expected ShortString constant", target.name()));
     }
@@ -1113,12 +1113,12 @@ fn test_lua55_string_reuse_table_invariants() {
         .expect("Valid string followed by reuse must decode cleanly");
     assert_eq!(chunk.main_proto.constants.len(), 2);
     if let ConstantValue::ShortString(s0) = &chunk.main_proto.constants[0].value {
-        assert_eq!(s0.raw_bytes, b"valid");
+        assert_eq!(*s0.raw_bytes, *b"valid");
     } else {
         panic!("Expected ShortString");
     }
     if let ConstantValue::ShortString(s1) = &chunk.main_proto.constants[1].value {
-        assert_eq!(s1.raw_bytes, b"valid");
+        assert_eq!(*s1.raw_bytes, *b"valid");
     } else {
         panic!("Expected ShortString");
     }

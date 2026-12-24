@@ -215,7 +215,11 @@ fn test_cross_chunk_linking_resolved() {
     assert_eq!(links.len(), 1, "expected exactly 1 cross-chunk link fact");
     let link = &links[0];
     assert_eq!(link.status, LinkStatus::Resolved);
-    assert_eq!(link.label_segments, vec!["luci", "sys", "exec"]);
+    assert!(link
+        .label_segments
+        .iter()
+        .map(|s| &**s)
+        .eq(["luci", "sys", "exec"]));
     assert_eq!(link.caller_path, caller_sys.0.path);
     assert_eq!(link.caller_proto, ProtoPath::root());
 
@@ -293,7 +297,11 @@ fn test_cross_chunk_linking_absent() {
         LinkStatus::Absent,
         "unmatched module symbol must yield absent status"
     );
-    assert_eq!(link.label_segments, vec!["luci", "missing", "func"]);
+    assert!(link
+        .label_segments
+        .iter()
+        .map(|s| &**s)
+        .eq(["luci", "missing", "func"]));
     assert_eq!(link.target_artifact, None);
     assert_eq!(link.target_proto, None);
 }
@@ -375,7 +383,12 @@ fn test_cli_export_with_link_convention() {
     let rec = &link_records[0];
     assert_eq!(rec.record_type, "cross_chunk_link");
     assert_eq!(rec.data.status, LinkStatus::Resolved);
-    assert_eq!(rec.data.label_segments, vec!["luci", "sys", "exec"]);
+    assert!(rec
+        .data
+        .label_segments
+        .iter()
+        .map(|s| &**s)
+        .eq(["luci", "sys", "exec"]));
     assert!(rec.data.target_artifact.is_some());
 }
 
@@ -650,7 +663,7 @@ fn test_cross_chunk_link_limit_exceeded_schema_validation() {
         caller_path: "test/caller.luac".to_string(),
         caller_proto: ProtoPath::root(),
         call_pc: 0,
-        label_segments: vec!["luci".to_string(), "sys".to_string(), "exec".to_string()],
+        label_segments: vec!["luci".into(), "sys".into(), "exec".into()],
         status: LinkStatus::LimitExceeded,
         target_artifact: None,
         target_proto: None,
@@ -732,10 +745,11 @@ fn test_cross_chunk_inverse_enumerates_every_caller_of_one_target() {
     assert_eq!(reaching[1].caller_path, caller_a.0.path);
     assert_eq!(reaching[2].caller_path, caller_b.0.path);
     for link in &reaching {
-        assert_eq!(
-            link.label_segments,
-            vec!["svc", "config", "network_get_firm"]
-        );
+        assert!(link
+            .label_segments
+            .iter()
+            .map(|s| &**s)
+            .eq(["svc", "config", "network_get_firm"]));
         assert!(!link.evidence.is_empty(), "each site carries its evidence");
     }
 
@@ -928,8 +942,8 @@ fn test_module_admission_refuses_unproved_initialization() {
     let (id, mut chunk) = compiled_source("provider.luac", MOD_SYS_SRC);
     for c in &mut chunk.main_proto.constants {
         if let luad_core::model::ConstantValue::ShortString(s) = &mut c.value {
-            if s.raw_bytes == b"exec" {
-                s.raw_bytes = vec![0xff];
+            if *s.raw_bytes == *b"exec" {
+                s.raw_bytes = vec![0xff].into();
             }
         }
     }
@@ -1201,7 +1215,7 @@ fn test_module_admission_budgets_fail_closed() {
         .exports
         .values()
         .flatten()
-        .map(|d| d.label_segments.iter().map(String::len).sum::<usize>() * 2)
+        .map(|d| d.label_segments.iter().map(|s| s.len()).sum::<usize>() * 2)
         .sum();
     assert!(charged <= MAX_MODULE_INDEX_LABEL_BYTES);
 }
@@ -1366,7 +1380,7 @@ fn test_module_call_stack_tail_is_not_preserved() {
             .iter()
             .position(|c| match &c.value {
                 luad_core::model::ConstantValue::ShortString(s)
-                | luad_core::model::ConstantValue::LongString(s) => s.raw_bytes == bytes,
+                | luad_core::model::ConstantValue::LongString(s) => *s.raw_bytes == *bytes,
                 _ => false,
             })
             .unwrap() as u32
@@ -1612,7 +1626,7 @@ fn test_call_frame_stale_caller_label_cannot_regain_a_module_target() {
         let resolution = &document.data.prototypes[0].calls.last().unwrap().resolution;
         if fresh {
             assert!(
-                matches!(resolution, luad_analysis::CalleeResolution::ResolvedPath { segments, .. } if segments == &["luci", "sys", "exec"])
+                matches!(resolution, luad_analysis::CalleeResolution::ResolvedPath { segments, .. } if segments.iter().map(|s| &**s).eq(["luci", "sys", "exec"]))
             );
         } else {
             assert!(

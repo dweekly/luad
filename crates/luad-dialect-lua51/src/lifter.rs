@@ -6,35 +6,35 @@ use luad_core::model::{ConstantValue, Prototype};
 use luad_core::provenance::Confidence;
 
 use crate::opcodes::{Opcode51, RawInstruction51};
-use crate::roles::{discover_roles_lua51, Lua51PhysicalRole};
+use crate::roles::{discover_roles_lua51, Lua51PhysicalRole, Lua51RoleMap};
 
 /// Lift an entire prototype's instructions into normalized semantic IR.
 #[must_use]
 pub fn lift_proto_lua51(proto: &Prototype) -> Vec<SemanticInstruction> {
-    let mut lifted = Vec::with_capacity(proto.instructions.len());
     let role_map = discover_roles_lua51(proto);
+    (0..proto.instructions.len())
+        .filter_map(|pc| lift_instruction_lua51(proto, pc, &role_map))
+        .collect()
+}
 
-    for (pc, inst) in proto.instructions.iter().enumerate() {
-        let raw = RawInstruction51::from_word(inst);
-        let next_word = proto
-            .instructions
-            .get(pc + 1)
-            .map(RawInstruction51::from_word);
-        let prev_word = if pc > 0 {
-            proto
-                .instructions
-                .get(pc - 1)
-                .map(RawInstruction51::from_word)
-        } else {
-            None
-        };
-
-        let role = role_map.get(pc);
-        let semantic = lift_instruction_51(proto, pc, inst, raw, next_word, prev_word, role);
-        lifted.push(semantic);
-    }
-
-    lifted
+/// Lift one instruction, given the roles found for its whole prototype.
+#[must_use]
+pub fn lift_instruction_lua51(
+    proto: &Prototype,
+    pc: usize,
+    roles: &Lua51RoleMap,
+) -> Option<SemanticInstruction> {
+    let inst = proto.instructions.get(pc)?;
+    let raw_at = |pc: usize| proto.instructions.get(pc).map(RawInstruction51::from_word);
+    Some(lift_instruction_51(
+        proto,
+        pc,
+        inst,
+        RawInstruction51::from_word(inst),
+        raw_at(pc + 1),
+        pc.checked_sub(1).and_then(raw_at),
+        roles.get(pc),
+    ))
 }
 
 fn lift_instruction_51(
@@ -72,6 +72,7 @@ fn lift_instruction_51(
             }],
             jump_target: None,
             companion_pc: Some(owner_pc),
+            always_transfers: false,
             confidence: Confidence::Reviewed,
             source_citations: vec!["lua-5.1.5:src/lvm.c:1390".to_string()],
             source,
@@ -125,6 +126,7 @@ fn lift_instruction_51(
             }],
             jump_target: None,
             companion_pc: Some(owner_pc),
+            always_transfers: false,
             confidence: Confidence::Reviewed,
             source_citations: vec!["lua-5.1.5:src/lvm.c:1402".to_string()],
             source,
@@ -145,6 +147,7 @@ fn lift_instruction_51(
             metamethod_fallbacks: vec![],
             jump_target: None,
             companion_pc: None,
+            always_transfers: false,
             confidence: Confidence::Unverified,
             source_citations: vec![],
 
@@ -160,6 +163,7 @@ fn lift_instruction_51(
     let mut operands = Vec::new();
     let mut citations = Vec::new();
     let mut jump_target = None;
+    let mut always_transfers = false;
     let mut companion_pc = None;
     let explanation;
 
@@ -208,6 +212,7 @@ fn lift_instruction_51(
             citations.push("lua-5.1.5:src/lvm.c:1135".to_string());
         }
         Opcode51::LoadBool => {
+            always_transfers = raw.c != 0;
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Flag { value: raw.b != 0 });
             operands.push(TypedOperand::Flag { value: raw.c != 0 });
@@ -530,6 +535,7 @@ fn lift_instruction_51(
             citations.push("lua-5.1.5:src/lvm.c:1350".to_string());
         }
         Opcode51::ForPrep => {
+            always_transfers = true;
             let target = (pc as i32 + 1 + raw.sbx) as usize;
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Jump {
@@ -674,6 +680,7 @@ fn lift_instruction_51(
         implicit_effects,
         jump_target,
         companion_pc,
+        always_transfers,
         source_citations: citations,
         confidence: Confidence::Reviewed,
         source,

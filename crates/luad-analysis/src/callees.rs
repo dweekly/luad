@@ -1,6 +1,8 @@
 //! Bounded symbolic callee analysis over the normalized instruction and CFG facts.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::mem::size_of;
+use std::sync::Arc;
 
 use luad_core::{
     EffectTarget, ImplicitEffect, ProtoPath, SemanticInstruction, StableId, TypedOperand,
@@ -8,10 +10,40 @@ use luad_core::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::cfg::reverse_postorder;
+use crate::later_writes::LaterWrites;
 use crate::ControlFlowGraph;
 
 const MAX_PATH_SEGMENTS: usize = 32;
 const MAX_TRANSFER_STEPS: usize = 1_000_000;
+/// Most register values kept for one function: one per register at the start of every block.
+const MAX_STATE_SLOTS: usize = 4_000_000;
+
+/// Most work spent building the register values of one function, in nodes and evidence IDs.
+///
+/// A value repeats the evidence of the value it came from, so code that keeps passing one
+/// value along costs the square of its length in time and memory.
+const MAX_VALUE_WORK: usize = 4_000_000;
+
+/// What the register values of one function have cost so far.
+#[derive(Default)]
+pub(crate) struct ValueWork(usize);
+
+impl ValueWork {
+    pub(crate) fn charge(&mut self, cost: usize) {
+        self.0 = self.0.saturating_add(cost);
+    }
+
+    pub(crate) fn exceeded(&self) -> bool {
+        self.0 > MAX_VALUE_WORK
+    }
+}
+
+/// Whether keeping the registers at every block boundary would take too much memory. Such a
+/// function reports `analysis-limit` instead.
+pub(crate) fn exceeds_state_slots(cfg: &ControlFlowGraph, frame_size: usize) -> bool {
+    cfg.blocks.len().saturating_mul(frame_size) > MAX_STATE_SLOTS
+}
 
 /// Which physical opcode selected the callee value.
 #[derive(
@@ -72,7 +104,7 @@ pub enum CalleeResolution {
     /// A symbolic label path proved by the listed bytecode instructions.
     ResolvedPath {
         basis: SymbolicPathBasis,
-        segments: Vec<String>,
+        segments: Vec<Arc<str>>,
         evidence: Vec<StableId>,
     },
     /// A directly constructed closure whose child prototype identity is proved.
@@ -119,11 +151,11 @@ pub enum CaptureValue {
     },
     SymbolicPath {
         basis: SymbolicPathBasis,
-        segments: Vec<String>,
+        segments: Vec<Arc<str>>,
         evidence: Vec<StableId>,
     },
     LiteralString {
-        value: String,
+        value: Arc<str>,
         evidence: Vec<StableId>,
     },
     Closure {
@@ -154,7 +186,7 @@ pub(crate) enum GlobalStoreValue {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GlobalStoreFact {
-    pub name_raw: Vec<u8>,
+    pub name_raw: Arc<[u8]>,
     pub store_id: StableId,
     pub value: GlobalStoreValue,
 }
@@ -167,9 +199,9 @@ enum ValueKind {
     },
     SymbolicPath {
         basis: SymbolicPathBasis,
-        segments: Vec<String>,
+        segments: Vec<Arc<str>>,
     },
-    LiteralString(String),
+    LiteralString(Arc<str>),
     Closure(ProtoPath),
     NonClosure,
 }
@@ -188,8 +220,30 @@ struct KnownValue {
 #[derive(Debug, Clone, PartialEq)]
 enum FlowValue {
     Bottom,
+    /// Shared, because most values cross most instructions and blocks unchanged.
+    Known(Arc<KnownValue>),
+    Unknown(CalleeUnresolvedReason),
+}
+
+/// A `FlowValue` whose contents can be taken apart.
+enum UnsharedValue {
+    Bottom,
     Known(KnownValue),
     Unknown(CalleeUnresolvedReason),
+}
+
+impl FlowValue {
+    fn known(value: KnownValue) -> Self {
+        Self::Known(Arc::new(value))
+    }
+
+    fn into_unshared(self) -> UnsharedValue {
+        match self {
+            Self::Bottom => UnsharedValue::Bottom,
+            Self::Known(value) => UnsharedValue::Known(Arc::unwrap_or_clone(value)),
+            Self::Unknown(reason) => UnsharedValue::Unknown(reason),
+        }
+    }
 }
 
 type RegisterState = Vec<FlowValue>;
@@ -234,6 +288,12 @@ fn run_dataflow(
     captures: &CaptureEnvironment,
 ) -> DataflowResult {
     let frame_size = maxstacksize as usize;
+    if exceeds_state_slots(cfg, frame_size) {
+        return DataflowResult {
+            in_states: vec![vec![]; cfg.blocks.len()],
+            exhausted: true,
+        };
+    }
     let unknown_entry =
         vec![FlowValue::Unknown(CalleeUnresolvedReason::MissingDefinition); frame_size];
     let bottom = vec![FlowValue::Bottom; frame_size];
@@ -247,6 +307,7 @@ fn run_dataflow(
     let mut queued: BTreeSet<usize> = worklist.iter().copied().collect();
     let mut steps = 0usize;
     let mut exhausted = false;
+    let mut work = ValueWork::default();
 
     while let Some(block_idx) = worklist.pop_front() {
         queued.remove(&block_idx);
@@ -261,6 +322,7 @@ fn run_dataflow(
             meet_predecessors(block, &out_states, frame_size)
         };
         if !register_states_equal(&incoming, &in_states[block_idx]) {
+            work.charge(incoming.iter().map(value_cost).sum());
             in_states[block_idx] = incoming.clone();
         }
 
@@ -273,6 +335,15 @@ fn run_dataflow(
             }
             if let Some(inst) = instructions.get(pc) {
                 transfer(inst, &mut state, captures, frame_size);
+                if let Some(value) =
+                    register_operand(inst, 0).and_then(|index| state.get(usize::from(index)))
+                {
+                    work.charge(value_cost(value));
+                }
+            }
+            if work.exceeded() {
+                exhausted = true;
+                break;
             }
         }
         if exhausted {
@@ -295,36 +366,22 @@ fn run_dataflow(
     }
 }
 
-fn reverse_postorder(cfg: &ControlFlowGraph) -> Vec<usize> {
-    fn visit(
-        index: usize,
-        cfg: &ControlFlowGraph,
-        seen: &mut BTreeSet<usize>,
-        post: &mut Vec<usize>,
-    ) {
-        if !seen.insert(index) || !cfg.blocks[index].is_reachable {
-            return;
+/// What building this value cost, or nothing if it is an existing value passed along.
+fn value_cost(value: &FlowValue) -> usize {
+    match value {
+        FlowValue::Known(known) if Arc::strong_count(known) == 1 => {
+            let own_text: usize = match &known.kind {
+                ValueKind::SymbolicPath { segments, .. } => segments
+                    .iter()
+                    .filter(|segment| Arc::strong_count(segment) == 1)
+                    .map(|segment| segment.len())
+                    .sum(),
+                _ => 0,
+            };
+            1 + known.evidence.len() + own_text / size_of::<StableId>()
         }
-        let mut successors: Vec<_> = cfg.blocks[index]
-            .successors
-            .iter()
-            .map(|edge| edge.to_block)
-            .collect();
-        successors.sort_unstable();
-        successors.dedup();
-        for successor in successors {
-            visit(successor, cfg, seen, post);
-        }
-        post.push(index);
+        _ => 0,
     }
-
-    let mut seen = BTreeSet::new();
-    let mut post = Vec::new();
-    if let Some(entry) = cfg.blocks.iter().position(|block| block.is_entry) {
-        visit(entry, cfg, &mut seen, &mut post);
-    }
-    post.reverse();
-    post
 }
 
 fn meet_predecessors(
@@ -478,7 +535,9 @@ fn flow_values_equal_for_state(left: &FlowValue, right: &FlowValue) -> bool {
         (FlowValue::Bottom, FlowValue::Bottom) => true,
         (FlowValue::Unknown(left), FlowValue::Unknown(right)) => left == right,
         (FlowValue::Known(left), FlowValue::Known(right)) => {
-            left.evidence == right.evidence && value_kinds_equal_for_state(&left.kind, &right.kind)
+            Arc::ptr_eq(left, right)
+                || left.evidence == right.evidence
+                    && value_kinds_equal_for_state(&left.kind, &right.kind)
         }
         _ => false,
     }
@@ -524,10 +583,14 @@ fn values_join(left: &ValueKind, right: &ValueKind) -> bool {
 fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
     match (left, right) {
         (FlowValue::Bottom, value) | (value, FlowValue::Bottom) => value.clone(),
+        (FlowValue::Known(a), FlowValue::Known(b)) if Arc::ptr_eq(a, b) => left.clone(),
         (FlowValue::Known(a), FlowValue::Known(b)) if values_join(&a.kind, &b.kind) => {
+            if b.evidence.is_subset(&a.evidence) {
+                return left.clone();
+            }
             let mut evidence = a.evidence.clone();
             evidence.extend(b.evidence.iter().cloned());
-            FlowValue::Known(KnownValue {
+            FlowValue::known(KnownValue {
                 kind: a.kind.clone(),
                 evidence,
             })
@@ -645,7 +708,7 @@ fn transfer_table_lookup(
     } else {
         CalleeLookupKind::Gettable
     };
-    let receiver = get_register(before, source);
+    let receiver = get_register(before, source).into_unshared();
     let str_segment = match &key_val {
         luad_core::model::ConstantValue::ShortString(s)
         | luad_core::model::ConstantValue::LongString(s) => Some(s.display.clone()),
@@ -653,7 +716,7 @@ fn transfer_table_lookup(
     };
     match (receiver, str_segment) {
         (
-            FlowValue::Known(KnownValue {
+            UnsharedValue::Known(KnownValue {
                 kind:
                     ValueKind::SymbolicPath {
                         basis,
@@ -675,7 +738,7 @@ fn transfer_table_lookup(
                 set_register(
                     state,
                     dest,
-                    FlowValue::Known(KnownValue {
+                    FlowValue::known(KnownValue {
                         kind: ValueKind::SymbolicPath { basis, segments },
                         evidence,
                     }),
@@ -686,7 +749,7 @@ fn transfer_table_lookup(
             set_register(
                 state,
                 dest,
-                FlowValue::Known(KnownValue {
+                FlowValue::known(KnownValue {
                     kind: ValueKind::LookupLabel {
                         lookup_kind,
                         key: key_val,
@@ -717,26 +780,32 @@ fn transfer_require(
         .collect();
     let exact_shape = matches!(counts.as_slice(), [(2, false), (2, false)]);
     let is_require = matches!(
-        get_register(before, base),
-        FlowValue::Known(KnownValue {
+        get_register(before, base).into_unshared(),
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::SymbolicPath {
                 basis: SymbolicPathBasis::GlobalLabel,
                 segments,
             },
             ..
-        }) if segments == vec!["require".to_string()]
+        }) if matches!(segments.as_slice(), [name] if &**name == "require")
     );
     let argument = get_register(before, base.saturating_add(1));
     if exact_shape && is_require {
-        if let FlowValue::Known(KnownValue {
+        if let UnsharedValue::Known(KnownValue {
             kind: ValueKind::LiteralString(module),
             mut evidence,
-        }) = argument
+        }) = argument.into_unshared()
         {
             let segments: Vec<_> = module
                 .split('.')
                 .filter(|segment| !segment.is_empty())
-                .map(ToString::to_string)
+                .map(|segment| {
+                    if segment.len() == module.len() {
+                        Arc::clone(&module)
+                    } else {
+                        Arc::from(segment)
+                    }
+                })
                 .collect();
             if segments.is_empty() || segments.len() > MAX_PATH_SEGMENTS {
                 set_register(
@@ -746,13 +815,13 @@ fn transfer_require(
                 );
             } else {
                 if let FlowValue::Known(callee) = get_register(before, base) {
-                    evidence.extend(callee.evidence);
+                    evidence.extend(callee.evidence.iter().cloned());
                 }
                 evidence.insert(inst.id.clone());
                 set_register(
                     state,
                     base,
-                    FlowValue::Known(KnownValue {
+                    FlowValue::known(KnownValue {
                         kind: ValueKind::SymbolicPath {
                             basis: SymbolicPathBasis::ModuleLabel,
                             segments,
@@ -946,8 +1015,8 @@ fn fact_from_state(
     state: &[FlowValue],
 ) -> CalleeFact {
     let register = register_operand(inst, 0).unwrap_or(0);
-    let resolution = match get_register(state, register) {
-        FlowValue::Known(KnownValue {
+    let resolution = match get_register(state, register).into_unshared() {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::LookupLabel { lookup_kind, key },
             evidence,
         }) => CalleeResolution::LookupLabel {
@@ -955,7 +1024,7 @@ fn fact_from_state(
             key,
             evidence: evidence.into_iter().collect(),
         },
-        FlowValue::Known(KnownValue {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::SymbolicPath { basis, segments },
             evidence,
         }) => CalleeResolution::ResolvedPath {
@@ -963,20 +1032,20 @@ fn fact_from_state(
             segments,
             evidence: evidence.into_iter().collect(),
         },
-        FlowValue::Known(KnownValue {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::Closure(prototype),
             evidence,
         }) => CalleeResolution::ResolvedPrototype {
             prototype,
             evidence: evidence.into_iter().collect(),
         },
-        FlowValue::Known(KnownValue {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::NonClosure | ValueKind::LiteralString(_),
             ..
         }) => CalleeResolution::Unresolved {
             reason: CalleeUnresolvedReason::UnsupportedValue,
         },
-        FlowValue::Unknown(reason) => CalleeResolution::Unresolved { reason },
+        UnsharedValue::Unknown(reason) => CalleeResolution::Unresolved { reason },
         _ => CalleeResolution::Unresolved {
             reason: CalleeUnresolvedReason::MissingDefinition,
         },
@@ -1036,7 +1105,7 @@ fn constant_operand(inst: &SemanticInstruction) -> Option<luad_core::model::Cons
     })
 }
 
-fn string_operand(inst: &SemanticInstruction) -> Option<String> {
+fn string_operand(inst: &SemanticInstruction) -> Option<Arc<str>> {
     lua_string_operand(inst).map(|value| value.display.clone())
 }
 
@@ -1064,7 +1133,7 @@ fn flow_from_capture(value: &CaptureValue) -> FlowValue {
             lookup_kind,
             key,
             evidence,
-        } => FlowValue::Known(KnownValue {
+        } => FlowValue::known(KnownValue {
             kind: ValueKind::LookupLabel {
                 lookup_kind: *lookup_kind,
                 key: key.clone(),
@@ -1075,21 +1144,21 @@ fn flow_from_capture(value: &CaptureValue) -> FlowValue {
             basis,
             segments,
             evidence,
-        } => FlowValue::Known(KnownValue {
+        } => FlowValue::known(KnownValue {
             kind: ValueKind::SymbolicPath {
                 basis: *basis,
                 segments: segments.clone(),
             },
             evidence: evidence.iter().cloned().collect(),
         }),
-        CaptureValue::LiteralString { value, evidence } => FlowValue::Known(KnownValue {
+        CaptureValue::LiteralString { value, evidence } => FlowValue::known(KnownValue {
             kind: ValueKind::LiteralString(value.clone()),
             evidence: evidence.iter().cloned().collect(),
         }),
         CaptureValue::Closure {
             prototype,
             evidence,
-        } => FlowValue::Known(KnownValue {
+        } => FlowValue::known(KnownValue {
             kind: ValueKind::Closure(prototype.clone()),
             evidence: evidence.iter().cloned().collect(),
         }),
@@ -1100,7 +1169,7 @@ fn flow_from_capture(value: &CaptureValue) -> FlowValue {
 fn add_evidence(value: FlowValue, evidence: &StableId) -> FlowValue {
     match value {
         FlowValue::Known(mut known) => {
-            known.evidence.insert(evidence.clone());
+            Arc::make_mut(&mut known).evidence.insert(evidence.clone());
             FlowValue::Known(known)
         }
         other => other,
@@ -1131,7 +1200,7 @@ fn set_known(
     set_register(
         state,
         index,
-        FlowValue::Known(KnownValue {
+        FlowValue::known(KnownValue {
             kind,
             evidence: evidence.into_iter().collect(),
         }),
@@ -1142,7 +1211,7 @@ fn set_path(
     state: &mut RegisterState,
     index: u8,
     basis: SymbolicPathBasis,
-    segments: Vec<String>,
+    segments: Vec<Arc<str>>,
     evidence: impl IntoIterator<Item = StableId>,
 ) {
     if segments.len() > MAX_PATH_SEGMENTS {
@@ -1187,12 +1256,6 @@ pub fn analyze_chunk_callees_with_mutation_budget(
     budget: usize,
 ) -> ChunkCalleeAnalysis {
     let summary = crate::capture_mutation::CaptureMutationSummary::build(chunk, budget);
-    if summary.exhausted {
-        let mut prototypes = Vec::new();
-        fail_closed_callees(&chunk.dialect, &chunk.main_proto, &mut prototypes);
-        return ChunkCalleeAnalysis { prototypes };
-    }
-
     let mut prototypes = Vec::new();
     analyze_proto_tree(
         &chunk.dialect,
@@ -1200,33 +1263,47 @@ pub fn analyze_chunk_callees_with_mutation_budget(
         &CaptureEnvironment::new(),
         &summary,
         &mut prototypes,
+        None,
     );
     ChunkCalleeAnalysis { prototypes }
+}
+
+/// The global names one chunk loads and stores, found while its callees are analyzed.
+#[derive(Default)]
+pub(crate) struct GlobalFacts {
+    pub(crate) stores: Vec<GlobalStoreFact>,
+    /// The name each `GETGLOBAL` loads.
+    pub(crate) lookups: BTreeMap<StableId, Arc<[u8]>>,
+}
+
+/// [`analyze_chunk_callees`], with the global facts that call relations need as well.
+pub(crate) fn analyze_chunk_callees_and_globals(
+    chunk: &luad_core::model::Chunk,
+) -> (ChunkCalleeAnalysis, GlobalFacts) {
+    let summary = crate::capture_mutation::CaptureMutationSummary::build(
+        chunk,
+        DEFAULT_CAPTURE_MUTATION_BUDGET,
+    );
+    let mut prototypes = Vec::new();
+    let mut globals = GlobalFacts::default();
+    analyze_proto_tree(
+        &chunk.dialect,
+        &chunk.main_proto,
+        &CaptureEnvironment::new(),
+        &summary,
+        &mut prototypes,
+        Some(&mut globals),
+    );
+    globals
+        .stores
+        .sort_by(|left, right| left.store_id.cmp(&right.store_id));
+    (ChunkCalleeAnalysis { prototypes }, globals)
 }
 
 /// Analyze every prototype in structural order with conservative closure captures.
 #[must_use]
 pub fn analyze_chunk_callees(chunk: &luad_core::model::Chunk) -> ChunkCalleeAnalysis {
     analyze_chunk_callees_with_mutation_budget(chunk, DEFAULT_CAPTURE_MUTATION_BUDGET)
-}
-
-fn fail_closed_callees(
-    dialect: &str,
-    proto: &luad_core::model::Prototype,
-    results: &mut Vec<CalleeAnalysis>,
-) {
-    let instructions = crate::lift_proto_for_dialect(dialect, proto);
-    results.push(CalleeAnalysis {
-        proto_id: proto.id.clone(),
-        calls: enumerate_with_reason(
-            &proto.path,
-            &instructions,
-            CalleeUnresolvedReason::AnalysisLimit,
-        ),
-    });
-    for child in &proto.protos {
-        fail_closed_callees(dialect, child, results);
-    }
 }
 
 /// Root initialization stores only; creating a closure does not execute its body.
@@ -1287,61 +1364,25 @@ pub(crate) fn analyze_root_global_stores(
     Ok(stores)
 }
 
-pub(crate) fn analyze_chunk_global_stores(chunk: &luad_core::model::Chunk) -> Vec<GlobalStoreFact> {
-    let summary = crate::capture_mutation::CaptureMutationSummary::build(
-        chunk,
-        DEFAULT_CAPTURE_MUTATION_BUDGET,
-    );
-    let mut stores = Vec::new();
-    collect_global_stores_tree(
-        &chunk.dialect,
-        &chunk.main_proto,
-        &CaptureEnvironment::new(),
-        &summary,
-        &mut stores,
-    );
-    stores.sort_by(|left, right| left.store_id.cmp(&right.store_id));
-    stores
-}
-
-pub(crate) fn analyze_chunk_global_lookups(
-    chunk: &luad_core::model::Chunk,
-) -> BTreeMap<StableId, Vec<u8>> {
-    fn collect(
-        dialect: &str,
-        proto: &luad_core::model::Prototype,
-        lookups: &mut BTreeMap<StableId, Vec<u8>>,
-    ) {
-        for instruction in crate::lift_proto_for_dialect(dialect, proto) {
-            if instruction.mnemonic == "GETGLOBAL" {
-                if let Some(name) = lua_string_operand(&instruction) {
-                    lookups.insert(instruction.id.clone(), name.raw_bytes.clone());
-                }
+fn collect_global_facts(
+    proto: &luad_core::model::Prototype,
+    instructions: &[SemanticInstruction],
+    cfg: &ControlFlowGraph,
+    dataflow: &DataflowResult,
+    captures: &CaptureEnvironment,
+    globals: &mut GlobalFacts,
+) {
+    for instruction in instructions {
+        if instruction.mnemonic == "GETGLOBAL" {
+            if let Some(name) = lua_string_operand(instruction) {
+                globals
+                    .lookups
+                    .insert(instruction.id.clone(), name.raw_bytes.clone());
             }
         }
-        for child in &proto.protos {
-            collect(dialect, child, lookups);
-        }
     }
-
-    let mut lookups = BTreeMap::new();
-    collect(&chunk.dialect, &chunk.main_proto, &mut lookups);
-    lookups
-}
-
-fn collect_global_stores_tree(
-    dialect: &str,
-    proto: &luad_core::model::Prototype,
-    captures: &CaptureEnvironment,
-    summary: &crate::capture_mutation::CaptureMutationSummary,
-    stores: &mut Vec<GlobalStoreFact>,
-) {
-    let instructions = crate::lift_proto_for_dialect(dialect, proto);
-    let cfg = ControlFlowGraph::build(proto, &instructions);
-    let dataflow = run_dataflow(proto.maxstacksize, &instructions, &cfg, captures);
-
     if dataflow.exhausted {
-        stores.extend(
+        globals.stores.extend(
             instructions
                 .iter()
                 .filter(|instruction| instruction.mnemonic == "SETGLOBAL")
@@ -1358,22 +1399,12 @@ fn collect_global_stores_tree(
     } else {
         collect_reachable_global_stores(
             proto,
-            &instructions,
-            &cfg,
+            instructions,
+            cfg,
             &dataflow.in_states,
             captures,
-            stores,
+            &mut globals.stores,
         );
-    }
-
-    let child_captures =
-        derive_child_captures(proto, &instructions, &cfg, &dataflow, captures, summary);
-    for (index, child) in proto.protos.iter().enumerate() {
-        let environment = child_captures
-            .get(&index)
-            .cloned()
-            .unwrap_or_else(|| unknown_capture_environment(child));
-        collect_global_stores_tree(dialect, child, &environment, summary, stores);
     }
 }
 
@@ -1418,10 +1449,11 @@ fn initialization_store_value(value: FlowValue, store: &SemanticInstruction) -> 
     // non-closure. A final opaque assignment must not prove export absence.
     if matches!(
         &value,
-        FlowValue::Known(KnownValue {
-            kind: ValueKind::LookupLabel { .. } | ValueKind::SymbolicPath { .. },
-            ..
-        })
+        FlowValue::Known(known)
+            if matches!(
+                known.kind,
+                ValueKind::LookupLabel { .. } | ValueKind::SymbolicPath { .. }
+            )
     ) {
         return GlobalStoreValue::Unknown {
             reason: CalleeUnresolvedReason::UnsupportedValue,
@@ -1431,8 +1463,8 @@ fn initialization_store_value(value: FlowValue, store: &SemanticInstruction) -> 
 }
 
 fn global_store_value(value: FlowValue, store: &SemanticInstruction) -> GlobalStoreValue {
-    match value {
-        FlowValue::Known(KnownValue {
+    match value.into_unshared() {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::Closure(prototype),
             mut evidence,
         }) => {
@@ -1442,14 +1474,14 @@ fn global_store_value(value: FlowValue, store: &SemanticInstruction) -> GlobalSt
                 evidence: evidence.into_iter().collect(),
             }
         }
-        FlowValue::Known(KnownValue { mut evidence, .. }) => {
+        UnsharedValue::Known(KnownValue { mut evidence, .. }) => {
             evidence.insert(store.id.clone());
             GlobalStoreValue::NonClosure {
                 evidence: evidence.into_iter().collect(),
             }
         }
-        FlowValue::Unknown(reason) => GlobalStoreValue::Unknown { reason },
-        FlowValue::Bottom => GlobalStoreValue::Unknown {
+        UnsharedValue::Unknown(reason) => GlobalStoreValue::Unknown { reason },
+        UnsharedValue::Bottom => GlobalStoreValue::Unknown {
             reason: CalleeUnresolvedReason::MissingDefinition,
         },
     }
@@ -1461,11 +1493,12 @@ fn analyze_proto_tree(
     captures: &CaptureEnvironment,
     summary: &crate::capture_mutation::CaptureMutationSummary,
     results: &mut Vec<CalleeAnalysis>,
+    mut globals: Option<&mut GlobalFacts>,
 ) {
     let instructions = crate::lift_proto_for_dialect(dialect, proto);
     let cfg = ControlFlowGraph::build(proto, &instructions);
     let dataflow = run_dataflow(proto.maxstacksize, &instructions, &cfg, captures);
-    let analysis = if dataflow.exhausted {
+    let analysis = if summary.exhausted || dataflow.exhausted {
         CalleeAnalysis {
             proto_id: proto.id.clone(),
             calls: enumerate_with_reason(
@@ -1488,6 +1521,9 @@ fn analyze_proto_tree(
         }
     };
     results.push(analysis);
+    if let Some(globals) = globals.as_deref_mut() {
+        collect_global_facts(proto, &instructions, &cfg, &dataflow, captures, globals);
+    }
 
     let child_captures =
         derive_child_captures(proto, &instructions, &cfg, &dataflow, captures, summary);
@@ -1496,7 +1532,14 @@ fn analyze_proto_tree(
             .get(&index)
             .cloned()
             .unwrap_or_else(|| unknown_capture_environment(child));
-        analyze_proto_tree(dialect, child, &environment, summary, results);
+        analyze_proto_tree(
+            dialect,
+            child,
+            &environment,
+            summary,
+            results,
+            globals.as_deref_mut(),
+        );
     }
 }
 
@@ -1512,17 +1555,31 @@ fn derive_child_captures(
         return BTreeMap::new();
     }
     let mut environments: BTreeMap<usize, CaptureEnvironment> = BTreeMap::new();
-    for closure in instructions
+    let later_writes = LaterWrites::new(instructions, cfg, is_closure_binding);
+    let mut cursor = StateCursor::new(
+        cfg,
+        &dataflow.in_states,
+        instructions,
+        parent_captures,
+        proto.maxstacksize as usize,
+    );
+    // Block and position of each closure, in program order.
+    let closures: BTreeMap<usize, (usize, usize)> = cfg
+        .blocks
         .iter()
-        .filter(|inst| inst.mnemonic == "CLOSURE")
-    {
-        let Some(block) = cfg
-            .blocks
-            .iter()
-            .find(|block| block.is_reachable && block.instruction_pcs.contains(&closure.pc))
-        else {
-            continue;
-        };
+        .filter(|block| block.is_reachable)
+        .flat_map(|block| {
+            let pcs = block.instruction_pcs.iter().enumerate();
+            pcs.map(|(position, &pc)| (pc, (block.index, position)))
+        })
+        .filter(|(pc, _)| {
+            instructions
+                .get(*pc)
+                .is_some_and(|instruction| instruction.mnemonic == "CLOSURE")
+        })
+        .collect();
+    for (pc, (block, position)) in closures {
+        let closure = &instructions[pc];
         let Some(child_index) = closure.operands.iter().find_map(|operand| match operand {
             TypedOperand::Prototype { index, .. } => Some(*index),
             _ => None,
@@ -1532,21 +1589,13 @@ fn derive_child_captures(
         let Some(child) = proto.protos.get(child_index) else {
             continue;
         };
-        let state = state_before_pc(
-            closure.pc,
-            block,
-            &dataflow.in_states[block.index],
-            instructions,
-            parent_captures,
-            proto.maxstacksize as usize,
-        );
+        let state = cursor.before(block, position);
         let closure_dest = register_operand(closure, 0);
         let derivation = CaptureDerivation {
             closure,
             closure_dest,
-            state: &state,
-            parent_instructions: instructions,
-            parent_cfg: cfg,
+            state,
+            later_writes: &later_writes,
             parent_captures,
         };
         let candidate = environments.entry(child_index).or_default();
@@ -1577,32 +1626,61 @@ fn derive_child_captures(
     environments
 }
 
-fn state_before_pc(
-    target_pc: usize,
-    block: &crate::BasicBlock,
-    incoming: &RegisterState,
-    instructions: &[SemanticInstruction],
-    captures: &CaptureEnvironment,
+/// Replays blocks up to chosen instructions, going on from the last one where it can.
+struct StateCursor<'a> {
+    cfg: &'a ControlFlowGraph,
+    in_states: &'a [RegisterState],
+    instructions: &'a [SemanticInstruction],
+    captures: &'a CaptureEnvironment,
     frame_size: usize,
-) -> RegisterState {
-    let mut state = incoming.clone();
-    for &pc in &block.instruction_pcs {
-        if pc >= target_pc {
-            break;
-        }
-        if let Some(inst) = instructions.get(pc) {
-            transfer(inst, &mut state, captures, frame_size);
+    block: usize,
+    /// How many instructions of `block` have been applied to `state`.
+    applied: usize,
+    state: RegisterState,
+}
+
+impl<'a> StateCursor<'a> {
+    fn new(
+        cfg: &'a ControlFlowGraph,
+        in_states: &'a [RegisterState],
+        instructions: &'a [SemanticInstruction],
+        captures: &'a CaptureEnvironment,
+        frame_size: usize,
+    ) -> Self {
+        Self {
+            cfg,
+            in_states,
+            instructions,
+            captures,
+            frame_size,
+            block: usize::MAX,
+            applied: 0,
+            state: RegisterState::default(),
         }
     }
-    state
+
+    /// The registers just before the instruction at `position` in `block`.
+    fn before(&mut self, block: usize, position: usize) -> &RegisterState {
+        if self.block != block || self.applied > position {
+            self.block = block;
+            self.applied = 0;
+            self.state = self.in_states[block].clone();
+        }
+        for &pc in &self.cfg.blocks[block].instruction_pcs[self.applied..position] {
+            if let Some(instruction) = self.instructions.get(pc) {
+                transfer(instruction, &mut self.state, self.captures, self.frame_size);
+            }
+        }
+        self.applied = position;
+        &self.state
+    }
 }
 
 struct CaptureDerivation<'a> {
     closure: &'a SemanticInstruction,
     closure_dest: Option<u8>,
     state: &'a RegisterState,
-    parent_instructions: &'a [SemanticInstruction],
-    parent_cfg: &'a ControlFlowGraph,
+    later_writes: &'a LaterWrites,
     parent_captures: &'a CaptureEnvironment,
 }
 
@@ -1622,12 +1700,9 @@ fn capture_from_descriptor(
         Some(EffectTarget::Register { index }) => {
             if Some(*index) == context.closure_dest
                 || summary.is_local_register_mutated(parent_path, *index)
-                || effect_may_be_written_after(
-                    context.parent_instructions,
-                    context.parent_cfg,
-                    context.closure.pc,
-                    &EffectTarget::Register { index: *index },
-                )
+                || context
+                    .later_writes
+                    .may_write_register(context.closure.pc, *index)
             {
                 CaptureValue::Unknown {
                     reason: CalleeUnresolvedReason::MutableCapture,
@@ -1638,15 +1713,9 @@ fn capture_from_descriptor(
         }
         Some(EffectTarget::Upvalue { index, .. }) => {
             if summary.is_upvalue_slot_mutated(parent_path, *index)
-                || effect_may_be_written_after(
-                    context.parent_instructions,
-                    context.parent_cfg,
-                    context.closure.pc,
-                    &EffectTarget::Upvalue {
-                        index: *index,
-                        name: None,
-                    },
-                )
+                || context
+                    .later_writes
+                    .may_write_upvalue(context.closure.pc, *index)
             {
                 CaptureValue::Unknown {
                     reason: CalleeUnresolvedReason::MutableCapture,
@@ -1671,8 +1740,8 @@ fn capture_from_descriptor(
 }
 
 fn capture_from_flow(value: FlowValue) -> CaptureValue {
-    match value {
-        FlowValue::Known(KnownValue {
+    match value.into_unshared() {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::LookupLabel { lookup_kind, key },
             evidence,
         }) => CaptureValue::LookupLabel {
@@ -1680,7 +1749,7 @@ fn capture_from_flow(value: FlowValue) -> CaptureValue {
             key,
             evidence: evidence.into_iter().collect(),
         },
-        FlowValue::Known(KnownValue {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::SymbolicPath { basis, segments },
             evidence,
         }) => CaptureValue::SymbolicPath {
@@ -1688,28 +1757,28 @@ fn capture_from_flow(value: FlowValue) -> CaptureValue {
             segments,
             evidence: evidence.into_iter().collect(),
         },
-        FlowValue::Known(KnownValue {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::LiteralString(value),
             evidence,
         }) => CaptureValue::LiteralString {
             value,
             evidence: evidence.into_iter().collect(),
         },
-        FlowValue::Known(KnownValue {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::Closure(prototype),
             evidence,
         }) => CaptureValue::Closure {
             prototype,
             evidence: evidence.into_iter().collect(),
         },
-        FlowValue::Known(KnownValue {
+        UnsharedValue::Known(KnownValue {
             kind: ValueKind::NonClosure,
             ..
         }) => CaptureValue::Unknown {
             reason: CalleeUnresolvedReason::UnsupportedValue,
         },
-        FlowValue::Unknown(reason) => CaptureValue::Unknown { reason },
-        FlowValue::Bottom => CaptureValue::Unknown {
+        UnsharedValue::Unknown(reason) => CaptureValue::Unknown { reason },
+        UnsharedValue::Bottom => CaptureValue::Unknown {
             reason: CalleeUnresolvedReason::MissingDefinition,
         },
     }
@@ -1814,80 +1883,6 @@ fn add_capture_evidence(value: &mut CaptureValue, id: &StableId) {
     }
 }
 
-fn effect_may_be_written_after(
-    instructions: &[SemanticInstruction],
-    cfg: &ControlFlowGraph,
-    origin_pc: usize,
-    target: &EffectTarget,
-) -> bool {
-    let Some(origin_block) = cfg
-        .blocks
-        .iter()
-        .find(|block| block.instruction_pcs.contains(&origin_pc))
-    else {
-        return true;
-    };
-    let reachable_blocks = reachable_blocks_after(cfg, origin_block.index);
-    instructions.iter().any(|inst| {
-        if is_closure_binding(inst)
-            || !(write_overlaps(&inst.writes, target)
-                || crate::call_frame::may_clobber(inst, target))
-        {
-            return false;
-        }
-        let Some(writer_block) = cfg
-            .blocks
-            .iter()
-            .find(|block| block.instruction_pcs.contains(&inst.pc))
-        else {
-            return true;
-        };
-        if writer_block.index == origin_block.index {
-            inst.pc > origin_pc || reachable_blocks.contains(&origin_block.index)
-        } else {
-            reachable_blocks.contains(&writer_block.index)
-        }
-    })
-}
-
-fn reachable_blocks_after(cfg: &ControlFlowGraph, origin: usize) -> BTreeSet<usize> {
-    let mut reached = BTreeSet::new();
-    let mut queue: VecDeque<_> = cfg.blocks[origin]
-        .successors
-        .iter()
-        .map(|edge| edge.to_block)
-        .collect();
-    while let Some(block) = queue.pop_front() {
-        if reached.insert(block) {
-            queue.extend(
-                cfg.blocks[block]
-                    .successors
-                    .iter()
-                    .map(|edge| edge.to_block),
-            );
-        }
-    }
-    reached
-}
-
-fn write_overlaps(writes: &[EffectTarget], target: &EffectTarget) -> bool {
-    writes.iter().any(|write| match (write, target) {
-        (EffectTarget::Register { index: written }, EffectTarget::Register { index }) => {
-            written == index
-        }
-        (EffectTarget::RegisterRange { start, end }, EffectTarget::Register { index }) => {
-            start <= index && index <= end
-        }
-        (EffectTarget::RegisterRangeToTop { start }, EffectTarget::Register { index }) => {
-            start <= index
-        }
-        (EffectTarget::Upvalue { index: written, .. }, EffectTarget::Upvalue { index, .. }) => {
-            written == index
-        }
-        _ => false,
-    })
-}
-
 fn unknown_capture_environment(proto: &luad_core::model::Prototype) -> CaptureEnvironment {
     (0..proto.upvalues.len())
         .map(|index| {
@@ -1908,14 +1903,14 @@ mod tests {
     #[test]
     fn path_basis_participates_in_equality() {
         let evidence = BTreeSet::new();
-        let global = FlowValue::Known(KnownValue {
+        let global = FlowValue::known(KnownValue {
             kind: ValueKind::SymbolicPath {
                 basis: SymbolicPathBasis::GlobalLabel,
                 segments: vec!["luci".into()],
             },
             evidence: evidence.clone(),
         });
-        let module = FlowValue::Known(KnownValue {
+        let module = FlowValue::known(KnownValue {
             kind: ValueKind::SymbolicPath {
                 basis: SymbolicPathBasis::ModuleLabel,
                 segments: vec!["luci".into()],
@@ -1931,13 +1926,13 @@ mod tests {
     #[test]
     fn equal_join_unions_evidence_deterministically() {
         let kind = ValueKind::LiteralString("x".into());
-        let left = FlowValue::Known(KnownValue {
+        let left = FlowValue::known(KnownValue {
             kind: kind.clone(),
             evidence: [StableId::instruction(ProtoPath::root(), 9)]
                 .into_iter()
                 .collect(),
         });
-        let right = FlowValue::Known(KnownValue {
+        let right = FlowValue::known(KnownValue {
             kind,
             evidence: [StableId::instruction(ProtoPath::root(), 2)]
                 .into_iter()
@@ -1947,7 +1942,7 @@ mod tests {
             panic!("equal values must survive the join")
         };
         assert_eq!(
-            joined.evidence.into_iter().collect::<Vec<_>>(),
+            joined.evidence.iter().cloned().collect::<Vec<_>>(),
             vec![
                 StableId::instruction(ProtoPath::root(), 2),
                 StableId::instruction(ProtoPath::root(), 9)
@@ -1973,7 +1968,7 @@ mod tests {
         let key = luad_core::model::ConstantValue::ShortString(
             luad_core::model::LuaString::from_bytes(b"execute"),
         );
-        let left = FlowValue::Known(KnownValue {
+        let left = FlowValue::known(KnownValue {
             kind: ValueKind::LookupLabel {
                 lookup_kind: CalleeLookupKind::Gettable,
                 key: key.clone(),
@@ -1982,7 +1977,7 @@ mod tests {
                 .into_iter()
                 .collect(),
         });
-        let right = FlowValue::Known(KnownValue {
+        let right = FlowValue::known(KnownValue {
             kind: ValueKind::LookupLabel {
                 lookup_kind: CalleeLookupKind::Gettable,
                 key,
@@ -1995,7 +1990,7 @@ mod tests {
             panic!("equal lookup labels must survive join");
         };
         assert_eq!(
-            joined.evidence.into_iter().collect::<Vec<_>>(),
+            joined.evidence.iter().cloned().collect::<Vec<_>>(),
             vec![
                 StableId::instruction(ProtoPath::root(), 2),
                 StableId::instruction(ProtoPath::root(), 4)

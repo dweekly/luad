@@ -5,6 +5,7 @@
 //! read beside the residue that might still reach the target.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use luad_core::envelope::InputIdentity;
 use luad_core::{ProtoPath, StableId};
@@ -29,7 +30,7 @@ pub enum CallerBasis {
     /// A resolved cross-chunk link under the requested convention.
     CrossChunkLink {
         convention: String,
-        label_segments: Vec<String>,
+        label_segments: Vec<Arc<str>>,
         evidence: Vec<StableId>,
         /// Assumptions the link rests on (`trusted-init`); omitted when none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

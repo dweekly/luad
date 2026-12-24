@@ -151,7 +151,7 @@ fn arguments(window: &CallArgumentWindow) -> impl Iterator<Item = &OriginExpress
 /// The dotted name an expression reads, such as `luci.sys.exec`.
 fn value_name(expression: &OriginExpression, calls: &Calls<'_>) -> Option<String> {
     match &expression.kind {
-        OriginExpressionKind::Global { name } => Some(name.display.clone()),
+        OriginExpressionKind::Global { name } => Some(name.display.to_string()),
         OriginExpressionKind::Field {
             base,
             key: OriginLiteral::String { value },
@@ -173,7 +173,7 @@ fn value_name(expression: &OriginExpression, calls: &Calls<'_>) -> Option<String
             else {
                 return None;
             };
-            (segments[..] == ["require"]).then(|| value.display.clone())
+            (segments.len() == 1 && *segments[0] == *"require").then(|| value.display.to_string())
         }
         _ => None,
     }

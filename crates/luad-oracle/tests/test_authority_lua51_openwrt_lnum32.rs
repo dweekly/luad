@@ -194,7 +194,7 @@ fn collect_production(proto: &Prototype, constants: &mut Vec<Atom>, code: &mut V
             ConstantValue::Integer { val, .. } => Atom::Integer((*val).try_into().unwrap()),
             ConstantValue::Float { val, .. } => Atom::Float(val.to_bits()),
             ConstantValue::ShortString(v) | ConstantValue::LongString(v) => {
-                Atom::String(v.raw_bytes.clone())
+                Atom::String(v.raw_bytes.to_vec())
             }
         });
     }
