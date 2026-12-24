@@ -15,23 +15,19 @@ is promoted to a supported tier and no interface carries a compatibility promise
   whether something failed. It used to be 0.
 - A small hostile file can no longer make `disasm`, `inspect` and `cfg` use gigabytes of
   memory by using one constant many times, nesting functions deeply, or splitting its code
-  into many tiny blocks. A 1 MB file that uses one large string 4,000 times peaked at 7.8 GB
-  in 0.5.0 `disasm` and now peaks at 11 MB. A 1 MB file of nested functions went from 2.8 GB
-  to 50 MB in `inspect -f json`. An 80 KB file of 20,000 blocks ran `cfg` out of memory at 4
-  GB and now peaks at 38 MB. Apart from the changes below, output is the same.
+  into many tiny blocks. A 1 MB file that uses one large string 4,000 times peaked at over
+  7 GB in 0.5.0 `disasm` and now peaks at about 10 MB. A 1 MB file of nested functions went
+  from over 2 GB to about 50 MB in `inspect -f json`. An 80 KB file of 20,000 blocks ran `cfg`
+  out of memory at 4 GB and now peaks at about 40 MB.
 - Still open: `callees`, `callgraph`, `origins`, `xrefs`, `callers`, `query` and `export` can
   need far more memory and time than the size of a Lua 5.1 file suggests. A 400 KB file of
   100,000 tiny blocks takes 2 GB in `callees` and 2.6 GB in `origins`; 0.5.0 ran past 8 GB.
   `export` takes 2 GB on a 96 KB file that stores and calls one global name 8,000 times.
   Keep a memory and time limit on files you don't trust.
-- `cfg` no longer shows a fallthrough edge after an instruction that always sends control
-  elsewhere: `FORPREP` and `LOADBOOL` with a nonzero C in Lua 5.1, and `TFORPREP` and
-  `LFALSESKIP` in Lua 5.4. The one edge left is an `UnconditionalJump` when it goes forward,
-  as it does in files from `luac`; a damaged file can make it go backward, which is still a
-  `LoopBack`. Dominators change to match. `origins`, `callers` and `export` drop values that
-  only the false edge allowed. In `explain -f json` these instructions have a new field,
-  `always_transfers: true`. The Rust lifters for Lua 5.2 and 5.3 treat `LOADBOOL` the same
-  way, but `cfg` and `explain` still refuse files of those versions.
+- `cfg` no longer shows a fallthrough edge after four instructions that never fall through:
+  `FORPREP` and `LOADBOOL` with a nonzero C in Lua 5.1, and `TFORPREP` and `LFALSESKIP` in
+  Lua 5.4. `explain -f json` marks them with a new field, `always_transfers: true`. On Lua
+  5.1, `origins` no longer lists argument values that only such an edge allowed.
 - Still wrong on Lua 5.4, as in 0.5.0: `cfg` and `explain` give the target of `FORPREP` one
   instruction too early, and `disasm` gives the target of `TFORPREP` one too late.
 - `explain` and `query` on Lua 5.4 `LOADK` show the constant as Lua text, cut to 64 bytes,
