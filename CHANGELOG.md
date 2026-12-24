@@ -7,15 +7,20 @@ is promoted to a supported tier and no interface carries a compatibility promise
 
 - Small hostile files no longer make luad use gigabytes of memory in any way we know of. The
   causes were one constant used many times, deep nesting, many tiny blocks, long chains of
-  copies and calls with hundreds of arguments. A 1 MB file that uses one large string 4,000
-  times peaked at 7.8 GB in 0.5.0 `disasm` and now peaks at 11 MB. A 1 MB file of nested
-  functions went from 2.8 GB to 50 MB in `inspect -f json`. An 80 KB file of 20,000 blocks
-  ran `cfg` out of memory at 4 GB and now peaks at 38 MB.
-- `origins` is about six times faster on ordinary files: 31 ms instead of 190 ms on LuCI's
-  15 KB `luci.util`. Tables passed to many calls in one block no longer take quadratic time.
+  copies, calls with hundreds of arguments, and many calls to a name with many stores. A 1 MB
+  file that uses one large string 4,000 times peaked at 7.8 GB in 0.5.0 `disasm` and now
+  peaks at 11 MB. A 1 MB file of nested functions went from 2.8 GB to 50 MB in
+  `inspect -f json`. An 80 KB file of 20,000 blocks ran `cfg` out of memory at 4 GB and now
+  peaks at 38 MB.
+- Lua 5.1 analysis is 5 to 14 times faster on LuCI's 15 KB `luci.util`: `export` takes 28 ms
+  instead of 345 ms, and `origins` 16 ms instead of 170 ms. On our largest ordinary file
+  `export` went from 5.1 s to 0.17 s. Closures, tables passed to many calls and repeated
+  global stores no longer take quadratic time.
 - `callees` and `origins` report `analysis-limit` for a function whose register values would
   take too much memory, and `origins` for calls past two million argument nodes in one file.
-  The largest use among 3,203 ordinary files is 3.2% of a limit.
+  The largest use among 3,203 ordinary files is 3.2% of a limit. `callgraph` does the same
+  for calls to names with several stores, once 500,000 stores have been listed for one file.
+  Ordinary files list at most 44.
 - `explain` and `query` on Lua 5.4 and 5.5 `LOADK` show the constant as Lua text, cut to 64
   bytes, instead of an internal Rust dump of every byte.
 - `cfg` no longer shows a fallthrough edge after an instruction that always sends control

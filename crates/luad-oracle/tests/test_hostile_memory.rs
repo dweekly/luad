@@ -18,6 +18,7 @@ const OP_MOVE: u32 = 0;
 const OP_LOADK: u32 = 1;
 const OP_GETGLOBAL: u32 = 5;
 const OP_JMP: u32 = 22;
+const OP_SETGLOBAL: u32 = 7;
 const OP_CALL: u32 = 28;
 const OP_RETURN: u32 = 30;
 const OP_CLOSURE: u32 = 36;
@@ -142,6 +143,16 @@ fn long_copies() -> Vec<u8> {
 fn many_arguments() -> Vec<u8> {
     let code = with_return(vec![i_abc(OP_CALL, 0, 240, 1); 12_000]);
     chunk(function_with_registers(250, true, &code, &[], &[]))
+}
+
+/// 8,000 stores to one global name and 8,000 calls to it. Each call has 8,000 possible targets.
+fn one_name_stored_and_called() -> Vec<u8> {
+    let mut code = vec![i_abx(OP_SETGLOBAL, 0, 0); 8_000];
+    for _ in 0..8_000 {
+        code.extend([i_abx(OP_GETGLOBAL, 0, 0), i_abc(OP_CALL, 0, 1, 1)]);
+    }
+    let constants = [string_constant(b"f")];
+    chunk(function(true, &with_return(code), &constants, &[]))
 }
 
 fn run_limited(file: &Path, args: &[&str], limit_kib: u32) -> (Option<i32>, String) {
@@ -269,6 +280,22 @@ fn test_call_arguments_stop_at_a_budget() {
     assert_commands(
         "many-arguments.luac",
         &many_arguments(),
+        BUDGET_KIB,
+        0,
+        &commands,
+    );
+}
+
+#[test]
+fn test_stores_listed_per_call_stop_at_a_budget() {
+    let commands: [&[&str]; 3] = [
+        &["callgraph", "-f", "json"],
+        &["xrefs", "-f", "json", "--to-string", "f"],
+        &["export"],
+    ];
+    assert_commands(
+        "one-name.luac",
+        &one_name_stored_and_called(),
         BUDGET_KIB,
         0,
         &commands,
