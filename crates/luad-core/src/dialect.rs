@@ -14,7 +14,7 @@ use crate::reader::SafeReader;
 pub enum SelectionMode {
     /// Dialect / profile was automatically detected from bytecode header.
     Detected,
-    /// Several known profiles share the header, and only this one passed validation.
+    /// The header leaves the format open, and the rest of the file points to this one.
     Inferred,
     /// Dialect / profile was explicitly selected via CLI option or API.
     Explicit,

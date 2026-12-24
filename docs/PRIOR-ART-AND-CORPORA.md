@@ -257,7 +257,7 @@ to remain deficient. Source availability is not proof of a tested decompiler han
 | Project | What it is | Ships `.luac`? | Verdict for `luad` |
 |---|---|---|---|
 | [bartholomort/lua-obfuscator-corpus](https://huggingface.co/datasets/bartholomort/lua-obfuscator-corpus) (Hugging Face; there is no GitHub repository of that name) | 26,357 obfuscated Lua/Luau **source** files across 16 obfuscator families with per-version and per-preset labels, plus 1,244 unobfuscated baselines. CC BY-SA 4.0, gated, "research purposes only". | No. Extension census of the full file manifest: 26,275 `.lua`, 82 `.luau`, zero `.luac`. | **Influence, do not vendor.** Useful as a compile-then-analyze benchmark for CFG and dominator behaviour under control-flow flattening, with a monotonic preset-difficulty axis (Weak/Medium/Strong, Minimal/Default/Maximum). The share-alike license and the unclear copyright of "decompiled Roblox scripts" keep it out of this tree. Regenerate labeled samples instead with [Prometheus](https://github.com/prometheus-lua/Prometheus) over this repository's own MIT sources. |
-| [EdgeTX/edgetx-sdcard](https://github.com/EdgeTX/edgetx-sdcard) | SD-card contents for EdgeTX radio firmware: 379 `.lua` scripts, no repository-level license (spot-checked files carry "Copyright (C) EdgeTX, License GPLv2" headers; others carry none). | No `.luac` in the repository. The **radio** compiles these scripts to `.luac` on the SD card, and upstream EdgeTX ships a host compiler for the same dialect (section 4). | **Candidate corpus and profile.** The dated matrix below records the earlier reader experiment; current `luad` refuses unsupported numeric layouts and has no EdgeTX profile. Recheck the exact compiler/layout before choosing work. |
+| [EdgeTX/edgetx-sdcard](https://github.com/EdgeTX/edgetx-sdcard) | SD-card contents for EdgeTX radio firmware: 379 `.lua` scripts, no repository-level license (spot-checked files carry "Copyright (C) EdgeTX, License GPLv2" headers; others carry none). | No `.luac` in the repository. The **radio** compiles these scripts to `.luac` on the SD card, and upstream EdgeTX ships a host compiler for the same dialect (section 4). | **Candidate corpus and profile.** The dated matrix below records the earlier reader experiment. `luad` now reads what the radio writes; [the machine interface](MACHINE-INTERFACE.md) says which desktop-compiled files it can't. |
 
 ## 2. Prior art the PRD table does not cover
 
@@ -480,7 +480,7 @@ moonscript, argparse.
 |---|---|---|---|---|
 | **EdgeTX ≥ 2.11** ([edgetx](https://github.com/EdgeTX/edgetx), GPLv2) | Lua 5.3.6 (NodeMCU-derived tree), `LUA_32BITS` unconditional in `radio/src/thirdparty/Lua/src/luaconf.h`: `lua_Integer` = int32, `lua_Number` = float32; `ldump.c` writes `sizeof(int)` into the `size_t` header slot ("for radio compatability"); debug info stripped unless the load mode contains `d` | **Verified by build and run** (section 5). On-radio `luaU_dump` in `radio/src/lua/interface.cpp`; `LUA_COMPILER` defaults ON | `cmake -S radio/src/thirdparty/Lua -B build-luac && cmake --build build-luac` yields `edgetx-luac`; a WASM build script exists | 4-byte `lua_Number` in 5.3; header slot that does not describe the body; a header-versus-body width inconsistency for long strings |
 | **EdgeTX ≤ 2.10.6** | Lua 5.2.2, stock header with endianness byte and integral flag; `size_t` = 4 and `lua_Number` = 8 on the ARM target | Verified from source (same compiler path; stock 5.2 `ldump`); not built here | Same repository at tag `v2.10.6` | Still deployed; a `(5.2, LE, 4,4,4,8, integral 0)` tuple a desktop `luac5.2` never emits |
-| **OpenTX** ([opentx](https://github.com/opentx/opentx), GPLv2) | Lua 5.2.2, `LUA_NUMBER double`, `LUA_INTEGER int`, unpatched `ldump`/`lundump` | Verified from source; not built here | Build from source | Same tuple as the row above, from the predecessor firmware |
+| **OpenTX** ([opentx](https://github.com/opentx/opentx), GPLv2) | Lua 5.2.2, `LUA_NUMBER double`, `LUA_INTEGER int`, stock `ldump`; `lua.h` inserts two types, so number constants carry tag 5 and strings tag 6 | **Verified by build and run** at `794b55ea`: its `luac` lists all 35 published chunks collected, and `luad` reads the same content | Build from source | Same tuple as the row above, from the predecessor firmware |
 | **NodeMCU** ([nodemcu-firmware](https://github.com/nodemcu/nodemcu-firmware), MIT) | Lua 5.1 with optional `LUA_NUMBER_INTEGRAL`; Lua 5.3 branch with `LUA_32BITS`; `app/lua/ldump.c` has `luaU_dump_crosscompile` with a `DumpTargetInfo{little_endian, sizeof_int, sizeof_strsize_t, sizeof_lua_Number, lua_Number_integral, is_arm_fpa}` | Verified from source; not built here | Build `luac.cross` | **A retargetable dumper under MIT.** It emits the stock integral-number layout that this repository's pinned compilers cannot, plus byte-swapped and ARM-FPA mixed-endian doubles. LFS images (`luac.cross -f`/`-a`) are a multi-prototype flash container, not a chunk. |
 | **Playdate** (Panic) | Lua 5.4.3 with `LUA_32BITS`, three appended opcodes (`OP_LOADFALSE`, `OP_LFALSESKIP`, `OP_LOADTRUE`), non-standard version byte in SDKs before 1.8.0, per [playdate-reverse-engineering](https://github.com/cranksters/playdate-reverse-engineering/blob/main/formats/luac.md) | Unverified here (documented by a third party) | Free Playdate SDK `pdc`; `.pdz` container documented in the same repository | 32-bit Lua 5.4 with a non-standard opcode table and version byte |
 | **TP-Link Archer AX1800 V5.6** | Lua 5.1 + OpenWrt patches + reordered opcode enum, `BinOpr`, `UnOpr` ([write-up](https://jhalon.github.io/side-channel/tplink-opcode-shuffle/)) | Unverified here (documented by a third party) | Vendor GPL drop at `static.tp-link.com/upload/gpl-code/2025/202510/20251021/GPL_AX1800v5.tar.gz` | A differently shuffled sibling of the private corpus, obtainable under GPL |
@@ -703,14 +703,8 @@ the glue sizes.
 
 Stated as present constraints on the tool, each traceable to a source above.
 
-- Lua 5.4 is the model: a header declaring a 4-byte `lua_Number` is refused with a
-  diagnostic that names the field and the width. Lua 5.2 ignores the declared
-  `lua_Number` width and Lua 5.3 ignores the declared `size_t` width, each reporting
-  the stock width and a valid verdict with no diagnostic. Lua 5.3 and 5.5 accept 4-byte
-  `lua_Integer` and `lua_Number` widths at the header and then fail inside the body.
-  Every dialect must either honour a declared width end to end (`LUAC_NUM` checked as
-  an f32, `0x43b94000`, and float constants decoded at 4 bytes) or refuse it the way
-  5.4 does.
+- Lua 5.2, 5.4 and 5.5 refuse a header that declares a 4-byte `lua_Number`, with a
+  diagnostic that names the field and the width. Lua 5.1 and 5.3 are read with 4-byte floats.
 - A body parse failure caused by a layout mismatch is reported at offset 0 with the
   first downstream symptom. The diagnostic should name the header field that the body
   contradicts and the offset at which the contradiction was observed, as unluac-rs
@@ -754,11 +748,11 @@ publish a compact valid/hostile corpus, and fix silent declared-layout substitut
 every exposed parser. Document a compatible decompiler handoff and share useful public
 reproducers upstream.
 
-EdgeTX 5.3 32-bit, stock 5.4.9, NodeMCU authority expansion, opcode/type maps, a general
+Stock 5.4.9, NodeMCU authority expansion, opcode/type maps, a general
 layout re-emitter, chunk mutation frameworks, Prometheus stress matrices, an all-version
 dataset, and editor/platform integrations are post-1.0 candidates. A concrete researcher
-workflow and a bounded evidence need must justify each. Correct EdgeTX interpretation
-and evidence-based consistency diagnostics remain candidate requirements; improvements
+workflow and a bounded evidence need must justify each. Evidence-based
+consistency diagnostics remain a candidate requirement; improvements
 in other tools are welcome and cannot invalidate acceptance.
 
 ## 8. Out of scope

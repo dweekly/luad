@@ -238,6 +238,7 @@ fn is_resource_limit_code(code: &str) -> bool {
             | "CORE-LIMIT-002"
             | "CORE-LIMIT-003"
             | "CORE-LIMIT-004"
+            | "CORE-LIMIT-005"
             | "CORE-OVERFLOW-001"
             | "CORE-DEPTH-001"
             | "CORE-COUNT-001"
@@ -601,7 +602,10 @@ fn parse_chunk_detailed(
                 }
             }
             if let Some(interp) = &mut chunk.interpretation {
-                interp.selection_mode = selection_mode;
+                // Naming the dialect doesn't settle a layout that the decoder had to infer.
+                if interp.selection_mode != SelectionMode::Inferred {
+                    interp.selection_mode = selection_mode;
+                }
                 if script_line > 0 {
                     interp.detection_evidence.push_str(&format!(
                         "; skipped a {script_line}-byte leading script line"
@@ -805,6 +809,22 @@ fn report_unavailable_disassembly(chunk: &Chunk) -> ExitCode {
     ExitCode::UnsupportedFormat
 }
 
+/// Refuse a command that would hold the effects of every instruction of a function, when
+/// repeated closures make that take gigabytes.
+fn refuse_repeated_captures(chunk: &Chunk, command: &str) -> Option<ExitCode> {
+    let diagnostic = chunk
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "CORE-LIMIT-005")?;
+    eprintln!(
+        "{}[{}]: {}; {command} is unavailable",
+        "error".red(),
+        diagnostic.code,
+        diagnostic.message
+    );
+    Some(ExitCode::LimitExceeded)
+}
+
 fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<ExitCode> {
     let bytes = match read_input_bytes(&args.file) {
         Ok(b) => b,
@@ -816,6 +836,12 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
             Ok(c) => c,
             Err(code) => return Ok(code),
         };
+
+    if args.effects {
+        if let Some(code) = refuse_repeated_captures(&chunk, "disasm --effects") {
+            return Ok(code);
+        }
+    }
 
     let target_proto = if let Some(path_str) = &args.proto {
         let path: StableId = match path_str.parse() {
@@ -1289,6 +1315,9 @@ fn handle_explain(args: ExplainArgs, writer: &mut impl io::Write) -> io::Result<
         }
     };
 
+    if let Some(code) = refuse_repeated_captures(&chunk, "explain") {
+        return Ok(code);
+    }
     if !has_structured_disassembly(&chunk.dialect) {
         return Ok(report_unavailable_disassembly(&chunk));
     }
@@ -2944,6 +2973,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
     let mut failed_count = 0;
     let mut other_numbering: Option<(usize, String)> = None;
     let mut inferred: BTreeMap<String, usize> = BTreeMap::new();
+    let mut inferred_opentx = 0usize;
     let (mut lnum32_fit, mut lnum32_unfit, mut lnum32_undecided) = (0_usize, 0_usize, 0_usize);
     let mut total_instructions = 0;
 
@@ -3112,7 +3142,11 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
         )?;
 
         if interp.selection_mode == SelectionMode::Inferred {
-            *inferred.entry(chunk.dialect.clone()).or_default() += 1;
+            if chunk.dialect == "lua5.2" {
+                inferred_opentx += 1;
+            } else {
+                *inferred.entry(chunk.dialect.clone()).or_default() += 1;
+            }
         }
         // Under --dialect, a failure says nothing about the numberings that weren't tried.
         if args.dialect.is_none() && chunk.dialect.starts_with("lua5.1-lnum32") {
@@ -3466,6 +3500,12 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
     for (profile, count) in inferred {
         eprintln!(
             "{}: {count} files read as '{profile}', the only known profile with their header that fits",
+            "note".cyan().bold()
+        );
+    }
+    if inferred_opentx > 0 {
+        eprintln!(
+            "{}: {inferred_opentx} files read with OpenTX's constant type numbers, which their header does not show",
             "note".cyan().bold()
         );
     }
