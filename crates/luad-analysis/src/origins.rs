@@ -32,7 +32,7 @@ const MAX_TABLE_LOOKBACK_STEPS: usize = 20_000_000;
 const MAX_ARGUMENT_NODES: usize = 2_000_000;
 
 /// Most arguments of one chunk listed as `analysis-limit` after [`MAX_ARGUMENT_NODES`], so that
-/// a call keeps its known number of arguments. Calls past this report an open window.
+/// a call still lists its arguments. Calls past this report only how many there are.
 const MAX_ARGUMENT_PLACEHOLDERS: usize = 500_000;
 /// How many times a block's outgoing state may change before its still-moving slots are
 /// widened to `Unknown`.
@@ -45,6 +45,9 @@ const MAX_ARGUMENT_PLACEHOLDERS: usize = 500_000;
 /// iteration instead, so a prototype containing a loop still resolves the expressions that
 /// do converge.
 const MAX_BLOCK_REVISITS: usize = 8;
+
+/// How many entries of a list each `SETLIST` but the last stores, `LFIELDS_PER_FLUSH` in Lua.
+const LIST_BATCH: usize = 50;
 
 /// A lossless literal suitable for structural equality in an origin graph.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
@@ -265,7 +268,22 @@ pub enum CallArgumentWindow {
         /// the reason discards, and for a call whose first argument is the interesting one
         /// that is the entire fact a reader wanted.
         arguments: Vec<FixedArgumentOrigin>,
+        /// How many arguments the instruction passes, when it fixes the number but a limit
+        /// kept them from being listed. Absent when the number itself is not known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        argument_count: Option<usize>,
     },
+}
+
+impl CallArgumentWindow {
+    /// How many arguments the call passes, or `None` when the bytecode does not fix it.
+    #[must_use]
+    pub fn argument_count(&self) -> Option<usize> {
+        match self {
+            Self::Fixed { arguments } => Some(arguments.len()),
+            Self::Open { argument_count, .. } => *argument_count,
+        }
+    }
 }
 
 /// Auditable origins for one physical `CALL` or `TAILCALL` instruction.
@@ -337,8 +355,8 @@ pub struct ChunkOriginAnalysis {
 }
 
 impl ChunkOriginAnalysis {
-    /// Says that parameter field accesses are missing, if a limit left any function without
-    /// them. Unlike a call, an access that is not listed leaves nothing to carry the reason.
+    /// Says that parameter field accesses may be missing, if a limit ended the search for them
+    /// in any function. Unlike a call, an access that is not listed leaves nothing to carry the reason.
     #[must_use]
     pub fn limit_diagnostic(&self) -> Option<Diagnostic> {
         let mut incomplete = self
@@ -352,7 +370,7 @@ impl ChunkOriginAnalysis {
             DiagnosticCategory::Analysis,
             first.proto_id.clone(),
             format!(
-                "Some parameter field accesses are missing: {count} function(s) reached an analysis limit"
+                "Parameter field accesses may be missing: {count} function(s) reached an analysis limit"
             ),
         ))
     }
@@ -1543,6 +1561,16 @@ fn transfer_concat(
     set_register(state, *destination, FlowValue::origin(result));
 }
 
+/// Whether a table's last entry stands for any number of values.
+fn is_open_tail(entry: &OriginExpression) -> bool {
+    matches!(
+        entry.kind,
+        OriginExpressionKind::Unknown {
+            reason: OriginUnknownReason::OpenResultWindow | OriginUnknownReason::OpenArgumentWindow,
+        }
+    )
+}
+
 fn transfer_setlist(
     instruction: &SemanticInstruction,
     before: &RegisterState,
@@ -1567,8 +1595,16 @@ fn transfer_setlist(
     invalidate_written_table(state, before, instruction, environment);
     let table = origin_from_flow(get_register(before, base));
     let mut table_evidence = table.evidence.clone();
+    let batch = counts.get(1).map_or(0, |(batch, _)| *batch);
     let mut entries = match table.kind {
-        OriginExpressionKind::Table { entries } => entries,
+        // Each write says which positions it fills. Any but the next ones would replace
+        // entries, leave a gap or, after an open list, start at an unknown place.
+        OriginExpressionKind::Table { entries }
+            if batch.checked_sub(1).map(|filled| filled * LIST_BATCH) == Some(entries.len())
+                && !entries.last().is_some_and(is_open_tail) =>
+        {
+            entries
+        }
         _ => {
             set_register(
                 state,
@@ -1998,9 +2034,7 @@ impl NestedTables {
         instruction: &SemanticInstruction,
         value: Option<&OriginExpression>,
     ) {
-        if self.fields.remove(key).is_some() {
-            self.sources.retain(|_, field| field != key);
-        }
+        self.forget(key);
         let Some(TypedOperand::Register { index: source }) = instruction.operands.get(2) else {
             return;
         };
@@ -2024,6 +2058,18 @@ impl NestedTables {
                 shared_at: is_shared.then_some(instruction.pc),
             },
         );
+    }
+
+    fn forget(&mut self, key: &OriginLiteral) {
+        if self.fields.remove(key).is_some() {
+            self.sources.retain(|_, field| field != key);
+        }
+    }
+
+    /// Record that `instruction` stored tables somewhere other than in a known field.
+    fn store_elsewhere(&mut self, instruction: &SemanticInstruction) {
+        self.unshared
+            .retain(|&register| !reads_register(instruction, register));
     }
 
     /// Account for the registers `instruction` replaces. A table built in a register that a
@@ -2228,9 +2274,14 @@ fn reconstruct_table_literal(
                                     Some(value) => Some(origin_from_flow(value.clone())),
                                     None => expression_operand(inst, 2, &[]),
                                 };
-                                if fields.remove(&key).is_some() {
-                                    incomplete = true;
-                                }
+                                fields.retain(|field, _| {
+                                    let is_replaced = is_same_key(field, &key);
+                                    if is_replaced {
+                                        nested.forget(field);
+                                        incomplete = true;
+                                    }
+                                    !is_replaced
+                                });
                                 nested.store(&key, inst, stored.as_ref());
                                 if let Some(val_expr) = stored {
                                     if fields.len() >= MAX_TABLE_FIELDS {
@@ -2252,11 +2303,13 @@ fn reconstruct_table_literal(
                                 }
                             } else {
                                 incomplete = true;
+                                nested.store_elsewhere(inst);
                             }
                         }
                         _ => {
                             incomplete = true;
                             last_unknown_key_pc = Some(pc);
+                            nested.store_elsewhere(inst);
                         }
                     }
                 } else {
@@ -2678,31 +2731,38 @@ fn call_fact(
         })
     };
     // Every argument or none: a shorter list would read as a call with fewer arguments.
-    let over_budget = CallArgumentWindow::Open {
+    let over_budget = |argument_count| CallArgumentWindow::Open {
         reason: OriginUnknownReason::AnalysisLimit,
         arguments: Vec::new(),
+        argument_count,
     };
     let argument_window = match argument_count {
         Some((_, true)) => determinable_prefix_length(state, base, frame_size)
             .map(fixed_argument)
             .collect::<Option<Vec<_>>>()
-            .map_or(over_budget, |arguments| CallArgumentWindow::Open {
-                reason: context
-                    .err()
-                    .unwrap_or(OriginUnknownReason::OpenArgumentWindow),
-                arguments,
-            }),
+            .map_or_else(
+                || over_budget(None),
+                |arguments| CallArgumentWindow::Open {
+                    reason: context
+                        .err()
+                        .unwrap_or(OriginUnknownReason::OpenArgumentWindow),
+                    arguments,
+                    argument_count: None,
+                },
+            ),
         Some((count, false)) => (0..count.saturating_sub(1))
             .map(fixed_argument)
             .collect::<Option<Vec<_>>>()
-            .map_or(over_budget, |arguments| CallArgumentWindow::Fixed {
-                arguments,
-            }),
+            .map_or_else(
+                || over_budget(Some(count.saturating_sub(1))),
+                |arguments| CallArgumentWindow::Fixed { arguments },
+            ),
         None => CallArgumentWindow::Open {
             reason: context
                 .err()
                 .unwrap_or(OriginUnknownReason::UnsupportedInstruction),
             arguments: Vec::new(),
+            argument_count: None,
         },
     };
     CallOriginFact {
@@ -3042,6 +3102,19 @@ fn origin_literal(value: &ConstantValue) -> Option<OriginLiteral> {
             })
         }
     }
+}
+
+/// Whether Lua uses one table slot for both keys. Numbers compare by value, so `0` and `-0`
+/// are one key, and so is a whole number stored as an integer or as a float.
+fn is_same_key(left: &OriginLiteral, right: &OriginLiteral) -> bool {
+    let number = |key: &OriginLiteral| match key {
+        // Integers too large for a float to hold can only look equal, never different.
+        #[allow(clippy::cast_precision_loss)]
+        OriginLiteral::Integer { value, .. } => Some(*value as f64),
+        OriginLiteral::Float { raw_hex, .. } => float_from_raw_hex(raw_hex),
+        _ => None,
+    };
+    left == right || number(left).is_some_and(|left| number(right) == Some(left))
 }
 
 fn string_literal(value: &ConstantValue) -> Option<LuaString> {

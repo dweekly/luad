@@ -125,11 +125,12 @@ the same instructions.
 Other tools aim at TP-Link's files too:
 
 - [tp-link-lua-decompile](https://github.com/boyatoid/tp-link-lua-decompile) converts them for
-  unluac, as `luad convert` does. We read its code at `091c800` and didn't run it. It
-  includes an opcode order for the Archer AX21, the same one luad uses for Archer files, and
-  can work out an order it hasn't seen by comparing a library in the firmware with its public
-  source. luad can't do that. It recognizes the orders built into it without being told which
-  to use, and compares each copy with the original.
+  unluac, as `luad convert` does. We ran version `091c800` with the opcode order it includes.
+  Both tools converted all 757 Archer files, and with `--size-t 4` luad's copies are the same
+  byte for byte. It left the 54 Orbi files unconverted, because each has an extra first line.
+  It can also work out an opcode order it hasn't seen, by
+  comparing a library in the firmware with its public source, and luad can't. luad works out
+  the format of each file itself, and by default its copies load in an ordinary 64-bit Lua.
 - Rizin's disassembler has a `tp-link-5.1` option.
 
 People already do this conversion by hand. Published accounts, read on 2026-12-24 and not

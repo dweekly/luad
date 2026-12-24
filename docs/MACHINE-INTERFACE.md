@@ -497,7 +497,7 @@ must be a view of the same capture facts rather than a second analysis implement
 
 ### `convert`
 
-`luad convert FILE -o OUT [--size-t 4|8]` writes a Lua 5.1 chunk in the layout an unmodified
+`luad convert FILE -o COPY [--size-t 4|8]` writes a Lua 5.1 chunk in the layout an unmodified
 little-endian `luac` uses: 8-byte floating-point numbers, standard opcode numbers and, by
 default, an 8-byte `size_t`. `--size-t 4` suits a 32-bit `luac`. The input can be any Lua 5.1
 profile luad reads, within the limits below.
@@ -516,11 +516,22 @@ arithmetic. It also exits 4 when Lua 5.1.5 would refuse to load the copy, which 
 a file that `validate` passes: Lua's loader has rules about code that never runs. An existing
 output file is never overwritten: that exits 3. Other failures use the exit codes of every
 command that reads a chunk, such as 1 for an invalid chunk and 5 for a resource limit.
-`COPY` doesn't exist after any of these. Two cases can leave it behind. If the copy was made
-and only the message on stdout couldn't be written, the exit code is 3 and the complete copy
-stays. If luad is killed while it writes, `COPY` can be incomplete; delete it before trying
-again, because luad won't overwrite it. A script can tell by the exit code. There is no JSON
+None of these creates `COPY`, with three exceptions. If the copy was made and only the message
+on stdout couldn't be written, the complete copy stays, and the exit code is 3, or 0 for a
+closed pipe. If luad is killed while it writes, `COPY` can be incomplete. The same goes for a
+failed write, exit code 3, if luad can't delete what it wrote. Delete an incomplete `COPY`
+before trying again, because luad won't overwrite it. The copy gets your default file
+permissions, not those of `FILE`. There is no JSON
 output.
+
+`luad convert FOLDER -o COPIES` does the same for every compiled Lua 5.1 file below `FOLDER`
+and writes each copy to the same place below `COPIES`, which must not exist yet. Files are
+found as `calls` finds them: by how they start, whatever their name, without following links
+inside the folder. Each file's format is worked out separately unless `--dialect` names one.
+A file that can't be converted is reported on stderr, the others are still written, and the
+exit code is that of the first failure. `COPIES` then stays, with the copies that were made.
+A folder without compiled Lua exits 1 and creates nothing. Nothing else should change either
+folder while luad runs: it doesn't guard against files or links swapped in meanwhile.
 
 ### `callees`
 
@@ -556,6 +567,15 @@ closure identities. `unique-global-store` relations join a literal global lookup
 closure-valued store in the analyzed chunk using the register value present at that
 store instruction. Multiple stores, non-closure values, conflicts, mutable captures,
 open windows, unsupported boundaries, and limits remain explicit.
+
+Relations through global stores share a budget for the evidence they copy from those stores.
+A relation past the budget keeps its result and is marked `evidence_incomplete: true`; it cites
+the one store without the instructions behind the stored value, or none of several stores.
+
+`xrefs`, `call.target` and `callee` queries, and the `xref` export family list only calls whose
+target is known. If an analysis limit left the target of any call unknown, they carry an
+`ANA-LIMIT-004` diagnostic, set `is_truncated: true` where the format has it, and exit 5. A
+lookup that calls cannot answer, such as `xrefs --to-string`, is not affected.
 
 Resolved records also appear as `calls` xrefs from the call instruction to the child
 prototype. JSON uses the `callgraph` schema. JSONL and recursive export use
@@ -730,13 +750,14 @@ they belong to the `origin` fact family.
 A limit can stop the analysis of a function before its accesses are found. The prototype then
 has `parameter_fields_incomplete: true`, and the output carries one `ANA-LIMIT-003` diagnostic
 that says how many functions are affected. `origins` and `export` exit 5, and the `origins`
-summary record and the `export` `file_end` record have `is_truncated: true`. The flag is
-absent when the list is complete, and a function that cannot access a field of a parameter
-never sets it.
+summary record and the `export` `file_end` record have `is_truncated: true`. The flag means
+that accesses may be missing: it is set for a function that has a parameter and reads or writes
+any table by a constant key, even if that table did not come from the parameter.
 
-One file also has a budget for the arguments it reports. A call past that budget keeps its
-number of arguments, each `unknown` with the reason `analysis-limit`. Past another 500,000
-such arguments the `argument_window` is `open` with the same reason.
+One file also has a budget for the arguments it reports. A call past that budget still lists
+its arguments, each `unknown` with the reason `analysis-limit`. Past another 500,000 such
+arguments the `argument_window` is `open` with the same reason and no list, and
+`argument_count` gives the number of arguments. `origin.argument.index` queries use that number.
 
 A conditional register write is resolved per edge rather than per instruction. `TESTSET` is
 the only Lua 5.1 instruction whose sole effect is a write that one outgoing edge skips, and

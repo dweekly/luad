@@ -133,6 +133,7 @@ luad explain chunk.luac 'proto:0:pc:3'      # explain one field or instruction
 luad export firmware/*.lua --format jsonl   # deterministic batch export
 luad calls rootfs/ --to os.execute          # every call to a function, with its arguments
 luad convert chunk.luac -o copy.luac        # a copy that decompilers can read
+luad convert rootfs/ -o copies/             # the same for every compiled file in a folder
 luad diagnostics L51-REG-SPAN-001           # look up a diagnostic code
 ```
 
@@ -170,7 +171,8 @@ We tried 757 Lua files from four TP-Link Archer models and 54 from two Netgear O
 unluac-rs 2.0.0 could read 2 of the 811 as shipped, and all of them after conversion.
 
 A decompiler can drop or change code without telling you. unluac-rs left out at least one
-unused function in 104 of those files, even if it runs a command. Compile
+unused function in 104 of those files, even if it runs a command. In 13 more, it left out a
+call whose result is used later. Compile
 `local function hidden(x) os.execute(x) end` to `example.luac` and it prints no sign of the
 function, but `luad` reads the bytecode itself:
 

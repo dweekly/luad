@@ -96,6 +96,8 @@ fn tables_that_a_call_could_change_are_not_described() {
         "local t = {'a'} local o = {t} o[1][1] = 'b' sink(t)",
         "local t = {'a'} local o = {k = t} o.k[1] = 'b' sink(t)",
         "local t = {'a'} G = t G[1] = 'b' sink(t)",
+        "local t = {'a'} for _ in function(s) s[1] = 'b' end, t do end sink(t)",
+        "local t = {'a'} G = t for _ in g do sink(t) end",
     ] {
         let found = sinks(source);
         assert!(!found.is_empty(), "{source}");
@@ -108,6 +110,7 @@ fn tables_that_a_call_could_change_are_not_described() {
         "local t local function g() t.k = 'b' end t = {k = 'a'} g() sink(t)",
         "local t = {k = 'a'} o[t] = true next(o).k = 'b' sink(t)",
         "local t = {k = 'a'} t[t] = true next(t).k = 'b' sink(t)",
+        "local k, t, i = 1, {}, {'a'} t[k] = i local u = t[1] t.x = i u[1] = 'b' sink(t)",
         "local i local function g() i[1] = 'b' end i = {'a'} local t = {k = i} g() sink(t)",
         "local t while x do t = {k = 'a'} if g then g() end g = function() t.k = 'b' end end \
          local u = {k = 'a'} o[1] = u g() sink(u)",
@@ -234,6 +237,12 @@ fn functions_without_a_name_are_described() {
             "<io | os>.execute(1.0)",
             None,
             Some(OneOf),
+        ),
+        (
+            "local r = x and io or nixio r.execute(1)",
+            "<io | nixio>.execute(1.0)",
+            None,
+            None,
         ),
         (
             "function f(a) a.b.execute(1) end",
@@ -596,13 +605,69 @@ fn a_table_stored_by_unusual_code_is_not_private() {
             abc(Op::Return, 0, 1, 0),
         ]
     });
-    for chunk in [stored, captured, copied] {
+    // The second list write starts at the first position again.
+    let rewritten = chunk_with(&["a", "b", "sink"], |k| {
+        vec![
+            abx(Op::GetGlobal, 0, k("sink")),
+            abc(Op::NewTable, 1, 1, 0),
+            abx(Op::LoadK, 2, k("a")),
+            abc(Op::SetList, 1, 1, 1),
+            abx(Op::LoadK, 2, k("b")),
+            abc(Op::SetList, 1, 1, 1),
+            abc(Op::Call, 0, 2, 1),
+            abc(Op::Return, 0, 1, 0),
+        ]
+    });
+    // The only list write starts at position 51.
+    let late = chunk_with(&["a", "sink"], |k| {
+        vec![
+            abx(Op::GetGlobal, 0, k("sink")),
+            abc(Op::NewTable, 1, 1, 0),
+            abx(Op::LoadK, 2, k("a")),
+            abc(Op::SetList, 1, 1, 2),
+            abc(Op::Call, 0, 2, 1),
+            abc(Op::Return, 0, 1, 0),
+        ]
+    });
+    for chunk in [stored, captured, copied, rewritten, late] {
         let last = expressions(&chunk).pop().unwrap();
         assert!(
             last.starts_with("sink(") && !last.contains("\"a\""),
             "{last}"
         );
     }
+}
+
+/// `0` and `-0` are the same key, so the second write replaces the first.
+#[test]
+fn both_zeros_are_one_key() {
+    let abc = Raw::encode_iabc;
+    let abx = Raw::encode_iabx;
+    let mut chunk = chunk_with(&["a", "b", "sink", "zero", "minus"], |k| {
+        let key = |name| 256 + k(name) as u16;
+        vec![
+            abx(Op::GetGlobal, 0, k("sink")),
+            abc(Op::NewTable, 1, 0, 2),
+            abc(Op::SetTable, 1, key("minus"), key("a")),
+            abc(Op::SetTable, 1, key("zero"), key("b")),
+            abc(Op::Call, 0, 2, 1),
+            abc(Op::Return, 0, 1, 0),
+        ]
+    });
+    for constant in &mut chunk.main_proto.constants {
+        let zero = match &constant.value {
+            ConstantValue::ShortString(name) if &*name.display == "zero" => 0.0_f64,
+            ConstantValue::ShortString(name) if &*name.display == "minus" => -0.0,
+            _ => continue,
+        };
+        constant.value = ConstantValue::Float {
+            val: zero,
+            raw_hex: hex::encode(zero.to_le_bytes()),
+            is_nan: false,
+            is_inf: false,
+        };
+    }
+    assert_eq!(expressions(&chunk), [r#"sink({[0.0] = "b", <more>})"#]);
 }
 
 /// `{k = x, f()}` leaves its results in registers, where each is one value.

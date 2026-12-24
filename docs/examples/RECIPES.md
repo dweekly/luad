@@ -644,15 +644,11 @@ To convert every compiled Lua 5.1 file in an extracted firmware tree, keeping th
 its folders:
 
 ```bash
-cd rootfs
-find . -type f \( -name '*.lua' -o -name '*.luac' \) -print0 |
-while IFS= read -r -d '' file; do
-  mkdir -p "../standard/${file%/*}"
-  luad convert "$file" -o "../standard/$file" || echo "not converted: $file" >&2
-done
+luad convert rootfs/ -o standard/
 ```
 
-Plain Lua source is reported as not converted, because it needs no conversion.
+It ends by counting the files it skipped because they aren't compiled Lua, such as plain
+Lua source.
 
 These declarations describe serialized fields, not host pointers or CPU architecture.
 They do not prove that a particular decompiler accepts the input or recovers correct
@@ -686,8 +682,9 @@ luac5.1 -s -o rebuilt.luac recovered.lua
 diff <(calls original.luac) <(calls rebuilt.luac)
 ```
 
-`original.luac` can be the router's own file or the copy from `luad convert`. A line that starts
-with `<` is a call the decompiled source no longer makes in the same way. These come from two
+For a router's file, use the copy from `luad convert` as `original.luac`. OpenWrt's compiler
+stores whole numbers differently, so with the router's own file every `1` shows up as a change
+to `1.0`. A line that starts with `<` is a call the decompiled source no longer makes in the same way. These come from two
 small stripped files, decompiled with unluac-rs 2.0.0 and unluac 1.3.0 on 2026-12-24:
 
 ```text
@@ -703,5 +700,12 @@ environment. `<a | b>` means the argument can be either.
 
 Some differences are harmless. `luad` names a function by its position, so a dropped function
 changes the names of the ones after it, and `a.b(a)` is another way to write `a:b()`. On 13 LuCI
-files decompiled with unluac-rs, 15 of 1,017 calls showed up as different. The check covers calls
-and their arguments. It doesn't cover other code, or the order in which calls run.
+files decompiled with unluac-rs, 15 of 1,017 calls showed up as different.
+
+On 811 files from TP-Link and Netgear routers, the lists were the same for 494. The check found
+13 files where the source leaves out a call whose result is used later, and most of the 104 where
+it leaves out a whole function. The other differences we looked at were harmless. The most common
+was one call written in both branches of an `if`: `sort -u` in place of `sort` hides those, but
+also hides a lost call when an identical one remains.
+
+The check covers calls and their arguments. It doesn't cover other code, or the order in which calls run.

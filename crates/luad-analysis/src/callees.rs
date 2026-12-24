@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem::size_of;
 use std::sync::Arc;
 
+use luad_core::diagnostic::Diagnostic;
 use luad_core::{
     EffectTarget, ImplicitEffect, ProtoPath, SemanticInstruction, StableId, TypedOperand,
 };
@@ -17,6 +18,8 @@ use crate::merge_tree::MergeTree;
 use crate::ControlFlowGraph;
 
 const MAX_PATH_SEGMENTS: usize = 32;
+/// Longest module name split into a path. Every `require` of a name copies its segments.
+const MAX_MODULE_NAME_BYTES: usize = 1024;
 const MAX_TRANSFER_STEPS: usize = 1_000_000;
 /// Most register values kept for one function: one per register at the start of every block.
 const MAX_STATE_SLOTS: usize = 4_000_000;
@@ -49,18 +52,37 @@ impl ValueWork {
 const MAX_KEPT_EVIDENCE: usize = 2_000_000;
 
 /// Evidence one chunk may still keep.
-pub(crate) struct EvidenceBudget(Cell<usize>);
+///
+/// Stores have their own allowance, because they are only collected for some callers and what
+/// a callee resolves to must not depend on who asked.
+pub(crate) struct EvidenceBudget {
+    values: Cell<usize>,
+    stores: Cell<usize>,
+}
 
 impl EvidenceBudget {
     pub(crate) fn new() -> Self {
-        Self(Cell::new(MAX_KEPT_EVIDENCE))
+        Self {
+            values: Cell::new(MAX_KEPT_EVIDENCE),
+            stores: Cell::new(MAX_KEPT_EVIDENCE),
+        }
     }
 
-    /// Whether `count` more IDs fit. Once something does not fit, nothing later does, so a
-    /// result does not depend on the sizes of what follows.
+    /// Whether `count` more IDs fit for a call or a capture.
     fn keep(&self, count: usize) -> bool {
-        let left = self.0.get().checked_sub(count);
-        self.0.set(left.unwrap_or(0));
+        Self::charge(&self.values, count)
+    }
+
+    /// Whether `count` more IDs fit for a global store.
+    fn keep_store(&self, count: usize) -> bool {
+        Self::charge(&self.stores, count)
+    }
+
+    /// Once something does not fit, nothing later does, so a result does not depend on the
+    /// sizes of what follows.
+    fn charge(remaining: &Cell<usize>, count: usize) -> bool {
+        let left = remaining.get().checked_sub(count);
+        remaining.set(left.unwrap_or(0));
         left.is_some()
     }
 }
@@ -164,6 +186,27 @@ pub struct CalleeAnalysis {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ChunkCalleeAnalysis {
     pub prototypes: Vec<CalleeAnalysis>,
+}
+
+impl ChunkCalleeAnalysis {
+    /// Says that call targets are missing because of a limit, for output that lists only the
+    /// calls whose target is known.
+    pub(crate) fn limit_diagnostic(&self) -> Option<Diagnostic> {
+        crate::callgraph::missing_targets(
+            self.prototypes
+                .iter()
+                .flat_map(|prototype| &prototype.calls)
+                .filter(|call| {
+                    matches!(
+                        call.resolution,
+                        CalleeResolution::Unresolved {
+                            reason: CalleeUnresolvedReason::AnalysisLimit
+                        }
+                    )
+                })
+                .map(|call| &call.call_id),
+        )
+    }
 }
 
 /// A caller-supplied fact about one captured upvalue.
@@ -847,8 +890,10 @@ fn transfer_require(
             mut evidence,
         }) = argument.into_unshared()
         {
+            let too_long = module.len() > MAX_MODULE_NAME_BYTES;
             let segments: Vec<_> = module
                 .split('.')
+                .take(if too_long { 0 } else { usize::MAX })
                 .filter(|segment| !segment.is_empty())
                 .take(MAX_PATH_SEGMENTS + 1)
                 .map(|segment| {
@@ -1385,6 +1430,7 @@ pub(crate) fn analyze_root_global_stores(
     let frame_size = proto.maxstacksize as usize;
     let mut state = vec![FlowValue::Bottom; frame_size];
     let mut stores = Vec::new();
+    let budget = EvidenceBudget::new();
     // Value transfer runs in PC order, without visiting lexical children or building a
     // separate interpreter. The strict linker has proved its roots linear. The
     // trusted-init admission accepts branchy roots, and keeps a closure value only
@@ -1401,10 +1447,14 @@ pub(crate) fn analyze_root_global_stores(
                 lua_string_operand(instruction),
                 register_operand(instruction, 0),
             ) {
+                let value = get_register(&state, source);
+                if !budget.keep_store(value.evidence_len()) {
+                    return Err(CalleeUnresolvedReason::AnalysisLimit);
+                }
                 stores.push(GlobalStoreFact {
                     name_raw: name.raw_bytes.clone(),
                     store_id: instruction.id.clone(),
-                    value: initialization_store_value(get_register(&state, source), instruction),
+                    value: initialization_store_value(value, instruction),
                 });
             }
         }
@@ -1499,7 +1549,7 @@ fn collect_reachable_global_stores(
                     register_operand(instruction, 0),
                 ) {
                     let value = get_register(&state, source);
-                    let value = if budget.keep(value.evidence_len()) {
+                    let value = if budget.keep_store(value.evidence_len()) {
                         global_store_value(value, instruction)
                     } else {
                         GlobalStoreValue::Unknown {
