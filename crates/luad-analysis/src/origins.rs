@@ -597,6 +597,16 @@ fn run_dataflow(
             [proto.id.clone()],
         ));
     }
+    // A call clears the registers after the parameters, so the compiler does not set a local
+    // that starts as nil at the top of a function. With `VARARG_NEEDSARG`, the first of them
+    // is `arg`.
+    let needs_arg = usize::from(proto.is_vararg & 4 != 0);
+    for slot in entry
+        .iter_mut()
+        .skip(usize::from(proto.numparams) + needs_arg)
+    {
+        *slot = FlowValue::origin(literal(None, &ConstantValue::Nil, [proto.id.clone()]));
+    }
     let bottom = vec![FlowValue::Bottom; frame_size];
     let mut in_states = vec![bottom.clone(); cfg.blocks.len()];
     let mut out_states = vec![bottom; cfg.blocks.len()];

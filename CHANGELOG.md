@@ -102,6 +102,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
   2,500 ordinary scripts, 1,297 more of 128,706 calls have a name.
 - `callees` gives the reason `call-result` for a call of what another call returned, such as
   `get_logger()("ready")`. It said `overwritten`.
+- `origins` says that a Lua 5.1 local without a value, such as `local path` at the top of a
+  function, is nil. It said `missing-definition`, because the compiler leaves out the
+  instruction there.
 
 ## 0.6.0 — 2026-12-24
 

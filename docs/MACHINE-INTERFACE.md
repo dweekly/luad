@@ -593,7 +593,8 @@ values, unreachable calls, ambiguity, and analysis bounds are reported rather th
 omitted.
 
 A call of what another call returned, such as `get_logger()("ready")`, is unresolved with the
-reason `call-result`.
+reason `call-result`. A call of a parameter, such as `callback(data)`, has the reason
+`missing-definition`: nothing in the function says what it is.
 
 JSON uses the `callees` schema. JSONL emits self-identifying `callee` facts followed by
 a summary. Text is a human rendering of the same typed facts.
@@ -845,9 +846,9 @@ words, physical roles or encoded result writes. Required-compiler
 [callee controls](../crates/luad-oracle/tests/test_symbolic_callees_lua51.rs) and
 [origin controls](../crates/luad-oracle/tests/test_argument_origins_lua51.rs) pin the
 refusals and preserved values. The assumptions are ordinary VM call-stack behavior,
-normal return and the existing symbolic lookup model. Capture analysis can conservatively
-lose precision after CLOSE when a register slot is reused: it does not prove the
-cell was closed before a later overlapping call. Table reconstruction applies the
+normal return and the existing symbolic lookup model. A CLOSE gives the closures their own copy
+of the variables from its register on, so later writes to those registers do not reach them. The
+same variable captured on a path without the CLOSE still counts. Table reconstruction applies the
 same call-frame invalidation to both definition scans and retained aliases. Arbitrary C/reflection/debug
 mutation and every implicit metamethod/VM temporary effect are outside qualification.
 

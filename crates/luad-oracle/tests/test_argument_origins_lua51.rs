@@ -2892,3 +2892,18 @@ fn a_table_that_holds_itself_is_not_described_inside_itself() {
         assert!(luad_analysis::has_unknown(&fields[0].value), "{source}");
     }
 }
+
+#[test]
+fn a_local_without_a_value_is_nil_at_the_top_of_a_function() {
+    // No instruction sets these.
+    for source in [
+        "local a sink(a)",
+        "local a, b sink(b)",
+        "local function f(x, ...) local a sink(a) return ... end",
+    ] {
+        assert_eq!(kinds_at_sinks(source)[0], "literal", "{source}");
+    }
+    // The register after the parameters holds `arg` in an old-style vararg function.
+    let source = "local function f(x, ...) local a sink(arg) end";
+    assert_eq!(kinds_at_sinks(source), ["unknown"]);
+}
