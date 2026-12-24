@@ -374,6 +374,133 @@ fn missing_final_return_is_the_only_defect_in_a_two_word_function() {
     );
 }
 
+/// `luad validate --strict` and `luad inspect` exit codes, and all stderr.
+fn outcome(bytes: &[u8]) -> (Option<i32>, Option<i32>, String) {
+    let file = saved(bytes);
+    let path = file.path().to_str().unwrap();
+    let validate = run(&["validate", path, "--strict"]);
+    let inspect = run(&["inspect", path]);
+    (
+        validate.status.code(),
+        inspect.status.code(),
+        text(&inspect.stderr),
+    )
+}
+
+/// The same word with the opcode number an Archer compiler writes.
+fn archer(word: u32) -> u32 {
+    let encoded = luad_dialect_lua51::TPLINK_STANDARD_OPCODES
+        .iter()
+        .position(|standard| u32::from(*standard) == word & 0x3f)
+        .unwrap();
+    (word & !0x3f) | encoded as u32
+}
+
+/// `function`, with `constants` as its stored constant list.
+fn function_with_constants(words: &[u32], count: u32, constants: &[u8]) -> Vec<u8> {
+    let mut bytes = function(words, &[]);
+    let at = bytes.len() - 20;
+    bytes[at..at + 4].copy_from_slice(&count.to_le_bytes());
+    bytes.splice(at + 4..at + 4, constants.iter().copied());
+    bytes
+}
+
+const END: u32 = (1 << 23) | OP_RETURN;
+
+#[test]
+fn a_skip_past_the_end_is_invalid_in_both_numberings() {
+    let skip = 2 | (1 << 14); // LOADBOOL R0 false, skip next
+    let jump = 22 | (131_071 << 14); // JMP to the next word
+    for number in [std::convert::identity, archer] {
+        let words = |words: &[u32]| {
+            let words: Vec<u32> = words.iter().map(|word| number(*word)).collect();
+            lnum32_chunk(function(&words, &[]))
+        };
+        let (validate, inspect, message) = outcome(&words(&[skip, END]));
+        assert_eq!((validate, inspect), (Some(1), Some(1)), "{message}");
+        assert!(!message.contains("read as"), "{message}");
+        let (validate, _, message) = outcome(&words(&[skip, END, END]));
+        assert_eq!(validate, Some(0), "{message}");
+        for conditional in [23, 24, 25, 26, 27, 33] {
+            let short = outcome(&words(&[conditional, END]));
+            assert_eq!(short.1, Some(1), "{conditional}");
+        }
+        let test = outcome(&words(&[26, jump, END]));
+        assert_eq!(test.0, Some(0), "{}", test.2);
+    }
+    assert_eq!(
+        errors(&lnum32_chunk(function(&[skip, END], &[]))),
+        [("L51-JMP-001".to_string(), Some(FIRST_WORD))]
+    );
+}
+
+#[test]
+fn unread_header_values_are_refused() {
+    for end in [END, archer(END)] {
+        let good = lnum32_chunk(function(&[end], &[]));
+        assert_eq!(outcome(&good).0, Some(0));
+        for (offset, value) in [(7, 8), (5, 0xff), (5, 1)] {
+            let mut bytes = good.clone();
+            bytes[offset] = value;
+            let (validate, inspect, message) = outcome(&bytes);
+            assert_eq!((validate, inspect), (Some(4), Some(4)), "{message}");
+            assert!(message.contains(&format!("offset {offset}")), "{message}");
+        }
+    }
+}
+
+#[test]
+fn malformed_constants_are_reported() {
+    let codes = |constant: &[u8]| {
+        let load = 1; // LOADK R0 K0
+        let bytes = lnum32_chunk(function_with_constants(&[load, END], 1, constant));
+        let dialect = luad_dialect_lua51::Lua51Dialect {
+            profile: luad_dialect_lua51::Lua51Profile::Lnum32,
+        };
+        match dialect.decode_chunk(&mut SafeReader::new(&bytes)) {
+            Ok(chunk) => chunk
+                .diagnostics
+                .iter()
+                .map(|d| (d.code.to_string(), d.severity))
+                .collect(),
+            Err(error) => vec![(error.code.to_string(), error.severity)],
+        }
+    };
+    let found = |code: &str, severity| vec![(code.to_string(), severity)];
+    assert_eq!(codes(b"\x04\x02\0\0\0A\0"), []);
+    assert_eq!(codes(b"\x01\x01"), []);
+    assert_eq!(
+        codes(b"\x04\0\0\0\0"),
+        found("L51-CONST-007", Severity::Error)
+    );
+    // Lua loads these two, so luad reads them the same way and warns.
+    assert_eq!(
+        codes(b"\x04\x02\0\0\0AB"),
+        found("L51-STR-002", Severity::Warning)
+    );
+    assert_eq!(
+        codes(b"\x01\x02"),
+        found("L51-CONST-009", Severity::Warning)
+    );
+}
+
+#[test]
+fn a_global_must_be_named_by_a_string() {
+    for opcode in [5, 7] {
+        // GETGLOBAL, SETGLOBAL
+        for number in [std::convert::identity, archer] {
+            let chunk = |constant: &[u8]| {
+                let words = [number(opcode), number(END)];
+                lnum32_chunk(function_with_constants(&words, 1, constant))
+            };
+            let named = outcome(&chunk(b"\x04\x02\0\0\0f\0"));
+            assert_eq!(named.0, Some(0), "{}", named.2);
+            let number = outcome(&chunk(b"\x09\x2a\0\0\0"));
+            assert_eq!((number.0, number.1), (Some(1), Some(1)), "{}", number.2);
+        }
+    }
+}
+
 #[test]
 fn trailing_setlist_operand_is_not_a_final_return() {
     const SETLIST_FROM_NEXT_WORD: u32 = (1 << 23) | 34; // A = 0, B = 1, C = 0

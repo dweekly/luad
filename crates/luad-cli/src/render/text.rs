@@ -261,10 +261,19 @@ pub fn render_disasm(
     }
 
     writeln!(writer)?;
+    // Each covers the whole function, so compute it once rather than for every instruction.
+    let roles = dialect
+        .starts_with("lua5.1")
+        .then(|| luad_dialect_lua51::discover_roles_lua51(proto));
+    let lifted = effects.then(|| luad_analysis::lift_proto_for_dialect(dialect, proto));
     for inst in &proto.instructions {
-        let (op_name, operands_str) = if dialect.starts_with("lua5.1") {
-            let d_proto = luad_dialect_lua51::disassemble_proto_lua51(proto);
-            let d_inst = &d_proto.instructions[inst.pc];
+        let (op_name, operands_str) = if let Some(roles) = &roles {
+            let d_inst = &luad_dialect_lua51::disasm::disassemble_instruction_lua51(
+                proto,
+                inst.pc,
+                inst.raw_word,
+                roles.get(inst.pc),
+            );
             if d_inst.role == "closure_binding" {
                 let binding_text = d_inst.comment.as_deref().unwrap_or("closure_binding");
                 ("|->".to_string(), binding_text.to_string())
@@ -403,8 +412,7 @@ pub fn render_disasm(
             String::new()
         };
 
-        if effects {
-            let lifted = luad_analysis::lift_proto_for_dialect(dialect, proto);
+        if let Some(lifted) = &lifted {
             if let Some(sem) = lifted.get(inst.pc) {
                 let reads_str: Vec<String> = sem.reads.iter().map(|r| format!("{r:?}")).collect();
                 let writes_str: Vec<String> = sem.writes.iter().map(|w| format!("{w:?}")).collect();

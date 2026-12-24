@@ -3,12 +3,12 @@
 use luad_core::diagnostic::{
     truncate_and_dedup_diagnostics, Diagnostic, DiagnosticCategory, Severity, Verdict,
 };
-use luad_core::model::{Chunk, Prototype};
+use luad_core::model::{Chunk, ConstantValue, Prototype};
 
 use crate::opcodes::{OpMode51, Opcode51, RawInstruction51};
 use crate::roles::{discover_roles_lua51, Lua51RoleFault};
 
-const MAX_DIAGNOSTICS: usize = 10_000;
+pub(crate) const MAX_DIAGNOSTICS: usize = 10_000;
 
 /// Validate Lua 5.1 chunk invariants.
 pub fn validate_chunk_lua51(chunk: &Chunk) -> (Verdict, Vec<Diagnostic>) {
@@ -164,7 +164,16 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
         };
         if is_conditional_skip {
             let skip_pc = pc + 2;
-            if skip_pc < num_insts && !role_map.is_executable(skip_pc) {
+            if skip_pc >= num_insts {
+                let diag = Diagnostic::error(
+                    "L51-JMP-001",
+                    DiagnosticCategory::ControlFlow,
+                    inst.id.clone(),
+                    format!("Conditional skip from PC {pc} to PC {skip_pc} out of bounds (total instructions: {num_insts})"),
+                )
+                .with_source(inst.source.clone());
+                diags.push(diag);
+            } else if !role_map.is_executable(skip_pc) {
                 let diag = Diagnostic::error(
                     "L51-JMP-002",
                     DiagnosticCategory::ControlFlow,
@@ -190,6 +199,23 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                     format!(
                         "Constant index {k_idx} out of bounds (total constants: {})",
                         proto.constants.len()
+                    ),
+                )
+                .with_source(inst.source.clone());
+                diags.push(diag);
+            } else if op != Opcode51::LoadK
+                && !matches!(
+                    proto.constants[k_idx].value,
+                    ConstantValue::ShortString(_) | ConstantValue::LongString(_)
+                )
+            {
+                let diag = Diagnostic::error(
+                    "L51-CONST-008",
+                    DiagnosticCategory::Instruction,
+                    inst.id.clone(),
+                    format!(
+                        "{} names its global with constant {k_idx}, which is not a string, at PC {pc}",
+                        op.name()
                     ),
                 )
                 .with_source(inst.source.clone());
@@ -502,16 +528,17 @@ mod tests {
     use super::*;
     use crate::opcodes::Opcode51;
     use luad_core::id::{ProtoPath, StableId};
-    use luad_core::model::{Constant, ConstantValue, Header, InstructionWord};
+    use luad_core::model::{Constant, Header, InstructionWord};
     use luad_core::provenance::SourceLocation;
 
     fn make_test_proto(instructions: Vec<u32>, nups: usize, num_protos: usize) -> Prototype {
         let path = ProtoPath::root();
-        // Every compiled function ends in RETURN, so the fixtures do too.
+        // Every compiled function ends in RETURN, so the fixtures do too. The second one is
+        // where a conditional skip in the last tested instruction lands.
         let terminator = RawInstruction51::encode_iabc(Opcode51::Return, 0, 1, 0);
         let inst_words = instructions
             .into_iter()
-            .chain(std::iter::once(terminator))
+            .chain([terminator; 2])
             .enumerate()
             .map(|(pc, raw_word)| InstructionWord {
                 id: StableId::instruction(path.clone(), pc),

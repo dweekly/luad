@@ -91,7 +91,7 @@ impl Lua51Profile {
 /// Immutable validated chunk layout descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ChunkLayout {
-    /// Declared integer width in bytes (4 or 8).
+    /// Declared integer width in bytes (4, the only width the decoder reads).
     pub sizeof_int: u8,
     /// Declared size_t width in bytes (4 or 8).
     pub sizeof_sizet: u8,
@@ -118,9 +118,9 @@ impl ChunkLayout {
         integral_flag: u8,
         profile: Lua51Profile,
     ) -> Result<Self, String> {
-        if sizeof_int != 4 && sizeof_int != 8 {
+        if sizeof_int != 4 {
             return Err(format!(
-                "Unsupported sizeof(int): {sizeof_int} (expected 4 or 8)"
+                "Unsupported sizeof(int): {sizeof_int} (expected 4)"
             ));
         }
         if sizeof_sizet != 4 && sizeof_sizet != 8 {
@@ -256,6 +256,17 @@ pub fn parse_header_lua51(
 
     // 3. Format
     let format = reader.read_u8()?;
+    if format != LUAC_FORMAT_STOCK {
+        return Err(Diagnostic::error(
+            "L51-HEADER-003",
+            DiagnosticCategory::Parse,
+            StableId::Chunk,
+            format!(
+                "Chunk layout validation failed: Unsupported format byte {format} (expected 0)"
+            ),
+        )
+        .with_source(SourceLocation::new(start_pos + 5, &[format])));
+    }
 
     // 4. Endianness
     let endianness = reader.read_u8()?;

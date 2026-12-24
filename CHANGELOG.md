@@ -35,6 +35,16 @@ is promoted to a supported tier and no interface carries a compatibility promise
   The new code is `L51-RETURN-001`. This catches a swap of RETURN and CLOSE, which 0.4.2
   passed even under `--strict`. A swap of two opcodes with the same operands, such as ADD
   and SUB, still can't be detected.
+- More damaged Lua 5.1 files are now refused. Validation rejects a conditional skip past the
+  end of a function (`L51-JMP-001`) and a global whose name isn't a string (`L51-CONST-008`).
+  A string constant stored without a string fails to parse (`L51-CONST-007`); it used to be
+  reported as nil. A header with a nonzero format byte or an 8-byte `int` exits 4, because
+  luad can't read those layouts.
+- Two new warnings mark values Lua accepts but its compiler never writes: a boolean stored as
+  something other than 0 or 1 (`L51-CONST-009`), and a string that doesn't end in a zero byte
+  (`L51-STR-002`). `validate --strict` fails on them.
+- Text `disasm` of a large function takes time proportional to its size. The time used to grow
+  with the square of the instruction count.
 - An out-of-range Lua 5.1 upvalue index (`L51-UPVAL-001`) exits 1 as invalid input. It used
   to exit 5, the code for resource limits.
 - `inspect` reports validation errors in its verdict for Lua 5.4, as it already did for

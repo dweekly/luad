@@ -6,7 +6,7 @@ use std::process::{Command, Output};
 
 use serde_json::{json, Value};
 
-const PINNED_CODES: [&str; 166] = [
+const PINNED_CODES: [&str; 170] = [
     "ANA-LIMIT-001",
     "ANA-LIMIT-002",
     "ANA-PRECOND-001",
@@ -30,6 +30,9 @@ const PINNED_CODES: [&str; 166] = [
     "L51-CONST-004",
     "L51-CONST-005",
     "L51-CONST-006",
+    "L51-CONST-007",
+    "L51-CONST-008",
+    "L51-CONST-009",
     "L51-DISASM-001",
     "L51-DISASM-002",
     "L51-HEADER-001",
@@ -49,6 +52,7 @@ const PINNED_CODES: [&str; 166] = [
     "L51-SETLIST-001",
     "L51-STACK-001",
     "L51-STR-001",
+    "L51-STR-002",
     "L51-UPVAL-001",
     "L52-CHUNK-001",
     "L52-CODE-001",
@@ -199,10 +203,12 @@ const CONTRIBUTOR_FILES: [&str; 21] = [
     "crates/luad-dialect-lua55/src/validator.rs",
 ];
 
-const WARNING_CODES: [&str; 12] = [
+const WARNING_CODES: [&str; 14] = [
     "L51-CHUNK-001",
+    "L51-CONST-009",
     "L51-PROFILE-001",
     "L51-STACK-001",
+    "L51-STR-002",
     "L52-CHUNK-001",
     "L52-STACK-001",
     "L53-CHUNK-001",
@@ -281,13 +287,14 @@ const STRUCTURE_CODES: [&str; 48] = [
     "L55-STACK-001",
 ];
 
-const INSTRUCTION_CODES: [&str; 53] = [
+const INSTRUCTION_CODES: [&str; 54] = [
     "L51-BOOL-001",
     "L51-CLOSURE-001",
     "L51-CLOSURE-002",
     "L51-CONST-003",
     "L51-CONST-004",
     "L51-CONST-005",
+    "L51-CONST-008",
     "L51-DISASM-001",
     "L51-DISASM-002",
     "L51-OP-001",

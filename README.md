@@ -261,6 +261,11 @@ interpreted correctly or that every vendor layout works. The
 something is exploitable, or keep notes between runs. Other tools do those jobs, and
 [the roadmap](ROADMAP.md) suggests which.
 
+Memory use isn't bounded by file size alone. Each instruction that uses a constant gets its
+own copy of it in structured output, so a hostile file that uses one large string many
+times can take far more memory than its size: a 1 MB file took about 2 GB in a test. Run
+luad under a memory limit on files you don't trust.
+
 "Valid" from `luad validate` means the file fits the selected format and passes the
 listed checks. It doesn't mean the chunk is safe to run, or tell you who made it.
 

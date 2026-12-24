@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::process::{Command, Output};
 
 use luad_core::diagnostic::Verdict;
+use luad_core::dialect::SelectionMode;
 use luad_core::limits::{ParseMode, ResourceLimits};
 use luad_core::model::{Chunk, Prototype};
 use luad_core::reader::SafeReader;
@@ -19,6 +20,7 @@ use luad_dialect_lua51::{
 };
 use luad_oracle::luad_binary_path;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 const FIXTURES: [&str; 3] = [
@@ -90,6 +92,110 @@ fn archer_number(standard: u32) -> u32 {
         .name();
     let position = PUBLISHED_ORDER.iter().position(|entry| *entry == name);
     position.expect("published opcode") as u32
+}
+
+/// SHA-256 of the standard number for each encoded number, from the published order.
+fn published_map_sha256() -> String {
+    let standard = |name: &str| {
+        (0..38_u8)
+            .find(|number| Opcode51::from_u8(*number).unwrap().name() == name)
+            .expect("standard opcode")
+    };
+    let map: Vec<u8> = PUBLISHED_ORDER.iter().map(|name| standard(name)).collect();
+    hex::encode(Sha256::digest(map))
+}
+
+/// A standard LNUM32 chunk that uses all 38 opcodes, with a SETLIST batch word.
+fn every_opcode() -> Vec<u8> {
+    use Opcode51::*;
+    let abc = RawInstruction51::encode_iabc;
+    let abx = RawInstruction51::encode_iabx;
+    let asbx = RawInstruction51::encode_iasbx;
+    let k = |index: u16| 0x100 | index;
+    let main = [
+        abc(VarArg, 0, 2, 0),
+        abx(GetGlobal, 0, 0),
+        abx(SetGlobal, 0, 0),
+        abx(LoadK, 1, 1),
+        abc(Move, 2, 1, 0),
+        abc(LoadBool, 2, 1, 0),
+        abc(LoadNil, 2, 3, 0),
+        abc(NewTable, 4, 0, 0),
+        abc(SetTable, 4, k(0), k(1)),
+        abc(GetTable, 5, 4, k(0)),
+        abc(SelfOp, 5, 4, k(0)),
+        abc(Call, 5, 2, 2),
+        abc(Add, 5, 1, k(1)),
+        abc(Sub, 5, 1, k(1)),
+        abc(Mul, 5, 1, k(1)),
+        abc(Div, 5, 1, k(1)),
+        abc(Mod, 5, 1, k(1)),
+        abc(Pow, 5, 1, k(1)),
+        abc(Unm, 5, 1, 0),
+        abc(Not, 5, 1, 0),
+        abc(Len, 5, 4, 0),
+        abc(Concat, 5, 1, 2),
+        abc(Eq, 0, 1, k(1)),
+        asbx(Jmp, 0, 0),
+        abc(Lt, 0, 1, k(1)),
+        asbx(Jmp, 0, 0),
+        abc(Le, 0, 1, k(1)),
+        asbx(Jmp, 0, 0),
+        abc(Test, 1, 0, 0),
+        asbx(Jmp, 0, 0),
+        abc(TestSet, 2, 1, 0),
+        asbx(Jmp, 0, 0),
+        abx(LoadK, 5, 1),
+        abx(LoadK, 6, 1),
+        abx(LoadK, 7, 1),
+        asbx(ForPrep, 5, 0),
+        asbx(ForLoop, 5, -1),
+        abc(TForLoop, 5, 0, 1),
+        asbx(Jmp, 0, -2),
+        abx(LoadK, 5, 1),
+        abc(SetList, 4, 1, 0),
+        // The batch number's low bits are Archer's CLOSURE and standard Lua's TFORLOOP.
+        33,
+        abx(Closure, 5, 0),
+        abc(Move, 0, 1, 0),
+        abc(Close, 5, 0, 0),
+        abc(TailCall, 5, 1, 0),
+        abc(Return, 5, 0, 0),
+        abc(Return, 0, 1, 0),
+    ];
+    let child = [
+        abc(GetUpval, 0, 0, 0),
+        abc(SetUpval, 0, 0, 0),
+        abc(Return, 0, 1, 0),
+    ];
+    let constants = b"\x04\x02\0\0\0f\0\x09\x02\0\0\0";
+    let function = |words: &[u32], shape: [u8; 4], constants: (u32, &[u8]), child: &[u8]| {
+        let mut bytes = vec![0; 12]; // no source name, line 0, last line 0
+        bytes.extend(shape); // upvalues, parameters, vararg, stack
+        bytes.extend((words.len() as u32).to_le_bytes());
+        words
+            .iter()
+            .for_each(|word| bytes.extend(word.to_le_bytes()));
+        bytes.extend(constants.0.to_le_bytes());
+        bytes.extend(constants.1);
+        bytes.extend(u32::from(!child.is_empty()).to_le_bytes());
+        bytes.extend(child);
+        bytes.extend([0; 12]); // lines, locals, upvalue names
+        bytes
+    };
+    let child = function(&child, [1, 0, 0, 2], (0, &[]), &[]);
+    let mut bytes = b"\x1bLua\x51\x00\x01\x04\x04\x04\x08\x04".to_vec();
+    bytes.extend(function(&main, [0, 0, 2, 10], (2, constants), &child));
+    bytes
+}
+
+/// The committed chunks, and the one that uses every opcode.
+fn standard_chunks() -> Vec<(&'static str, Vec<u8>)> {
+    let committed = FIXTURES.map(|path| (path, fixture(path)));
+    committed
+        .into_iter()
+        .chain([("every opcode", every_opcode())])
+        .collect()
 }
 
 /// Rewrite opcode numbers, leaving SETLIST batch words, operands and all else alone.
@@ -179,12 +285,16 @@ fn assert_same_meaning(archer: &Prototype, control: &Prototype) {
     let expected = lift_proto_lua51(control);
     assert_eq!(lifted.len(), expected.len());
     for (a, b) in lifted.iter_mut().zip(&expected) {
-        // Only the stored bytes may differ.
+        // Only the stored bytes may differ, and they must be the ones at the same offset.
+        assert_eq!(a.source.byte_offset, b.source.byte_offset);
+        assert_eq!(a.source.byte_length, b.source.byte_length);
+        assert_eq!(a.source.raw_hex, hex::encode(a.raw_word.to_le_bytes()));
         a.raw_word = b.raw_word;
         a.raw_hex.clone_from(&b.raw_hex);
         a.source = b.source.clone();
     }
     assert_eq!(lifted, expected);
+    assert_eq!(archer.upvalues.len(), control.upvalues.len());
     assert_eq!(
         archer.upvalues,
         control
@@ -206,9 +316,30 @@ fn assert_same_meaning(archer: &Prototype, control: &Prototype) {
 }
 
 #[test]
+fn the_built_chunk_uses_every_opcode() {
+    fn collect(proto: &Prototype, seen: &mut BTreeSet<String>) {
+        let disassembly = disassemble_proto_lua51(proto);
+        seen.extend(disassembly.instructions.into_iter().map(|i| i.mnemonic));
+        proto.protos.iter().for_each(|child| collect(child, seen));
+    }
+    let chunk = decode(&every_opcode(), Lua51Profile::Lnum32);
+    assert_eq!(
+        chunk.verdict,
+        Verdict::ValidForParser,
+        "{:?}",
+        chunk.diagnostics
+    );
+    let mut seen = BTreeSet::new();
+    collect(&chunk.main_proto, &mut seen);
+    let names = PUBLISHED_ORDER
+        .into_iter()
+        .chain(["setlist_extra", "MOVE (binding descriptor)"]);
+    assert_eq!(seen, names.map(str::to_string).collect());
+}
+
+#[test]
 fn renumbered_chunk_reads_like_its_standard_control() {
-    for path in FIXTURES {
-        let standard = fixture(path);
+    for (path, standard) in standard_chunks() {
         let archer = renumber(&standard, archer_number);
         let control = decode(&standard, Lua51Profile::Lnum32);
         let chunk = decode(&archer, Lua51Profile::Lnum32Tplink);
@@ -219,10 +350,10 @@ fn renumbered_chunk_reads_like_its_standard_control() {
         let interpretation = chunk.interpretation.as_ref().unwrap();
         assert_eq!(interpretation.profile, PROFILE);
         assert_eq!(interpretation.base_dialect, "lua5.1");
-        let hash = interpretation.profile_version_or_hash.as_ref().unwrap();
-        assert!(
-            hash.starts_with("sha256:"),
-            "the mapping is identified: {hash}"
+        assert_eq!(interpretation.selection_mode, SelectionMode::Explicit);
+        assert_eq!(
+            interpretation.profile_version_or_hash.as_deref(),
+            Some(format!("sha256:{}", published_map_sha256()).as_str())
         );
 
         let digests = |chunk: &Chunk| {
@@ -306,8 +437,7 @@ fn export(file: &NamedTempFile, dialect: &str) -> Vec<Value> {
 
 #[test]
 fn export_gives_the_same_facts_as_the_standard_control() {
-    for path in FIXTURES {
-        let standard = fixture(path);
+    for (path, standard) in standard_chunks() {
         let archer = export(&saved(&renumber(&standard, archer_number)), PROFILE);
         let control = export(&saved(&standard), "lua5.1-lnum32");
         let families: BTreeSet<_> = archer
@@ -363,9 +493,24 @@ fn every_command_infers_the_only_profile_that_fits() {
         let explicit = run(&with_dialect(&args, PROFILE));
         assert_eq!(explicit.status.code(), Some(0), "{args:?}");
         assert!(!stderr(&explicit).contains("read as"), "{args:?}");
-        if args[0] != "export" {
+        {
             // How the profile was chosen is the only difference.
             let facts = |output: &Output| {
+                if args[0] == "export" {
+                    let text = String::from_utf8(output.stdout.clone()).unwrap();
+                    let rows = text.lines().map(|line| {
+                        let mut row: Value = serde_json::from_str(line).unwrap();
+                        // Keep the stored words; drop only what describes the choice.
+                        for key in ["interpretation", "analysis_configuration"] {
+                            row.as_object_mut().unwrap().remove(key);
+                        }
+                        if let Some(context) = row["context"].as_object_mut() {
+                            context.remove("interpretation");
+                        }
+                        row.to_string()
+                    });
+                    return rows.collect::<Vec<_>>().join("\n");
+                }
                 if let Ok(document) = serde_json::from_slice::<Value>(&output.stdout) {
                     return document["data"].to_string();
                 }
@@ -438,6 +583,49 @@ fn profiles_that_share_a_header_disagree_about_return() {
 }
 
 #[test]
+fn semantic_diff_reads_archer_words_with_archer_numbers() {
+    let standard = every_opcode();
+    let mut changed = standard.clone();
+    let main = decode(&standard, Lua51Profile::Lnum32).main_proto;
+    // ADD becomes SUB in one place.
+    let add = main
+        .instructions
+        .iter()
+        .find(|word| word.raw_word & 0x3f == Opcode51::Add as u32)
+        .unwrap();
+    changed[add.source.byte_offset] ^= Opcode51::Add as u8 ^ Opcode51::Sub as u8;
+    let diff = |old: &[u8], new: &[u8]| {
+        let (old, new) = (saved(old), saved(new));
+        let paths = [&old, &new].map(|file| file.path().to_str().unwrap().to_string());
+        let output = run(&["diff", &paths[0], &paths[1], "--semantic", "-f", "json"]);
+        let mut data = serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].take();
+        normalize(&mut data);
+        data.to_string()
+    };
+    let archer = |bytes: &[u8]| renumber(bytes, archer_number);
+    let report = diff(&archer(&standard), &archer(&changed));
+    assert!(report.contains("ADD") && report.contains("SUB"), "{report}");
+}
+
+#[test]
+fn hint_stays_within_the_diagnostic_limit() {
+    // 9,999 bad SETGLOBALs and a missing RETURN, or valid Archer LOADNILs and RETURN.
+    let mut words = vec![7_u32; 9_999];
+    words.push(0x0080_0023);
+    let mut bytes = b"\x1bLua\x51\x00\x01\x04\x04\x04\x08\x04".to_vec();
+    bytes.extend([0; 12]);
+    bytes.extend([0, 0, 0, 2]);
+    bytes.extend((words.len() as u32).to_le_bytes());
+    words
+        .iter()
+        .for_each(|word| bytes.extend(word.to_le_bytes()));
+    bytes.extend([0; 20]);
+    let chunk = decode(&bytes, Lua51Profile::Lnum32);
+    assert_eq!(chunk.diagnostics.len(), 10_000);
+    assert_eq!(chunk.diagnostics[0].code, "L51-PROFILE-001");
+}
+
+#[test]
 fn damaged_chunk_is_not_inferred() {
     let mut bytes = renumber(&fixture(FIXTURES[0]), archer_number);
     let main = decode(&bytes, Lua51Profile::Lnum32Tplink).main_proto;
@@ -490,8 +678,21 @@ fn export_resolves_each_file_and_warns_when_some_fit_nothing() {
     assert!(message.contains("1 of 3 files"), "{message}");
     assert!(message.contains("may be misread"), "{message}");
 
+    assert!(
+        message.ends_with("2 exported, 0 skipped, 1 failed\n"),
+        "{message}"
+    );
+
     let message = stderr(&run(&["export", &archer, &standard]));
     assert!(!message.contains("may be misread"), "{message}");
+
+    // A file that fails the named profile may well fit another.
+    for dialect in ["lua5.1-lnum32", PROFILE] {
+        let output = run(&["export", &archer, &standard, "--dialect", dialect]);
+        let message = stderr(&output);
+        assert!(message.ends_with("1 exported, 0 skipped, 1 failed\n"));
+        assert!(!message.contains("fit no known"), "{message}");
+    }
 }
 
 #[test]
