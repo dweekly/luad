@@ -7,6 +7,13 @@ use luad_core::provenance::Confidence;
 
 use crate::opcodes::{Opcode55, RawInstruction55};
 
+/// The last register of a range: `a + count - less`, or 255 where a damaged file goes past
+/// the last register there is.
+fn range_end(a: u8, count: u8, less: u16) -> u8 {
+    let end = (u16::from(a) + u16::from(count)).saturating_sub(less);
+    end.min(255) as u8
+}
+
 /// Lift all physical instructions of a Lua 5.5 prototype into normalized semantic IR.
 pub fn lift_proto_lua55(proto: &Prototype) -> Vec<SemanticInstruction> {
     let mut lifted = Vec::with_capacity(proto.instructions.len());
@@ -177,7 +184,7 @@ fn lift_instruction_55(
             explanation = format!("Set R({}) to true", raw.a);
         }
         Opcode55::Loadnil => {
-            let end_reg = raw.a.saturating_add(raw.b);
+            let end_reg = range_end(raw.a, raw.b, 0);
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Count {
                 value: raw.b as usize + 1,
@@ -473,7 +480,7 @@ fn lift_instruction_55(
             explanation = format!("R({}) := {} R({})", raw.a, op.name(), raw.b);
         }
         Opcode55::Concat => {
-            let end_reg = raw.a.saturating_add(raw.b).saturating_sub(1);
+            let end_reg = range_end(raw.a, raw.b, 1);
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Count {
                 value: raw.b as usize,

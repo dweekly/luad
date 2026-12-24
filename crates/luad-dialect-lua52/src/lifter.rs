@@ -7,6 +7,13 @@ use luad_core::provenance::Confidence;
 
 use crate::opcodes::{Opcode52, RawInstruction52};
 
+/// The last register of a range: `a + count - less`, or 255 where a damaged file goes past
+/// the last register there is.
+fn range_end(a: u8, count: u16, less: u16) -> u8 {
+    let end = (u16::from(a) + count).saturating_sub(less);
+    end.min(255) as u8
+}
+
 /// Lift an entire prototype's instructions into normalized semantic IR.
 #[must_use]
 pub fn lift_proto_lua52(proto: &Prototype) -> Vec<SemanticInstruction> {
@@ -152,13 +159,9 @@ fn lift_instruction_52(
             });
             writes.push(EffectTarget::RegisterRange {
                 start: raw.a,
-                end: raw.a.saturating_add(raw.b as u8),
+                end: range_end(raw.a, raw.b, 0),
             });
-            explanation = format!(
-                "Set nil into R({}..{})",
-                raw.a,
-                raw.a.saturating_add(raw.b as u8)
-            );
+            explanation = format!("Set nil into R({}..{})", raw.a, range_end(raw.a, raw.b, 0));
             citations.push("lua-5.2.4:src/lvm.c:1150".to_string());
         }
         Opcode52::GetUpval => {
@@ -406,13 +409,13 @@ fn lift_instruction_52(
             if raw.b > 1 {
                 reads.push(EffectTarget::RegisterRange {
                     start: raw.a.saturating_add(1),
-                    end: raw.a.saturating_add(raw.b as u8).saturating_sub(1),
+                    end: range_end(raw.a, raw.b, 1),
                 });
             }
             if raw.c > 1 {
                 writes.push(EffectTarget::RegisterRange {
                     start: raw.a,
-                    end: raw.a.saturating_add(raw.c as u8).saturating_sub(2),
+                    end: range_end(raw.a, raw.c, 2),
                 });
             }
             metamethods.push("__call".to_string());
@@ -429,7 +432,7 @@ fn lift_instruction_52(
             if raw.b > 1 {
                 reads.push(EffectTarget::RegisterRange {
                     start: raw.a.saturating_add(1),
-                    end: raw.a.saturating_add(raw.b as u8).saturating_sub(1),
+                    end: range_end(raw.a, raw.b, 1),
                 });
             }
             metamethods.push("__call".to_string());
@@ -445,7 +448,7 @@ fn lift_instruction_52(
             if raw.b > 1 {
                 reads.push(EffectTarget::RegisterRange {
                     start: raw.a,
-                    end: raw.a.saturating_add(raw.b as u8).saturating_sub(2),
+                    end: range_end(raw.a, raw.b, 2),
                 });
             }
             explanation = format!("Return values starting from R({})", raw.a);
@@ -500,7 +503,7 @@ fn lift_instruction_52(
             });
             writes.push(EffectTarget::RegisterRange {
                 start: raw.a.saturating_add(3),
-                end: raw.a.saturating_add(2).saturating_add(raw.c as u8),
+                end: range_end(raw.a, raw.c + 2, 0),
             });
             explanation = format!("Generic for-loop call iterator in R({})", raw.a);
             citations.push("lua-5.2.4:src/lvm.c:1370".to_string());
@@ -536,9 +539,7 @@ fn lift_instruction_52(
             });
             reads.push(EffectTarget::RegisterRange {
                 start: raw.a.saturating_add(1),
-                end: raw
-                    .a
-                    .saturating_add(if raw.b == 0 { 1 } else { raw.b as u8 }),
+                end: range_end(raw.a, raw.b.max(1), 0),
             });
             writes.push(EffectTarget::Register { index: raw.a });
             explanation = format!("Set list elements into table R({})", raw.a);
@@ -563,7 +564,7 @@ fn lift_instruction_52(
             if raw.b > 1 {
                 writes.push(EffectTarget::RegisterRange {
                     start: raw.a,
-                    end: raw.a.saturating_add(raw.b as u8).saturating_sub(2),
+                    end: range_end(raw.a, raw.b, 2),
                 });
             }
             explanation = format!("Load vararg into R({})", raw.a);

@@ -150,3 +150,93 @@ fn every_lifter_and_validator_survives_extreme_operands() {
         }
     }
 }
+
+/// A range ends at its true last register, or at 255 when a damaged file goes past it. B and
+/// C hold 9 bits in Lua 5.2 and 5.3, so their full value counts.
+#[test]
+fn register_ranges_end_where_the_operands_say() {
+    use luad_core::ir::{EffectTarget, SemanticInstruction};
+    use luad_dialect_lua52::Opcode52 as Op52;
+    use luad_dialect_lua53::Opcode53 as Op53;
+    use luad_dialect_lua55::Opcode55 as Op55;
+
+    let lift = |profile: &str, folder: &str, dialect: &dyn Dialect, word: u32| {
+        let bytes = luad_oracle::load_precompiled_fixture(folder, "control_flow", false)
+            .expect("load maintained fixture");
+        let mut reader =
+            SafeReader::with_options(&bytes, 0, ResourceLimits::default(), ParseMode::Strict);
+        let chunk = dialect.decode_chunk(&mut reader).expect("fixture decodes");
+        lift_proto_for_dialect(profile, &with_code(&chunk.main_proto, &[word])).remove(0)
+    };
+    let ranges = |instruction: &SemanticInstruction| -> Vec<(u8, u8)> {
+        let effects = instruction.reads.iter().chain(&instruction.writes);
+        effects
+            .filter_map(|effect| match effect {
+                EffectTarget::RegisterRange { start, end } => Some((*start, *end)),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Opcodes in 5.2 and 5.3, then A, B, C and the ranges read and written.
+    type Case = (Op52, Op53, u32, u32, u32, &'static [(u8, u8)]);
+    let cases: [Case; 17] = [
+        (Op52::LoadNil, Op53::LoadNil, 3, 2, 0, &[(3, 5)]),
+        (Op52::LoadNil, Op53::LoadNil, 0, 256, 0, &[(0, 255)]),
+        (Op52::Return, Op53::Return, 3, 3, 0, &[(3, 4)]),
+        (Op52::Return, Op53::Return, 254, 2, 0, &[(254, 254)]),
+        (Op52::Return, Op53::Return, 255, 2, 0, &[(255, 255)]),
+        (Op52::Return, Op53::Return, 0, 257, 0, &[(0, 255)]),
+        (Op52::Call, Op53::Call, 1, 3, 3, &[(2, 3), (1, 2)]),
+        (Op52::Call, Op53::Call, 1, 256, 1, &[(2, 255)]),
+        (Op52::Call, Op53::Call, 254, 2, 2, &[(255, 255), (254, 254)]),
+        (Op52::TailCall, Op53::TailCall, 1, 3, 0, &[(2, 3)]),
+        (Op52::TailCall, Op53::TailCall, 254, 2, 0, &[(255, 255)]),
+        (Op52::VarArg, Op53::VarArg, 3, 3, 0, &[(3, 4)]),
+        (Op52::VarArg, Op53::VarArg, 254, 2, 0, &[(254, 254)]),
+        (Op52::SetList, Op53::SetList, 3, 2, 1, &[(4, 5)]),
+        (Op52::SetList, Op53::SetList, 1, 256, 1, &[(2, 255)]),
+        (Op52::TForCall, Op53::TForCall, 3, 0, 2, &[(3, 5), (6, 7)]),
+        (
+            Op52::TForCall,
+            Op53::TForCall,
+            1,
+            0,
+            256,
+            &[(1, 3), (4, 255)],
+        ),
+    ];
+    for (op52, op53, a, b, c, expected) in cases {
+        let name = format!("{op52:?} A={a} B={b} C={c}");
+        let lifted = lift(
+            "lua5.2",
+            "lua52",
+            &Lua52Dialect,
+            word_51(op52 as u32, a, b, c),
+        );
+        assert_eq!(ranges(&lifted), expected, "5.2 {name}");
+        let lifted = lift(
+            "lua5.3",
+            "lua53",
+            &Lua53Dialect,
+            word_51(op53 as u32, a, b, c),
+        );
+        assert_eq!(ranges(&lifted), expected, "5.3 {name}");
+    }
+
+    for (op, a, b, expected) in [
+        (Op55::Loadnil, 3, 2, (3, 5)),
+        (Op55::Loadnil, 254, 3, (254, 255)),
+        (Op55::Concat, 3, 2, (3, 4)),
+        (Op55::Concat, 254, 2, (254, 255)),
+        (Op55::Concat, 255, 1, (255, 255)),
+    ] {
+        let lifted = lift(
+            "lua5.5",
+            "lua55",
+            &Lua55Dialect,
+            word_54(op as u32, a, b, 0, 0),
+        );
+        assert_eq!(ranges(&lifted), [expected], "5.5 {op:?} A={a} B={b}");
+    }
+}

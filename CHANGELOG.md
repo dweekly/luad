@@ -7,6 +7,7 @@ is promoted to a supported tier and no interface carries a compatibility promise
 
 - On a damaged Lua 5.2, 5.3 or 5.5 file, a register range that runs past R(255) no longer
   wraps around to R(0) in `validate` messages. Debug builds stopped with a panic instead.
+  In the Rust library, the lifters for these versions now end such a range at 255.
 
 ## 0.5.0 — 2026-12-24
 
