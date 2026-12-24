@@ -681,7 +681,7 @@ fn comparison_debug_exclusion_and_provenance_invariance() {
         |c| c.main_proto.line_info[0] = 2,
         |c| c.main_proto.abs_line_info[0].line += 1,
         |c| c.main_proto.abs_line_info[0].pc += 1,
-        |c| c.main_proto.loc_vars[0].name.raw_bytes[0] ^= 1,
+        |c| std::sync::Arc::make_mut(&mut c.main_proto.loc_vars[0].name.raw_bytes)[0] ^= 1,
         |c| c.main_proto.loc_vars[0].startpc += 1,
         |c| c.main_proto.loc_vars[0].endpc += 1,
         |c| c.main_proto.protos[0].upvalues[0].name = Some(LuaString::from_bytes(b"other")),
@@ -696,7 +696,7 @@ fn comparison_debug_exclusion_and_provenance_invariance() {
         }
     }
     fn relocate(p: &mut Prototype) {
-        p.path = luad_core::id::ProtoPath(vec![9]);
+        p.path = luad_core::id::ProtoPath::from(vec![9]);
         p.id = StableId::Chunk;
         p.source.byte_offset += 900;
         if let Some(s) = &mut p.source_name {
@@ -809,9 +809,104 @@ fn comparison_preserves_operand_and_companion_words_without_large_lift() {
     assert!(diff_chunks(&large, &large, true, false).is_identical);
     let mut other = large.clone();
     if let ConstantValue::ShortString(s) = &mut other.main_proto.constants[0].value {
-        s.raw_bytes[1_999_999] = b'b';
+        std::sync::Arc::make_mut(&mut s.raw_bytes)[1_999_999] = b'b';
     }
     let diff = diff_chunks(&large, &other, true, false);
     assert!(!diff.is_identical);
     assert!(diff.proto_diffs[0].constant_diffs[0].len() < 400);
+}
+
+/// Every instruction that always sends control elsewhere has exactly one successor, and the
+/// instruction after it is reached only by the branches that really lead there.
+#[test]
+fn test_cfg_has_no_edge_past_instructions_that_always_transfer() {
+    let source = "local t, a, b = ...\n\
+                  for k in pairs(t) do print(k) end\n\
+                  for i = 1, 3 do print(i) end\n\
+                  local x = a == b\n\
+                  print(x)\n";
+    let lua51 = luad_oracle::compile_and_parse_lua51(source, false).expect("Lua 5.1 chunk");
+    let lua54 = luad_oracle::compile_and_parse_lua54(source, false).expect("Lua 5.4 chunk");
+    for (chunk, always, sometimes) in [
+        (&lua51, ["FORPREP", "LOADBOOL"], ["FORLOOP", "TFORLOOP"]),
+        (&lua54, ["TFORPREP", "LFALSESKIP"], ["FORPREP", "TFORLOOP"]),
+    ] {
+        let lifted = luad_analysis::lift_proto_for_dialect(&chunk.dialect, &chunk.main_proto);
+        let cfg = ControlFlowGraph::build(&chunk.main_proto, &lifted);
+        let successors = |mnemonic: &str| {
+            let block = cfg
+                .blocks
+                .iter()
+                .find(|block| {
+                    let last = *block.instruction_pcs.last().expect("non-empty block");
+                    lifted[last].mnemonic == mnemonic
+                })
+                .unwrap_or_else(|| panic!("no block ends with {mnemonic}"));
+            (block, block.successors.clone())
+        };
+        for mnemonic in always {
+            let (block, edges) = successors(mnemonic);
+            assert_eq!(edges.len(), 1, "{} {mnemonic}: {edges:?}", chunk.dialect);
+            assert_eq!(edges[0].kind, luad_analysis::CfgEdgeKind::UnconditionalJump);
+            assert!(edges[0].to_block > block.index + 1);
+            assert!(!cfg.blocks[block.index + 1]
+                .predecessors
+                .contains(&block.index));
+        }
+        for mnemonic in sometimes {
+            let (_, edges) = successors(mnemonic);
+            assert_eq!(edges.len(), 2, "{} {mnemonic}: {edges:?}", chunk.dialect);
+        }
+    }
+}
+
+#[test]
+fn test_loadbool_that_skips_reaches_its_target_in_lua52_and_lua53() {
+    let source = "local a, b = ...; local x = a == b; print(x)";
+    let lua52 = luad_oracle::compile_and_parse_lua52(source, false).expect("Lua 5.2 chunk");
+    let lua53 = luad_oracle::compile_and_parse_lua53(source, false).expect("Lua 5.3 chunk");
+    for (chunk, lifted) in [
+        (
+            &lua52,
+            luad_dialect_lua52::lifter::lift_proto_lua52(&lua52.main_proto),
+        ),
+        (
+            &lua53,
+            luad_dialect_lua53::lifter::lift_proto_lua53(&lua53.main_proto),
+        ),
+    ] {
+        let cfg = ControlFlowGraph::build(&chunk.main_proto, &lifted);
+        let skipping = lifted
+            .iter()
+            .find(|instruction| instruction.mnemonic == "LOADBOOL" && instruction.always_transfers)
+            .expect("a LOADBOOL that skips");
+        let block = cfg
+            .blocks
+            .iter()
+            .find(|block| block.instruction_pcs.last() == Some(&skipping.pc))
+            .expect("the skip ends its block");
+        assert_eq!(block.successors.len(), 1, "{}", chunk.dialect);
+        let target = &cfg.blocks[block.successors[0].to_block];
+        assert_eq!(target.instruction_pcs.first(), Some(&(skipping.pc + 2)));
+    }
+}
+
+#[test]
+fn test_always_transfers_survives_serialization() {
+    let chunk = luad_oracle::compile_and_parse_lua51("for i = 1, 3 do print(i) end", false)
+        .expect("Lua 5.1 chunk");
+    let lifted = luad_analysis::lift_proto_for_dialect(&chunk.dialect, &chunk.main_proto);
+    assert!(lifted
+        .iter()
+        .any(|instruction| instruction.always_transfers));
+    for instruction in &lifted {
+        let json = serde_json::to_value(instruction).expect("serialize");
+        assert_eq!(
+            json.get("always_transfers").is_some(),
+            instruction.always_transfers
+        );
+        let back: luad_core::SemanticInstruction =
+            serde_json::from_value(json).expect("deserialize");
+        assert_eq!(back.always_transfers, instruction.always_transfers);
+    }
 }

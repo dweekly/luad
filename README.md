@@ -263,12 +263,14 @@ interpreted correctly or that every vendor layout works. The
 something is exploitable, or keep notes between runs. Other tools do those jobs, and
 [the roadmap](ROADMAP.md) suggests which.
 
-Memory use isn't bounded by file size alone. Each instruction that uses a constant gets its
-own copy of it in structured output, so a hostile file that uses one large string many
-times can take far more memory than its size: a 1 MB file took about 2 GB in a test, and
-4 GB with `disasm --effects`. JSON from `inspect` also repeats the bytes of each nested
-function in every function around it: another 1 MB file produced about 800 MB. Run
-luad under a memory limit on files you don't trust.
+Commands that only read a file, such as `disasm` and `inspect`, keep memory in line with its
+size: a 4 MB file that holds nothing but a million calls took 180 MB. The commands that follow
+values through Lua 5.1 code can still need far more. In our tests, `callees` and `origins` took
+2 to 2.6 GB on a 400 KB file built from 100,000 tiny blocks, `export` took 2 GB on a 96 KB file
+that stores and calls one name 8,000 times, and some files under 100 KB kept `callees` or
+`origins` busy for more than 40 seconds. Text and JSON output can also be far larger than the
+input, because each instruction repeats the constant it uses. Run luad under time, memory and
+output limits on files you don't trust.
 
 "Valid" from `luad validate` means the file fits the selected format and passes the
 listed checks. It doesn't mean the chunk is safe to run, or tell you who made it.
@@ -324,7 +326,7 @@ delete the document in the same change and update this index.
 | [`CHANGELOG.md`](CHANGELOG.md) | Backward-facing record of released and unreleased user-visible changes. | 2026-12-24 | Every user-visible change or release; never use it as a forward plan. |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributor verification commands, test taxonomy, fixture provenance, and definition of done. | 2026-10-22 | Toolchain, test commands, gates, fixture policy, or contribution workflow changes. |
 | [`PRD.md`](PRD.md) | Community and firmware users, factual-composition requirements, scope, and release outcomes. | 2026-10-22 | Target users, workflows, factual boundary, prior-art claims, or product requirements change. |
-| [`ROADMAP.md`](ROADMAP.md) | Ordered outcomes for reliable answers, the firmware consumer, public workflows, outside utility trials, announcement, and stabilization. | 2026-10-28 | A milestone closes, user evidence changes priorities, or scope, dependencies, release boundaries, or stop conditions change. |
+| [`ROADMAP.md`](ROADMAP.md) | Ordered outcomes for reliable answers, the firmware consumer, public workflows, outside utility trials, announcement, and stabilization. | 2026-12-24 | A milestone closes, user evidence changes priorities, or scope, dependencies, release boundaries, or stop conditions change. |
 | [`SECURITY.md`](SECURITY.md) | Supported-version policy, the planned 1.0 target matrix, vulnerability reporting, and hostile-input threat model. | 2026-09-16 | Support policy, the planned target matrix, reporting channel, trust boundary, or threat model changes. |
 | [`docs/ROADMAP-1.0.md`](docs/ROADMAP-1.0.md) | Stable-release qualification obligations, exact targets, minimal machine contract, hostile-input evidence, and transfer. | 2026-10-22 | The stable target set, qualified surface, acceptance obligations, or qualification lifecycle changes. |
 | [`docs/BRINGUP.md`](docs/BRINGUP.md) | Setup for a developer machine, a self-hosted Actions runner, and a release builder, with the owning file for every tool pin. | 2026-10-22 | A tool pin, its owning file, the doctor's checks, runner prerequisites, labels or security boundary, or the release dry-run and rehearsal entry points change. |

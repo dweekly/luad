@@ -5,8 +5,7 @@ use std::io;
 
 /// Print serialized JSON value to writer.
 pub fn print_json<T: Serialize, W: io::Write>(value: &T, writer: &mut W) -> io::Result<()> {
-    if let Ok(json_str) = serde_json::to_string_pretty(value) {
-        writeln!(writer, "{json_str}")?;
-    }
-    Ok(())
+    // Written as it is encoded: the text can be far larger than the value it comes from.
+    serde_json::to_writer_pretty(&mut *writer, value)?;
+    writeln!(writer)
 }

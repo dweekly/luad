@@ -1,6 +1,8 @@
 //! Lossless AST model representing parsed Lua chunks, headers, prototypes, constants,
 //! code, upvalues, and debug metadata.
 
+use std::sync::Arc;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -9,13 +11,16 @@ use crate::id::{ProtoPath, StableId};
 use crate::provenance::SourceLocation;
 use crate::scalar;
 
+// Clones share both buffers. Every instruction that names a constant or an upvalue carries a
+// clone, so owned buffers would let a small file with one long string use gigabytes. This is
+// not a doc comment because doc comments become part of the published schema.
 /// A lossless Lua string retaining exact byte contents along with escaped display representation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 pub struct LuaString {
     /// Raw byte sequence of the string.
-    pub raw_bytes: Vec<u8>,
+    pub raw_bytes: Arc<[u8]>,
     /// Escaped ASCII/UTF-8 representation suitable for human inspection.
-    pub display: String,
+    pub display: Arc<str>,
     /// Whether the string is valid UTF-8.
     pub is_utf8: bool,
 }
@@ -27,8 +32,8 @@ impl LuaString {
         let is_utf8 = std::str::from_utf8(bytes).is_ok();
         let display = scalar::escape_bytes(bytes);
         Self {
-            raw_bytes: bytes.to_vec(),
-            display,
+            raw_bytes: Arc::from(bytes),
+            display: Arc::from(display),
             is_utf8,
         }
     }

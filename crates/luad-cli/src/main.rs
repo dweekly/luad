@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use clap::{CommandFactory, Parser};
 use colored::Colorize;
@@ -13,6 +14,7 @@ use sha2::{Digest, Sha256};
 mod args;
 mod callers;
 mod exit_codes;
+mod listing;
 mod render;
 
 use args::{
@@ -21,13 +23,13 @@ use args::{
     OutputFormat, QueryArgs, SchemaArgs, ValidateArgs, XrefsArgs,
 };
 use exit_codes::ExitCode;
+use listing::{ProtoListing, TreeListing};
 use luad_analysis::{
     execute_query, validate_for_analysis, validate_target, ControlFlowGraph, QueryResponse,
     XrefIndex, XrefResponse,
 };
 use luad_core::diagnostic::{Diagnostic, DiagnosticCategory, Severity, Verdict};
 use luad_core::dialect::{ResolvedInterpretation, SelectionMode};
-use luad_core::disasm::DisassembledPrototype;
 use luad_core::envelope::{
     AnalysisConfiguration, ExportEndRecord, ExportStartRecord, FileEndRecord, FileStartRecord,
     InputIdentity, JsonlDataRecord, JsonlMetadataRecord, JsonlRecordContext, JsonlSummaryRecord,
@@ -383,13 +385,6 @@ fn failed_validation_exit(chunk: &Chunk) -> Option<ExitCode> {
         Verdict::Invalid => Some(ExitCode::InvalidInput),
         _ => None,
     }
-}
-
-fn error_diagnostic_count(diagnostics: &[Diagnostic]) -> usize {
-    diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .count()
 }
 
 /// Most diagnostics a chunk keeps. A full list may have dropped some.
@@ -753,13 +748,7 @@ fn handle_inspect(args: InspectArgs, writer: &mut impl io::Write) -> io::Result<
     match args.format {
         OutputFormat::Text => render::render_inspect(&chunk, args.summary, writer)?,
         OutputFormat::Json => {
-            let doc = wrap_document(
-                identity,
-                interp,
-                config,
-                chunk.clone(),
-                chunk.diagnostics.clone(),
-            );
+            let doc = wrap_document(identity, interp, config, &chunk, chunk.diagnostics.clone());
             render::print_json(&doc, writer)?;
         }
         OutputFormat::Jsonl => {
@@ -771,33 +760,21 @@ fn handle_inspect(args: InspectArgs, writer: &mut impl io::Write) -> io::Result<
                 interpretation: interp.clone(),
                 analysis_configuration: config,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&meta).unwrap_or_default()
-            )?;
+            render::print_json_line(&meta, writer)?;
             let context = JsonlRecordContext::successful(identity, interp);
             let data_rec = JsonlDataRecord {
                 record_type: "chunk".to_string(),
                 context,
-                data: chunk.clone(),
+                data: &chunk,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&data_rec).unwrap_or_default()
-            )?;
+            render::print_json_line(&data_rec, writer)?;
             let summary = JsonlSummaryRecord {
                 record_type: "summary".to_string(),
                 total_records: 1,
                 diagnostic_count: chunk.diagnostics.len(),
                 is_truncated: false,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&summary).unwrap_or_default()
-            )?;
+            render::print_json_line(&summary, writer)?;
         }
         OutputFormat::Dot => {
             eprintln!("{}: DOT format not supported for inspect", "error".red());
@@ -814,19 +791,6 @@ fn has_structured_disassembly(dialect: &str) -> bool {
 
 fn has_unverified_text_disassembly(dialect: &str) -> bool {
     matches!(dialect, "lua5.2" | "lua5.3" | "lua5.5")
-}
-
-fn get_disasm_proto(
-    dialect: &str,
-    proto: &luad_core::model::Prototype,
-) -> Option<DisassembledPrototype> {
-    match dialect {
-        "lua5.4" => Some(luad_dialect_lua54::disassemble_proto_lua54(proto)),
-        profile if luad_dialect_lua51::is_lua51_profile(profile) => {
-            Some(luad_dialect_lua51::disassemble_proto_lua51(proto))
-        }
-        _ => None,
-    }
 }
 
 fn unavailable_disassembly(chunk: &Chunk) -> Diagnostic {
@@ -926,14 +890,14 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
         return Ok(finish_with_validity(&args.file, &chunk));
     }
 
-    let Some(disasm_proto) = get_disasm_proto(&chunk.dialect, target_proto) else {
+    let Some(listing) = TreeListing::new(&chunk.dialect, target_proto) else {
         return Ok(report_unavailable_disassembly(&chunk));
     };
 
-    let mut diagnostics = disasm_proto.diagnostics.clone();
+    let mut diagnostics = listing.diagnostics().to_vec();
     if failed_validation_exit(&chunk).is_some() {
         let present: std::collections::HashSet<&Diagnostic> =
-            disasm_proto.diagnostics.iter().collect();
+            listing.diagnostics().iter().collect();
         diagnostics.extend(
             chunk
                 .diagnostics
@@ -955,7 +919,7 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
             )?;
         }
         OutputFormat::Json => {
-            let doc = wrap_document(identity, interp, config, disasm_proto.clone(), diagnostics);
+            let doc = wrap_document(identity, interp, config, &listing, diagnostics);
             render::print_json(&doc, writer)?;
         }
         OutputFormat::Jsonl => {
@@ -967,35 +931,25 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
                 interpretation: interp.clone(),
                 analysis_configuration: config,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&meta).unwrap_or_default()
-            )?;
+            render::print_json_line(&meta, writer)?;
             let context = JsonlRecordContext::successful(identity, interp);
-            for inst in &disasm_proto.instructions {
+            let rows = ProtoListing::new(&chunk.dialect, target_proto)
+                .expect("the tree listing exists for this dialect");
+            for inst in rows.instructions() {
                 let rec = JsonlDataRecord {
                     record_type: "instruction".to_string(),
                     context: context.clone(),
-                    data: inst.clone(),
+                    data: inst,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&rec).unwrap_or_default()
-                )?;
+                render::print_json_line(&rec, writer)?;
             }
             let summary = JsonlSummaryRecord {
                 record_type: "summary".to_string(),
-                total_records: disasm_proto.instructions.len(),
-                diagnostic_count: diagnostics.len(),
+                total_records: target_proto.instructions.len(),
+                diagnostic_count: diagnostics.len() + listing.dropped_diagnostics(),
                 is_truncated: false,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&summary).unwrap_or_default()
-            )?;
+            render::print_json_line(&summary, writer)?;
         }
         OutputFormat::Dot => {
             eprintln!(
@@ -1006,7 +960,7 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
         }
     }
 
-    let errors = error_diagnostic_count(&disasm_proto.diagnostics);
+    let errors = listing.error_count();
     if failed_validation_exit(&chunk).is_none() && errors > 0 {
         eprintln!(
             "{}: {}: disassembly as '{}' found {errors} errors; the output may be wrong",
@@ -1279,7 +1233,7 @@ fn handle_schema(args: SchemaArgs, writer: &mut impl io::Write) -> io::Result<Ex
             )?;
         }
         "disasm" => {
-            let schema = schema_for!(MachineDocument<DisassembledPrototype>);
+            let schema = schema_for!(MachineDocument<luad_core::DisassembledPrototype>);
             writeln!(
                 writer,
                 "{}",
@@ -1379,28 +1333,27 @@ fn handle_explain(args: ExplainArgs, writer: &mut impl io::Write) -> io::Result<
                 return Ok(ExitCode::UsageError);
             };
 
-            let Some(disasm_proto) = get_disasm_proto(&chunk.dialect, target_proto) else {
+            let Some(listing) = ProtoListing::new(&chunk.dialect, target_proto) else {
                 return Ok(report_unavailable_disassembly(&chunk));
             };
-            let disasm_inst = disasm_proto.instructions.get(pc);
-
-            let lifted = luad_analysis::lift_proto_for_dialect(&chunk.dialect, target_proto);
-            let Some(sem_inst) = lifted.get(pc) else {
+            let (Some(sem_inst), Some(disasm_inst)) =
+                (listing.semantic(pc), listing.instruction(pc))
+            else {
                 eprintln!(
                     "{}: Instruction at PC {} not found in prototype '{}' (size {})",
                     "error".red(),
                     pc,
                     proto_id,
-                    lifted.len()
+                    target_proto.instructions.len()
                 );
                 return Ok(ExitCode::UsageError);
             };
 
             match args.format {
                 OutputFormat::Text => {
-                    render::render_explain_instruction(sem_inst, disasm_inst, writer)?
+                    render::render_explain_instruction(&sem_inst, Some(&disasm_inst), writer)?
                 }
-                OutputFormat::Json => render::print_json(sem_inst, writer)?,
+                OutputFormat::Json => render::print_json(&sem_inst, writer)?,
                 OutputFormat::Jsonl => render::print_jsonl(&[sem_inst], writer)?,
                 OutputFormat::Dot => {
                     eprintln!("{}: DOT format not applicable to explain", "error".red());
@@ -1515,11 +1468,7 @@ fn handle_cfg(args: CfgArgs, writer: &mut impl io::Write) -> io::Result<ExitCode
                 interpretation: interp.clone(),
                 analysis_configuration: config,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&meta).unwrap_or_default()
-            )?;
+            render::print_json_line(&meta, writer)?;
             let context = JsonlRecordContext::successful(identity, interp);
             for block in &cfg.blocks {
                 let rec = JsonlDataRecord {
@@ -1527,11 +1476,7 @@ fn handle_cfg(args: CfgArgs, writer: &mut impl io::Write) -> io::Result<ExitCode
                     context: context.clone(),
                     data: block.clone(),
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&rec).unwrap_or_default()
-                )?;
+                render::print_json_line(&rec, writer)?;
             }
             let summary = JsonlSummaryRecord {
                 record_type: "summary".to_string(),
@@ -1539,11 +1484,7 @@ fn handle_cfg(args: CfgArgs, writer: &mut impl io::Write) -> io::Result<ExitCode
                 diagnostic_count: chunk.diagnostics.len(),
                 is_truncated: false,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&summary).unwrap_or_default()
-            )?;
+            render::print_json_line(&summary, writer)?;
         }
         OutputFormat::Dot => write!(writer, "{}", cfg.to_dot())?,
     }
@@ -1599,11 +1540,7 @@ fn handle_callees(args: CalleesArgs, writer: &mut impl io::Write) -> io::Result<
                 interpretation: interp.clone(),
                 analysis_configuration: config,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&metadata).unwrap_or_default()
-            )?;
+            render::print_json_line(&metadata, writer)?;
             let context = JsonlRecordContext::successful(identity, interp);
             for fact in analysis
                 .prototypes
@@ -1615,11 +1552,7 @@ fn handle_callees(args: CalleesArgs, writer: &mut impl io::Write) -> io::Result<
                     context: context.clone(),
                     data: fact,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&record).unwrap_or_default()
-                )?;
+                render::print_json_line(&record, writer)?;
             }
             let summary = JsonlSummaryRecord {
                 record_type: "summary".to_string(),
@@ -1627,11 +1560,7 @@ fn handle_callees(args: CalleesArgs, writer: &mut impl io::Write) -> io::Result<
                 diagnostic_count: chunk.diagnostics.len(),
                 is_truncated: false,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&summary).unwrap_or_default()
-            )?;
+            render::print_json_line(&summary, writer)?;
         }
         OutputFormat::Dot => {
             eprintln!("{}: DOT format not applicable to callees", "error".red());
@@ -1689,11 +1618,7 @@ fn handle_callgraph(args: CallgraphArgs, writer: &mut impl io::Write) -> io::Res
                 interpretation: interpretation.clone(),
                 analysis_configuration: config,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&metadata).unwrap_or_default()
-            )?;
+            render::print_json_line(&metadata, writer)?;
             let context = JsonlRecordContext::successful(identity, interpretation);
             for fact in analysis
                 .prototypes
@@ -1705,11 +1630,7 @@ fn handle_callgraph(args: CallgraphArgs, writer: &mut impl io::Write) -> io::Res
                     context: context.clone(),
                     data: fact,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&record).unwrap_or_default()
-                )?;
+                render::print_json_line(&record, writer)?;
             }
             let summary = JsonlSummaryRecord {
                 record_type: "summary".to_string(),
@@ -1717,11 +1638,7 @@ fn handle_callgraph(args: CallgraphArgs, writer: &mut impl io::Write) -> io::Res
                 diagnostic_count: chunk.diagnostics.len(),
                 is_truncated: false,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&summary).unwrap_or_default()
-            )?;
+            render::print_json_line(&summary, writer)?;
         }
         OutputFormat::Dot => {
             eprintln!("{}: DOT format not applicable to callgraph", "error".red());
@@ -1782,11 +1699,7 @@ fn handle_origins(args: OriginsArgs, writer: &mut impl io::Write) -> io::Result<
                 interpretation: interpretation.clone(),
                 analysis_configuration: config,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&metadata).unwrap_or_default()
-            )?;
+            render::print_json_line(&metadata, writer)?;
             let context = JsonlRecordContext::successful(identity, interpretation);
             for fact in analysis
                 .prototypes
@@ -1798,11 +1711,7 @@ fn handle_origins(args: OriginsArgs, writer: &mut impl io::Write) -> io::Result<
                     context: context.clone(),
                     data: fact,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&record).unwrap_or_default()
-                )?;
+                render::print_json_line(&record, writer)?;
             }
             for fact in analysis
                 .prototypes
@@ -1814,11 +1723,7 @@ fn handle_origins(args: OriginsArgs, writer: &mut impl io::Write) -> io::Result<
                     context: context.clone(),
                     data: fact,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&record).unwrap_or_default()
-                )?;
+                render::print_json_line(&record, writer)?;
             }
             let summary = JsonlSummaryRecord {
                 record_type: "summary".to_string(),
@@ -1826,11 +1731,7 @@ fn handle_origins(args: OriginsArgs, writer: &mut impl io::Write) -> io::Result<
                 diagnostic_count: chunk.diagnostics.len(),
                 is_truncated: false,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&summary).unwrap_or_default()
-            )?;
+            render::print_json_line(&summary, writer)?;
         }
         OutputFormat::Dot => {
             eprintln!("{}: DOT format not applicable to origins", "error".red());
@@ -1962,11 +1863,7 @@ fn handle_xrefs(args: XrefsArgs, writer: &mut impl io::Write) -> io::Result<Exit
                 interpretation: interp.clone(),
                 analysis_configuration: config,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&meta).unwrap_or_default()
-            )?;
+            render::print_json_line(&meta, writer)?;
             let context = JsonlRecordContext::successful(identity, interp);
             for entry in &matching_refs {
                 let rec = JsonlDataRecord {
@@ -1974,11 +1871,7 @@ fn handle_xrefs(args: XrefsArgs, writer: &mut impl io::Write) -> io::Result<Exit
                     context: context.clone(),
                     data: entry.clone(),
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&rec).unwrap_or_default()
-                )?;
+                render::print_json_line(&rec, writer)?;
             }
             let summary = JsonlSummaryRecord {
                 record_type: "summary".to_string(),
@@ -1986,11 +1879,7 @@ fn handle_xrefs(args: XrefsArgs, writer: &mut impl io::Write) -> io::Result<Exit
                 diagnostic_count: chunk.diagnostics.len(),
                 is_truncated: false,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&summary).unwrap_or_default()
-            )?;
+            render::print_json_line(&summary, writer)?;
         }
         OutputFormat::Dot => {
             eprintln!("{}: DOT format not applicable to xrefs", "error".red());
@@ -2057,11 +1946,7 @@ fn handle_query(args: QueryArgs, writer: &mut impl io::Write) -> io::Result<Exit
                         interpretation: interp.clone(),
                         analysis_configuration: config,
                     };
-                    writeln!(
-                        writer,
-                        "{}",
-                        serde_json::to_string(&meta).unwrap_or_default()
-                    )?;
+                    render::print_json_line(&meta, writer)?;
                     let context = JsonlRecordContext::successful(identity, interp);
                     for m in &response.matches {
                         let rec = JsonlDataRecord {
@@ -2069,11 +1954,7 @@ fn handle_query(args: QueryArgs, writer: &mut impl io::Write) -> io::Result<Exit
                             context: context.clone(),
                             data: m.clone(),
                         };
-                        writeln!(
-                            writer,
-                            "{}",
-                            serde_json::to_string(&rec).unwrap_or_default()
-                        )?;
+                        render::print_json_line(&rec, writer)?;
                     }
                     let summary = JsonlSummaryRecord {
                         record_type: "summary".to_string(),
@@ -2081,11 +1962,7 @@ fn handle_query(args: QueryArgs, writer: &mut impl io::Write) -> io::Result<Exit
                         diagnostic_count: chunk.diagnostics.len(),
                         is_truncated: response.is_truncated,
                     };
-                    writeln!(
-                        writer,
-                        "{}",
-                        serde_json::to_string(&summary).unwrap_or_default()
-                    )?;
+                    render::print_json_line(&summary, writer)?;
                 }
                 OutputFormat::Dot => {
                     eprintln!("{}: DOT format not applicable to query", "error".red());
@@ -2163,18 +2040,16 @@ fn handle_batch_query(
     let mut failed_count = 0;
     let mut total_matches = 0;
 
-    writeln!(
-        writer,
-        "{}",
-        serde_json::to_string(&QueryStartRecord {
+    render::print_json_line(
+        &QueryStartRecord {
             record_type: "query_start".to_string(),
             schema_version: JSONL_SCHEMA_VERSION,
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
             total_files: file_paths.len(),
             r#where: args.r#where.clone(),
             limit: args.limit,
-        })
-        .unwrap_or_default()
+        },
+        writer,
     )?;
 
     for path_str in &file_paths {
@@ -2189,11 +2064,7 @@ fn handle_batch_query(
                     byte_length: 0,
                     interpretation: None,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&start_rec).unwrap_or_default()
-                )?;
+                render::print_json_line(&start_rec, writer)?;
                 let diag = Diagnostic::error(
                     "IO-001",
                     DiagnosticCategory::Structure,
@@ -2205,11 +2076,7 @@ fn handle_batch_query(
                     context: JsonlRecordContext::failed_read(),
                     data: diag,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&diag_rec).unwrap_or_default()
-                )?;
+                render::print_json_line(&diag_rec, writer)?;
                 let end_rec = FileEndRecord {
                     record_type: "file_end".to_string(),
                     path: path_str.clone(),
@@ -2221,11 +2088,7 @@ fn handle_batch_query(
                     emitted_fact_count: 0,
                     available_fact_count: 0,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&end_rec).unwrap_or_default()
-                )?;
+                render::print_json_line(&end_rec, writer)?;
                 eprintln!("error: {path_str}: failed to read input file");
                 continue;
             }
@@ -2250,11 +2113,7 @@ fn handle_batch_query(
                     byte_length: bytes.len(),
                     interpretation: None,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&start_rec).unwrap_or_default()
-                )?;
+                render::print_json_line(&start_rec, writer)?;
                 let is_source = looks_like_lua_source(&bytes);
                 let (diag, msg) = if is_source {
                     let msg = format!("Plain Lua source text is unsupported for bytecode query; compile with luac first: '{path_str}'");
@@ -2313,11 +2172,7 @@ fn handle_batch_query(
                     context: JsonlRecordContext::failed_parse(parse_identity),
                     data: diag,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&diag_rec).unwrap_or_default()
-                )?;
+                render::print_json_line(&diag_rec, writer)?;
                 let end_rec = FileEndRecord {
                     record_type: "file_end".to_string(),
                     path: path_str.clone(),
@@ -2333,11 +2188,7 @@ fn handle_batch_query(
                     emitted_fact_count: 0,
                     available_fact_count: 0,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&end_rec).unwrap_or_default()
-                )?;
+                render::print_json_line(&end_rec, writer)?;
                 eprintln!("error: {path_str}: {stderr_reason}");
                 continue;
             }
@@ -2352,23 +2203,15 @@ fn handle_batch_query(
                 byte_length: identity.byte_length,
                 interpretation: Some(interp.clone()),
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&start_rec).unwrap_or_default()
-            )?;
+            render::print_json_line(&start_rec, writer)?;
             let context = JsonlRecordContext::successful(identity.clone(), interp.clone());
             for diag in &diags {
                 let diag_rec = JsonlDataRecord {
                     record_type: "diagnostic".to_string(),
                     context: context.clone(),
-                    data: diag.clone(),
+                    data: diag,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&diag_rec).unwrap_or_default()
-                )?;
+                render::print_json_line(&diag_rec, writer)?;
             }
             let end_rec = FileEndRecord {
                 record_type: "file_end".to_string(),
@@ -2381,26 +2224,20 @@ fn handle_batch_query(
                 emitted_fact_count: 0,
                 available_fact_count: 0,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&end_rec).unwrap_or_default()
-            )?;
+            render::print_json_line(&end_rec, writer)?;
             eprintln!("error: {path_str}: analysis validation failed");
             continue;
         }
 
-        writeln!(
-            writer,
-            "{}",
-            serde_json::to_string(&FileStartRecord {
+        render::print_json_line(
+            &FileStartRecord {
                 record_type: "file_start".to_string(),
                 path: identity.path.clone(),
                 sha256: identity.sha256.clone(),
                 byte_length: identity.byte_length,
                 interpretation: Some(interp.clone()),
-            })
-            .unwrap_or_default()
+            },
+            writer,
         )?;
 
         let query_result = luad_analysis::query::execute_query_with_total(
@@ -2421,20 +2258,16 @@ fn handle_batch_query(
                     e.to_string(),
                 );
                 let context = JsonlRecordContext::successful(identity.clone(), interp);
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&JsonlDataRecord {
+                render::print_json_line(
+                    &JsonlDataRecord {
                         record_type: "diagnostic".to_string(),
                         context,
                         data: diagnostic,
-                    })
-                    .unwrap_or_default()
-                )?;
-                writeln!(
+                    },
                     writer,
-                    "{}",
-                    serde_json::to_string(&FileEndRecord {
+                )?;
+                render::print_json_line(
+                    &FileEndRecord {
                         record_type: "file_end".to_string(),
                         path: identity.path.clone(),
                         status: "failed".to_string(),
@@ -2444,8 +2277,8 @@ fn handle_batch_query(
                         is_truncated: false,
                         emitted_fact_count: 0,
                         available_fact_count: 0,
-                    })
-                    .unwrap_or_default()
+                    },
+                    writer,
                 )?;
                 eprintln!("error: {path_str}: query execution failed");
                 continue;
@@ -2459,24 +2292,16 @@ fn handle_batch_query(
                 context: context.clone(),
                 data: m.clone(),
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&rec).unwrap_or_default()
-            )?;
+            render::print_json_line(&rec, writer)?;
         }
 
         for diag in &chunk.diagnostics {
             let rec = JsonlDataRecord {
                 record_type: "diagnostic".to_string(),
                 context: context.clone(),
-                data: diag.clone(),
+                data: diag,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&rec).unwrap_or_default()
-            )?;
+            render::print_json_line(&rec, writer)?;
         }
 
         succeeded_count += 1;
@@ -2493,25 +2318,19 @@ fn handle_batch_query(
             emitted_fact_count: response.matches.len(),
             available_fact_count,
         };
-        writeln!(
-            writer,
-            "{}",
-            serde_json::to_string(&end_rec).unwrap_or_default()
-        )?;
+        render::print_json_line(&end_rec, writer)?;
     }
 
-    writeln!(
-        writer,
-        "{}",
-        serde_json::to_string(&QueryEndRecord {
+    render::print_json_line(
+        &QueryEndRecord {
             record_type: "query_end".to_string(),
             files_processed: file_paths.len(),
             files_succeeded: succeeded_count,
             files_skipped: skipped_count,
             files_failed: failed_count,
             total_matches,
-        })
-        .unwrap_or_default()
+        },
+        writer,
     )?;
 
     eprintln!(
@@ -2588,11 +2407,7 @@ fn handle_diff(args: DiffArgs, writer: &mut impl io::Write) -> io::Result<ExitCo
                 interpretation: interp.clone(),
                 analysis_configuration: config,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&meta).unwrap_or_default()
-            )?;
+            render::print_json_line(&meta, writer)?;
             let context = JsonlRecordContext::successful(identity, interp);
             let mut record_count = 0;
             // The existing JSONL diff family carries chunk-wide changes in the
@@ -2624,11 +2439,7 @@ fn handle_diff(args: DiffArgs, writer: &mut impl io::Write) -> io::Result<ExitCo
                     context: context.clone(),
                     data: proto_diff,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&rec).unwrap_or_default()
-                )?;
+                render::print_json_line(&rec, writer)?;
                 record_count += 1;
             }
             let summary = JsonlSummaryRecord {
@@ -2637,11 +2448,7 @@ fn handle_diff(args: DiffArgs, writer: &mut impl io::Write) -> io::Result<ExitCo
                 diagnostic_count: 0,
                 is_truncated: false,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&summary).unwrap_or_default()
-            )?;
+            render::print_json_line(&summary, writer)?;
         }
         OutputFormat::Dot => {
             eprintln!("{}: DOT format not applicable to diff", "error".red());
@@ -2767,7 +2574,7 @@ impl ExportFactSelection {
 struct ExportProtoMeta {
     id: StableId,
     path: ProtoPath,
-    source_name: Option<String>,
+    source_name: Option<Arc<str>>,
     line_defined: usize,
     last_line_defined: usize,
     numparams: usize,
@@ -2898,11 +2705,7 @@ impl<'a, W: io::Write> FactEmitter<'a, W> {
             context: self.context.clone(),
             data,
         };
-        writeln!(
-            self.writer,
-            "{}",
-            serde_json::to_string(&rec).unwrap_or_default()
-        )?;
+        render::print_json_line(&rec, self.writer)?;
         self.emitted_count += 1;
         Ok(true)
     }
@@ -2916,11 +2719,7 @@ impl<'a, W: io::Write> FactEmitter<'a, W> {
             context: self.context.clone(),
             data: inst,
         };
-        writeln!(
-            self.writer,
-            "{}",
-            serde_json::to_string(&rec).unwrap_or_default()
-        )?;
+        render::print_json_line(&rec, self.writer)?;
         self.emitted_count += 1;
         self.instruction_count += 1;
         Ok(true)
@@ -2949,7 +2748,7 @@ fn count_available_facts_proto_tree(proto: &Prototype, selection: &ExportFactSel
 
 fn emit_export_proto_tree<W: io::Write>(
     proto: &Prototype,
-    disasm: Option<&DisassembledPrototype>,
+    dialect: &str,
     identities: &BTreeMap<StableId, luad_analysis::PrototypeIdentityFact>,
     selection: &ExportFactSelection,
     emitter: &mut FactEmitter<'_, W>,
@@ -2987,11 +2786,10 @@ fn emit_export_proto_tree<W: io::Write>(
     }
 
     if selection.includes(ExportFactFamily::Instruction) {
-        for inst in &disasm
-            .expect("selected instruction facts require disassembly")
-            .instructions
-        {
-            if !emitter.emit_instruction(inst)? {
+        let listing = ProtoListing::new(dialect, proto)
+            .expect("selected instruction facts require disassembly");
+        for inst in listing.instructions() {
+            if !emitter.emit_instruction(&inst)? {
                 return Ok(());
             }
         }
@@ -3013,12 +2811,11 @@ fn emit_export_proto_tree<W: io::Write>(
         }
     }
 
-    for (index, child) in proto.protos.iter().enumerate() {
+    for child in &proto.protos {
         if !emitter.should_emit() {
             return Ok(());
         }
-        let child_disasm = disasm.map(|parent| &parent.child_protos[index]);
-        emit_export_proto_tree(child, child_disasm, identities, selection, emitter)?;
+        emit_export_proto_tree(child, dialect, identities, selection, emitter)?;
     }
 
     Ok(())
@@ -3123,17 +2920,15 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
     let (mut lnum32_fit, mut lnum32_unfit, mut lnum32_undecided) = (0_usize, 0_usize, 0_usize);
     let mut total_instructions = 0;
 
-    writeln!(
-        writer,
-        "{}",
-        serde_json::to_string(&ExportStartRecord {
+    render::print_json_line(
+        &ExportStartRecord {
             record_type: "export_start".to_string(),
             schema_version: JSONL_SCHEMA_VERSION,
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
             total_files: file_paths.len(),
             fact_families: fact_selection.explicit_names(),
-        })
-        .unwrap_or_default()
+        },
+        writer,
     )?;
 
     for path_str in &file_paths {
@@ -3148,11 +2943,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     byte_length: 0,
                     interpretation: None,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&start_rec).unwrap_or_default()
-                )?;
+                render::print_json_line(&start_rec, writer)?;
                 let diag = Diagnostic::error(
                     "IO-001",
                     DiagnosticCategory::Structure,
@@ -3164,11 +2955,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     context: JsonlRecordContext::failed_read(),
                     data: diag,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&diag_rec).unwrap_or_default()
-                )?;
+                render::print_json_line(&diag_rec, writer)?;
                 let end_rec = FileEndRecord {
                     record_type: "file_end".to_string(),
                     path: path_str.clone(),
@@ -3180,11 +2967,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     emitted_fact_count: 0,
                     available_fact_count: 0,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&end_rec).unwrap_or_default()
-                )?;
+                render::print_json_line(&end_rec, writer)?;
                 eprintln!("error: {path_str}: failed to read input file");
                 continue;
             }
@@ -3209,11 +2992,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     byte_length: bytes.len(),
                     interpretation: None,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&start_rec).unwrap_or_default()
-                )?;
+                render::print_json_line(&start_rec, writer)?;
                 let is_source = looks_like_lua_source(&bytes);
                 let (diag, msg) = if is_source {
                     let msg = format!("Plain Lua source text is unsupported for bytecode export; compile with luac first: '{path_str}'");
@@ -3272,11 +3051,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     context: JsonlRecordContext::failed_parse(parse_identity),
                     data: diag,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&diag_rec).unwrap_or_default()
-                )?;
+                render::print_json_line(&diag_rec, writer)?;
                 let end_rec = FileEndRecord {
                     record_type: "file_end".to_string(),
                     path: path_str.clone(),
@@ -3292,27 +3067,21 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     emitted_fact_count: 0,
                     available_fact_count: 0,
                 };
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&end_rec).unwrap_or_default()
-                )?;
+                render::print_json_line(&end_rec, writer)?;
                 eprintln!("error: {path_str}: {stderr_reason}");
                 continue;
             }
         };
 
-        writeln!(
-            writer,
-            "{}",
-            serde_json::to_string(&FileStartRecord {
+        render::print_json_line(
+            &FileStartRecord {
                 record_type: "file_start".to_string(),
                 path: identity.path.clone(),
                 sha256: identity.sha256.clone(),
                 byte_length: identity.byte_length,
                 interpretation: Some(interp.clone()),
-            })
-            .unwrap_or_default()
+            },
+            writer,
         )?;
 
         if interp.selection_mode == SelectionMode::Inferred {
@@ -3356,21 +3125,17 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                 if classify_diagnostic(item) == ExitCode::LimitExceeded {
                     any_limit_exceeded = true;
                 }
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&JsonlDataRecord {
+                render::print_json_line(
+                    &JsonlDataRecord {
                         record_type: "diagnostic".to_string(),
                         context: context.clone(),
                         data: item,
-                    })
-                    .unwrap_or_default()
+                    },
+                    writer,
                 )?;
             }
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&FileEndRecord {
+            render::print_json_line(
+                &FileEndRecord {
                     record_type: "file_end".to_string(),
                     path: identity.path.clone(),
                     status: "failed".to_string(),
@@ -3380,8 +3145,8 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     is_truncated: false,
                     emitted_fact_count: 0,
                     available_fact_count: 0,
-                })
-                .unwrap_or_default()
+                },
+                writer,
             )?;
             eprintln!("error: {}: {message}", identity.path);
             continue;
@@ -3413,21 +3178,17 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                 if classify_diagnostic(item) == ExitCode::LimitExceeded {
                     any_limit_exceeded = true;
                 }
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::to_string(&JsonlDataRecord {
+                render::print_json_line(
+                    &JsonlDataRecord {
                         record_type: "diagnostic".to_string(),
                         context: context.clone(),
                         data: item,
-                    })
-                    .unwrap_or_default()
+                    },
+                    writer,
                 )?;
             }
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&FileEndRecord {
+            render::print_json_line(
+                &FileEndRecord {
                     record_type: "file_end".to_string(),
                     path: identity.path.clone(),
                     status: "failed".to_string(),
@@ -3437,17 +3198,12 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     is_truncated: false,
                     emitted_fact_count: 0,
                     available_fact_count: 0,
-                })
-                .unwrap_or_default()
+                },
+                writer,
             )?;
             eprintln!("error: {}: {message}", identity.path);
             continue;
         }
-        let disasm = if fact_selection.includes(ExportFactFamily::Instruction) {
-            get_disasm_proto(&chunk.dialect, &chunk.main_proto)
-        } else {
-            None
-        };
         let is_lua51_profile = luad_dialect_lua51::is_lua51_profile(&chunk.dialect);
         let prototype_identity_analysis =
             if fact_selection.includes(ExportFactFamily::PrototypeIdentity) && is_lua51_profile {
@@ -3462,20 +3218,16 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                             error.to_string(),
                         );
                         let context = JsonlRecordContext::successful(identity.clone(), interp);
-                        writeln!(
-                            writer,
-                            "{}",
-                            serde_json::to_string(&JsonlDataRecord {
+                        render::print_json_line(
+                            &JsonlDataRecord {
                                 record_type: "diagnostic".to_string(),
                                 context,
                                 data: diagnostic,
-                            })
-                            .unwrap_or_default()
-                        )?;
-                        writeln!(
+                            },
                             writer,
-                            "{}",
-                            serde_json::to_string(&FileEndRecord {
+                        )?;
+                        render::print_json_line(
+                            &FileEndRecord {
                                 record_type: "file_end".to_string(),
                                 path: identity.path.clone(),
                                 status: "failed".to_string(),
@@ -3485,8 +3237,8 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                                 is_truncated: false,
                                 emitted_fact_count: 0,
                                 available_fact_count: 0,
-                            })
-                            .unwrap_or_default()
+                            },
+                            writer,
                         )?;
                         eprintln!("error: {path_str}: prototype identity analysis failed");
                         continue;
@@ -3573,7 +3325,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
         if fact_selection.includes_proto_tree_family() {
             emit_export_proto_tree(
                 &chunk.main_proto,
-                disasm.as_ref(),
+                &chunk.dialect,
                 &prototype_identities,
                 &fact_selection,
                 &mut emitter,
@@ -3653,13 +3405,9 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
             let rec = JsonlDataRecord {
                 record_type: "diagnostic".to_string(),
                 context: context.clone(),
-                data: diag.clone(),
+                data: diag,
             };
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&rec).unwrap_or_default()
-            )?;
+            render::print_json_line(&rec, writer)?;
         }
 
         succeeded_count += 1;
@@ -3677,25 +3425,19 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
             emitted_fact_count: emitted_count,
             available_fact_count,
         };
-        writeln!(
-            writer,
-            "{}",
-            serde_json::to_string(&end_rec).unwrap_or_default()
-        )?;
+        render::print_json_line(&end_rec, writer)?;
     }
 
-    writeln!(
-        writer,
-        "{}",
-        serde_json::to_string(&ExportEndRecord {
+    render::print_json_line(
+        &ExportEndRecord {
             record_type: "export_end".to_string(),
             files_processed: file_paths.len(),
             files_succeeded: succeeded_count,
             files_skipped: skipped_count,
             files_failed: failed_count,
             total_instructions,
-        })
-        .unwrap_or_default()
+        },
+        writer,
     )?;
 
     for (profile, count) in inferred {
@@ -3836,7 +3578,7 @@ mod tests {
             source: luad_core::SourceLocation {
                 byte_offset: 0,
                 byte_length: 4,
-                raw_hex: "00000000".to_string(),
+                raw_hex: "00000000".parse().unwrap(),
             },
             diagnostics: vec![],
         };

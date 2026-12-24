@@ -1,15 +1,20 @@
 //! Memory-safe, bounds-checked binary reader with resource limit enforcement,
 //! provenance tracking, and strict/permissive error collection.
 
+use std::sync::{Arc, OnceLock};
+
 use crate::diagnostic::{Diagnostic, DiagnosticCategory};
 use crate::id::{ProtoPath, StableId};
 use crate::limits::{ParseMode, ResourceLimits};
 use crate::model::ConstantValue;
 use crate::provenance::SourceLocation;
+use crate::raw_hex::RawHex;
 
 /// A bounds-checked cursor reading over input bytes.
 pub struct SafeReader<'a> {
     data: &'a [u8],
+    /// One owned copy of `data`, made when the first source location needs it.
+    shared_data: OnceLock<Arc<[u8]>>,
     cursor: usize,
     base_offset: usize,
     limits: ResourceLimits,
@@ -37,6 +42,7 @@ impl<'a> SafeReader<'a> {
     ) -> Self {
         Self {
             data,
+            shared_data: OnceLock::new(),
             cursor: 0,
             base_offset,
             limits,
@@ -94,6 +100,22 @@ impl<'a> SafeReader<'a> {
                 "Invalid cursor range for slice",
             ))
         }
+    }
+
+    /// Location of everything read since `start_cursor`.
+    ///
+    /// All locations made this way refer to one copy of the input, so a function's bytes are
+    /// not repeated for each function that encloses it.
+    pub fn source_since(&self, start_cursor: usize) -> Result<SourceLocation, Diagnostic> {
+        let bytes = self.slice_from_cursor(start_cursor)?;
+        let shared = self.shared_data.get_or_init(|| Arc::from(self.data));
+        let raw_hex =
+            RawHex::shared(shared, start_cursor, self.cursor).unwrap_or_else(|| RawHex::new(bytes));
+        Ok(SourceLocation {
+            byte_offset: self.base_offset + start_cursor,
+            byte_length: bytes.len(),
+            raw_hex,
+        })
     }
 
     /// Complete raw data slice.

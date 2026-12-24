@@ -1,5 +1,7 @@
 //! Normalized semantic intermediate representation for instructions and operands.
 
+use std::sync::Arc;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -20,7 +22,7 @@ pub enum EffectTarget {
     /// Open register range from R(start) up to current stack top (multireturn / top-dependent).
     RegisterRangeToTop { start: u8 },
     /// Upvalue index Upvalue(index).
-    Upvalue { index: u8, name: Option<String> },
+    Upvalue { index: u8, name: Option<Arc<str>> },
     /// Constant table index K(index).
     Constant { index: usize },
     /// Nested child prototype index Proto(index).
@@ -38,7 +40,7 @@ pub enum TypedOperand {
     /// Resolved constant from prototype's constant table.
     Constant { index: usize, value: ConstantValue },
     /// Upvalue reference.
-    Upvalue { index: u8, name: Option<String> },
+    Upvalue { index: u8, name: Option<Arc<str>> },
     /// Child prototype reference.
     Prototype { index: usize, path: ProtoPath },
     /// Immediate integer literal (signed 64-bit).
@@ -118,6 +120,11 @@ pub struct SemanticInstruction {
     /// Companion instruction PC if paired with another physical instruction.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub companion_pc: Option<usize>,
+    /// Whether control never continues at the next instruction, for a branch that is neither
+    /// a `JMP` nor a return. The same mnemonic can differ by Lua version: `FORPREP` always
+    /// jumps up to Lua 5.3 and may enter the loop directly from 5.4 on. Left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always_transfers: bool,
     /// Confidence tier.
     pub confidence: Confidence,
     /// Official Lua reference VM source citations (e.g. `lvm.c:1134`).

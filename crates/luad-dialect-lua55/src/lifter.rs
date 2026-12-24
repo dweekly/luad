@@ -1,9 +1,12 @@
 //! Semantic instruction lifter for Lua 5.5 bytecode operations.
 
+use std::sync::Arc;
+
 use luad_core::id::StableId;
 use luad_core::ir::{EffectTarget, ImplicitEffect, SemanticInstruction, TypedOperand};
 use luad_core::model::{ConstantValue, Prototype};
 use luad_core::provenance::Confidence;
+use luad_core::scalar::render_constant;
 
 use crate::opcodes::{Opcode55, RawInstruction55};
 
@@ -67,6 +70,7 @@ fn lift_instruction_55(
             metamethod_fallbacks: vec![],
             jump_target: None,
             companion_pc: None,
+            always_transfers: false,
             confidence: Confidence::Unverified,
             source_citations: vec![],
 
@@ -82,6 +86,7 @@ fn lift_instruction_55(
     let mut implicit_effects = Vec::new();
     let mut metamethod_fallbacks = Vec::new();
     let mut jump_target = None;
+    let mut always_transfers = false;
     let mut companion_pc = None;
     let mut citations = Vec::new();
     let explanation;
@@ -94,7 +99,7 @@ fn lift_instruction_55(
             .unwrap_or(ConstantValue::Nil)
     };
 
-    let get_upval_name = |idx: u8| -> Option<String> {
+    let get_upval_name = |idx: u8| -> Option<Arc<str>> {
         proto
             .upvalues
             .get(idx as usize)
@@ -139,7 +144,11 @@ fn lift_instruction_55(
             });
             reads.push(EffectTarget::Constant { index: k_idx });
             writes.push(EffectTarget::Register { index: raw.a });
-            explanation = format!("Load constant K[{k_idx}] ({k_val:?}) into R({})", raw.a);
+            explanation = format!(
+                "Load constant K[{k_idx}] ({}) into R({})",
+                render_constant(&k_val),
+                raw.a
+            );
         }
         Opcode55::Loadkx => {
             citations.push("lua-5.5.1:src/lvm.c:1142".to_string());
@@ -165,6 +174,7 @@ fn lift_instruction_55(
             explanation = format!("Set R({}) to false", raw.a);
         }
         Opcode55::Lfalseskip => {
+            always_transfers = true;
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Flag { value: false });
             writes.push(EffectTarget::Register { index: raw.a });
@@ -617,6 +627,7 @@ fn lift_instruction_55(
             );
         }
         Opcode55::Tforprep => {
+            always_transfers = true;
             let jump_dest = pc + 1 + raw.bx as usize;
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Jump {
@@ -748,6 +759,7 @@ fn lift_instruction_55(
         metamethod_fallbacks,
         jump_target,
         companion_pc,
+        always_transfers,
         confidence: Confidence::Reviewed,
         source_citations: citations,
 

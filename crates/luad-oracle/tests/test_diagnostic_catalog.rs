@@ -185,9 +185,10 @@ const PINNED_CODES: [&str; 176] = [
     "PARSE-UNKNOWN-001",
 ];
 
-const CONTRIBUTOR_FILES: [&str; 21] = [
+const CONTRIBUTOR_FILES: [&str; 22] = [
     "crates/luad-analysis/src/lib.rs",
     "crates/luad-analysis/src/linking.rs",
+    "crates/luad-cli/src/listing.rs",
     "crates/luad-cli/src/main.rs",
     "crates/luad-core/src/reader.rs",
     "crates/luad-dialect-lua51/src/chunk.rs",

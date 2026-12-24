@@ -1,9 +1,12 @@
 //! Semantic instruction lifting for Lua 5.4 bytecode operations.
 
+use std::sync::Arc;
+
 use luad_core::id::StableId;
 use luad_core::ir::{EffectTarget, ImplicitEffect, SemanticInstruction, TypedOperand};
 use luad_core::model::{ConstantValue, Prototype};
 use luad_core::provenance::Confidence;
+use luad_core::scalar::render_constant;
 
 use crate::disasm::{event_name, extended_c, loop_target};
 use crate::opcodes::{Opcode54, RawInstruction54};
@@ -11,28 +14,28 @@ use crate::validator::{pairing_and_operand_fault, short_name};
 
 /// Lift all physical instructions of a Lua 5.4 prototype into normalized semantic IR.
 pub fn lift_proto_lua54(proto: &Prototype) -> Vec<SemanticInstruction> {
-    let mut lifted = Vec::with_capacity(proto.instructions.len());
+    (0..proto.instructions.len())
+        .filter_map(|pc| lift_instruction_lua54(proto, pc))
+        .collect()
+}
 
-    for (pc, inst) in proto.instructions.iter().enumerate() {
-        let raw = RawInstruction54::decode(inst.raw_word);
-        let next_word = proto
+/// Lift one instruction within its owning prototype.
+#[must_use]
+pub fn lift_instruction_lua54(proto: &Prototype, pc: usize) -> Option<SemanticInstruction> {
+    let raw_at = |pc: usize| {
+        proto
             .instructions
-            .get(pc + 1)
-            .map(|i| RawInstruction54::decode(i.raw_word));
-        let prev_word = if pc > 0 {
-            proto
-                .instructions
-                .get(pc - 1)
-                .map(|i| RawInstruction54::decode(i.raw_word))
-        } else {
-            None
-        };
-
-        let semantic = lift_instruction_54(proto, pc, inst, raw, next_word, prev_word);
-        lifted.push(semantic);
-    }
-
-    lifted
+            .get(pc)
+            .map(|inst| RawInstruction54::decode(inst.raw_word))
+    };
+    Some(lift_instruction_54(
+        proto,
+        pc,
+        proto.instructions.get(pc)?,
+        raw_at(pc)?,
+        raw_at(pc + 1),
+        pc.checked_sub(1).and_then(raw_at),
+    ))
 }
 
 fn lift_instruction_54(
@@ -62,6 +65,7 @@ fn lift_instruction_54(
             metamethod_fallbacks: vec![],
             jump_target: None,
             companion_pc: None,
+            always_transfers: false,
             confidence: Confidence::Unverified,
             source_citations: vec![],
 
@@ -77,6 +81,7 @@ fn lift_instruction_54(
     let mut implicit_effects = Vec::new();
     let mut metamethod_fallbacks = Vec::new();
     let mut jump_target = None;
+    let mut always_transfers = false;
     let mut companion_pc = None;
     let mut confidence = Confidence::Reviewed;
     let explanation;
@@ -90,7 +95,7 @@ fn lift_instruction_54(
             .unwrap_or(ConstantValue::Nil)
     };
 
-    let get_upval_name = |idx: u8| -> Option<String> {
+    let get_upval_name = |idx: u8| -> Option<Arc<str>> {
         proto
             .upvalues
             .get(idx as usize)
@@ -131,7 +136,11 @@ fn lift_instruction_54(
             });
             reads.push(EffectTarget::Constant { index: k_idx });
             writes.push(EffectTarget::Register { index: raw.a });
-            explanation = format!("Load constant K[{k_idx}] ({k_val:?}) into R({})", raw.a);
+            explanation = format!(
+                "Load constant K[{k_idx}] ({}) into R({})",
+                render_constant(&k_val),
+                raw.a
+            );
         }
         Opcode54::Loadkx => {
             let extra_ax = next
@@ -161,6 +170,7 @@ fn lift_instruction_54(
             explanation = format!("Set R({}) to false", raw.a);
         }
         Opcode54::Lfalseskip => {
+            always_transfers = true;
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Flag { value: false });
             writes.push(EffectTarget::Register { index: raw.a });
@@ -939,6 +949,7 @@ fn lift_instruction_54(
             );
         }
         Opcode54::Tforprep => {
+            always_transfers = true;
             let jump_dest = pc + 1 + raw.bx as usize;
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Jump {
@@ -1145,6 +1156,7 @@ fn lift_instruction_54(
         metamethod_fallbacks,
         jump_target,
         companion_pc,
+        always_transfers,
         confidence,
         source_citations: vec![format!("lua-5.4.8:src/lvm.c:OP_{}", op.name())],
 

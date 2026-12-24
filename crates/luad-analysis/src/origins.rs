@@ -1,6 +1,7 @@
 //! Bounded, evidence-linked Lua 5.1 call-argument origin analysis.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use luad_core::{
     model::{ConstantValue, LuaString, Prototype},
@@ -9,6 +10,7 @@ use luad_core::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::cfg::reverse_postorder;
 use crate::ControlFlowGraph;
 
 const MAX_EXPRESSION_DEPTH: usize = 24;
@@ -102,7 +104,7 @@ pub enum OriginExpressionKind {
         owner: ProtoPath,
         index: u8,
         #[serde(skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
+        name: Option<Arc<str>>,
     },
     Prototype {
         prototype: ProtoPath,
@@ -430,38 +432,6 @@ fn run_dataflow(
         in_states,
         exhausted,
     }
-}
-
-fn reverse_postorder(cfg: &ControlFlowGraph) -> Vec<usize> {
-    fn visit(
-        index: usize,
-        cfg: &ControlFlowGraph,
-        seen: &mut BTreeSet<usize>,
-        postorder: &mut Vec<usize>,
-    ) {
-        if !seen.insert(index) || !cfg.blocks[index].is_reachable {
-            return;
-        }
-        let mut successors: Vec<_> = cfg.blocks[index]
-            .successors
-            .iter()
-            .map(|edge| edge.to_block)
-            .collect();
-        successors.sort_unstable();
-        successors.dedup();
-        for successor in successors {
-            visit(successor, cfg, seen, postorder);
-        }
-        postorder.push(index);
-    }
-
-    let mut seen = BTreeSet::new();
-    let mut postorder = Vec::new();
-    if let Some(entry) = cfg.blocks.iter().position(|block| block.is_entry) {
-        visit(entry, cfg, &mut seen, &mut postorder);
-    }
-    postorder.reverse();
-    postorder
 }
 
 /// Join the states reaching a block, selecting each predecessor's out-state by edge kind.
@@ -2702,7 +2672,7 @@ fn constant_operand(
         .nth(ordinal)
 }
 
-fn upvalue_operand(instruction: &SemanticInstruction) -> Option<(u8, Option<String>)> {
+fn upvalue_operand(instruction: &SemanticInstruction) -> Option<(u8, Option<Arc<str>>)> {
     instruction
         .operands
         .iter()

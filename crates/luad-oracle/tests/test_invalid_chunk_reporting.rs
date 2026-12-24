@@ -532,8 +532,8 @@ fn malformed_constants_are_reported() {
         };
         let boolean = ConstantValue::Boolean(true);
         let string = ConstantValue::ShortString(LuaString {
-            raw_bytes: b"A".to_vec(),
-            display: "A".to_string(),
+            raw_bytes: b"A".to_vec().into(),
+            display: "A".into(),
             is_utf8: true,
         });
         for (odd, value) in [(&b"\x01\x02"[..], boolean), (b"\x04\x02\0\0\0AB", string)] {
@@ -783,6 +783,17 @@ fn many_errors_below_the_limit_are_not_a_resource_limit() {
             assert!(!text(&output.stdout).contains("CORE-LIMIT-003"), "{name}");
         }
     }
+}
+
+#[test]
+fn disasm_counts_problems_past_the_listing_limit_exactly() {
+    let file = saved(&lnum32_chunk(function(&vec![0x3f_u32; 12_000], &[])));
+    let output = run(&["disasm", file.path().to_str().unwrap(), "-f", "jsonl"]);
+    let summary: serde_json::Value =
+        serde_json::from_str(text(&output.stdout).lines().last().unwrap()).unwrap();
+    assert_eq!(summary["total_records"], 12_000);
+    // Validation stops at 10,000 problems; the listing adds one for each instruction.
+    assert_eq!(summary["diagnostic_count"], 10_000 + 12_000);
 }
 
 #[test]

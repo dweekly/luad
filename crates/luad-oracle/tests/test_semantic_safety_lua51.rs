@@ -470,8 +470,11 @@ fn expected_block_shapes(words: &[u32], map: &RoleMap) -> Vec<BlockShape> {
         let opcode = opcode_of(word);
         let transfers = transfer_targets(word, terminator);
         let is_terminal = opcode == OP_RETURN || opcode == OP_TAILCALL;
-        // `JMP` and `FORPREP` always transfer; they have no fallthrough successor.
-        let is_unconditional_jump = opcode == OP_JMP || opcode == OP_FORPREP;
+        // `JMP`, `FORPREP` and `LOADBOOL` with a non-zero C always transfer
+        // (`lvm.c`: `if (GETARG_C(i)) pc++;`); they have no fallthrough successor.
+        let is_unconditional_jump = opcode == OP_JMP
+            || opcode == OP_FORPREP
+            || (opcode == OP_LOADBOOL && field_c(word) != 0);
         for (target, _) in &transfers {
             if *target < count {
                 successors.insert(*target);
@@ -1773,7 +1776,7 @@ fn test_companion_range_and_control_transfer_validation_matrix() {
             (
                 source.byte_offset,
                 source.byte_length,
-                source.raw_hex.as_str()
+                source.raw_hex.to_string().as_str()
             ),
             (
                 root_code_offset() + offending_pc * 4,

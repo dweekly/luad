@@ -153,7 +153,7 @@ fn render_proto_tree(proto: &Prototype, indent: usize, writer: &mut impl Write) 
         .source_name
         .as_ref()
         .map(|s| s.display.clone())
-        .unwrap_or_else(|| "<stripped>".to_string());
+        .unwrap_or_else(|| "<stripped>".into());
 
     writeln!(
         writer,
@@ -193,7 +193,7 @@ pub fn render_disasm(
     let src_desc = proto
         .source_name
         .as_ref()
-        .map(|s| s.display.as_str())
+        .map(|s| &*s.display)
         .unwrap_or("<stripped>");
 
     writeln!(
@@ -240,7 +240,7 @@ pub fn render_disasm(
     if !proto.upvalues.is_empty() {
         writeln!(writer, "; Upvalues:")?;
         for u in &proto.upvalues {
-            let name_str = u.name.as_ref().map(|n| n.display.as_str()).unwrap_or("-");
+            let name_str = u.name.as_ref().map(|n| &*n.display).unwrap_or("-");
             writeln!(
                 writer,
                 ";   upvalue[{}] = {} (instack={}, idx={}, kind={})",
@@ -265,7 +265,9 @@ pub fn render_disasm(
     let roles = dialect
         .starts_with("lua5.1")
         .then(|| luad_dialect_lua51::discover_roles_lua51(proto));
-    let lifted = effects.then(|| luad_analysis::lift_proto_for_dialect(dialect, proto));
+    let effects_listing = effects
+        .then(|| crate::listing::ProtoListing::new(dialect, proto))
+        .flatten();
     for inst in &proto.instructions {
         let (op_name, operands_str) = if let Some(roles) = &roles {
             let d_inst = &luad_dialect_lua51::disasm::disassemble_instruction_lua51(
@@ -385,8 +387,8 @@ pub fn render_disasm(
             String::new()
         };
 
-        if let Some(lifted) = &lifted {
-            if let Some(sem) = lifted.get(inst.pc) {
+        if let Some(listing) = &effects_listing {
+            if let Some(sem) = listing.semantic(inst.pc) {
                 let reads_str: Vec<String> = sem.reads.iter().map(|r| format!("{r:?}")).collect();
                 let writes_str: Vec<String> = sem.writes.iter().map(|w| format!("{w:?}")).collect();
                 let effects_col = format!(

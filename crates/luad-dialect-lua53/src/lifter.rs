@@ -68,6 +68,7 @@ fn lift_instruction_53(
             metamethod_fallbacks: vec![],
             jump_target: None,
             companion_pc: None,
+            always_transfers: false,
             confidence: Confidence::Unverified,
             source_citations: vec![],
 
@@ -83,6 +84,7 @@ fn lift_instruction_53(
     let mut operands = Vec::new();
     let mut citations = Vec::new();
     let mut jump_target = None;
+    let mut always_transfers = false;
     let explanation;
 
     let get_k_val = |idx: usize| -> ConstantValue {
@@ -136,12 +138,16 @@ fn lift_instruction_53(
             citations.push("lua-5.3.6:src/lvm.c:1140".to_string());
         }
         Opcode53::LoadBool => {
+            always_transfers = raw.c != 0;
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Flag { value: raw.b != 0 });
             operands.push(TypedOperand::Flag { value: raw.c != 0 });
             writes.push(EffectTarget::Register { index: raw.a });
             let val = raw.b != 0;
             explanation = if raw.c != 0 {
+                implicit_effects.push(ImplicitEffect::ConditionalSkip {
+                    skip_target_pc: pc + 2,
+                });
                 format!(
                     "Load boolean {} into R({}) and skip next instruction",
                     val, raw.a
@@ -487,6 +493,7 @@ fn lift_instruction_53(
             citations.push("lua-5.3.6:src/lvm.c:1350".to_string());
         }
         Opcode53::ForPrep => {
+            always_transfers = true;
             let target = (pc as i32 + 1 + raw.sbx) as usize;
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Jump {
@@ -603,6 +610,7 @@ fn lift_instruction_53(
         implicit_effects,
         jump_target,
         companion_pc: None,
+        always_transfers,
         source_citations: citations,
         confidence: Confidence::Reviewed,
         source,

@@ -15,6 +15,7 @@ pub mod ir;
 pub mod limits;
 pub mod model;
 pub mod provenance;
+pub mod raw_hex;
 pub mod reader;
 pub mod scalar;
 
