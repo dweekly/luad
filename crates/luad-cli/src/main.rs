@@ -386,13 +386,6 @@ fn failed_validation_exit(chunk: &Chunk) -> Option<ExitCode> {
     }
 }
 
-fn error_diagnostic_count(diagnostics: &[Diagnostic]) -> usize {
-    diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .count()
-}
-
 /// Most diagnostics a chunk keeps. A full list may have dropped some.
 const DIAGNOSTIC_LIMIT: usize = 10_000;
 
@@ -927,7 +920,7 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
             let summary = JsonlSummaryRecord {
                 record_type: "summary".to_string(),
                 total_records: target_proto.instructions.len(),
-                diagnostic_count: diagnostics.len(),
+                diagnostic_count: diagnostics.len() + listing.dropped_diagnostics(),
                 is_truncated: false,
             };
             render::print_json_line(&summary, writer)?;
@@ -941,7 +934,7 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
         }
     }
 
-    let errors = error_diagnostic_count(listing.diagnostics());
+    let errors = listing.error_count();
     if failed_validation_exit(&chunk).is_none() && errors > 0 {
         eprintln!(
             "{}: {}: disassembly as '{}' found {errors} errors; the output may be wrong",

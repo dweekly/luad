@@ -263,14 +263,14 @@ interpreted correctly or that every vendor layout works. The
 something is exploitable, or keep notes between runs. Other tools do those jobs, and
 [the roadmap](ROADMAP.md) suggests which.
 
-Memory use follows the size of the file, not how often the file refers to itself. In a
-test, a 1 MB file built to use one large string 4,000 times peaked at about 15 MB in every
-command, where 0.5.0 needed almost 8 GB. The multiple can still be large: a file that is
-nearly all code takes roughly 40 times its size, and analysis commands up to about 100
-times. Text and JSON output can be far larger than the input, because each
-instruction repeats the constant it uses, and a file built for the purpose can still make
-`origins` and `export` run for minutes. Run luad under time, memory and output limits on
-files you don't trust.
+Commands that only read a file, such as `disasm` and `inspect`, keep memory in line with its
+size: a 4 MB file that holds nothing but a million calls took 180 MB. The commands that follow
+values through Lua 5.1 code can still need far more. In our tests, `callees` and `origins` took
+2 to 2.6 GB on a 400 KB file built from 100,000 tiny blocks, `export` took 2 GB on a 96 KB file
+that stores and calls one name 8,000 times, and some files under 100 KB kept `callees` or
+`origins` busy for more than 40 seconds. Text and JSON output can also be far larger than the
+input, because each instruction repeats the constant it uses. Run luad under time, memory and
+output limits on files you don't trust.
 
 "Valid" from `luad validate` means the file fits the selected format and passes the
 listed checks. It doesn't mean the chunk is safe to run, or tell you who made it.
