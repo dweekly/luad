@@ -1260,7 +1260,7 @@ pub fn render_aligned_diff(
         writeln!(
             writer,
             "{}",
-            "Incomplete: a work limit stopped matching, so some pairs or alignments are missing."
+            "Incomplete: a limit was reached, so some pairs, alignments or instructions are missing."
                 .yellow()
         )?;
     }
@@ -1334,6 +1334,14 @@ pub fn render_aligned_diff(
                     i.byte_offset,
                     i.text
                 )?;
+            }
+            for (sign, omitted) in [
+                ("-".red(), hunk.removed_omitted),
+                ("+".green(), hunk.added_omitted),
+            ] {
+                if omitted > 0 {
+                    writeln!(writer, "  {sign} {omitted} more instructions not listed")?;
+                }
             }
         }
         for j in &f.jump_changes {

@@ -365,7 +365,7 @@ pub struct DiffArgs {
     #[arg(long)]
     pub semantic: bool,
 
-    /// Match functions between the files first, then report what changed inside each (Lua 5.1).
+    /// Match functions between the files first, then report what changed inside each (Lua 5.1; text or json).
     #[arg(long, conflicts_with = "semantic")]
     pub align: bool,
 

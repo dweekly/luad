@@ -432,7 +432,7 @@
           "minimum": 0.0
         },
         "similarity": {
-          "description": "Shared share of instructions, from 0 to 1, when paired by similarity.",
+          "description": "Share of instructions and equal nested functions in common, from 0 to 1, when paired by similarity.",
           "type": [
             "number",
             "null"
@@ -568,11 +568,23 @@
             "$ref": "#/definitions/InstructionRef"
           }
         },
+        "added_omitted": {
+          "description": "Further instructions left out of `added` by the report's size limit.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
         "removed": {
           "type": "array",
           "items": {
             "$ref": "#/definitions/InstructionRef"
           }
+        },
+        "removed_omitted": {
+          "description": "Further instructions left out of `removed` by the report's size limit.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
         }
       }
     },

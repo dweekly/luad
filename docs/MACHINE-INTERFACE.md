@@ -56,6 +56,7 @@ Available schema names are:
 - `query`
 - `analysis`
 - `diff`
+- `diff-align`
 - `capabilities`
 - `manifest`
 - `export`
@@ -428,30 +429,6 @@ It never compares prose explanations or expands constant payloads per instructio
 Cross-dialect use still requires this flag and remains a comparison, not a translation.
 Source offsets, derived stable IDs, display strings, input hashes, parse/selection
 bookkeeping and diagnostics are excluded. Use exact artifact hashes for byte identity.
-
-`diff --align OLD NEW` compares two Lua 5.1 chunks function by function. Its JSON has its
-own schema, `luad schema diff-align`. Formats are `text` and `json`. It can't be combined
-with `--semantic`, and other dialects exit 4.
-
-- `functions` lists only functions with a difference. `status` is `changed`,
-  `registers-only`, `renamed`, `moved`, `added` or `removed`. A changed nested function
-  does not make its parent `changed`.
-- `matched_by` says why two functions were paired: `root`, `content`, `name` or
-  `similarity`. A similarity pair is a guess, and `similarity` gives the share of
-  instructions the two have in common (at least 0.5). `name` means the global or field the
-  parent stores the new function under, when that name is unique among the functions
-  compared.
-- `instruction_hunks` holds removed and added instructions, each with its `pc` on its own
-  side and its byte offset in that file. Instructions are matched with constants compared
-  by value and with register numbers ignored. `register_only_changes` counts matched
-  instructions whose registers differ, and `jump_changes` lists matched jumps that land
-  somewhere else.
-- Between two profiles, a whole number stored as an integer equals the same number stored
-  as a float. Within one profile they differ.
-- `is_complete` is false when a work limit stopped matching or alignment. Some functions
-  may then be listed as added and removed although they are versions of each other.
-- `is_identical` means no difference in the compared content. `not_compared` names what is
-  left out. Neither is a claim about behavior.
 Child count changes report unmatched subtrees without dumping them; matching children
 are visited by position, without inferring reordered-function alignment.
 
@@ -513,6 +490,35 @@ descriptor-instruction `binds` edges. The descriptor's `reads` edge identifies t
 site-specific parent register or upvalue, including when one child prototype is
 instantiated more than once. A convenience `upvalues` rendering can be added, but it
 must be a view of the same capture facts rather than a second analysis implementation.
+
+`diff --align OLD NEW` compares two Lua 5.1 chunks function by function. Its JSON has its
+own schema, `luad schema diff-align`. Formats are `text` and `json`. It can't be combined
+with `--semantic`, and other dialects exit 4.
+
+- `functions` lists only functions with a difference. `status` is `changed`,
+  `registers-only`, `renamed`, `moved`, `added` or `removed`. A changed nested function
+  does not make its parent `changed`.
+- `matched_by` says why two functions were paired: `root`, `content`, `name` or
+  `similarity`. A similarity pair is a guess, and `similarity` gives the share of
+  instructions and equal nested functions the two have in common (at least 0.5). `name` means the global or field the
+  parent stores the new function under, when that name is unique among the functions
+  compared.
+- `instruction_hunks` holds removed and added instructions, each with its `pc` on its own
+  side and its byte offset in that file. Instructions are matched with constants compared
+  by value and with register numbers ignored. `register_only_changes` counts matched
+  instructions whose only difference is registers, and `jump_changes` lists matched jumps
+  that land somewhere else. A jump to a replaced instruction is unchanged when it keeps its
+  place in the replaced run.
+- `header_changes` includes the whole validated layout when it differs.
+- An added or removed function lists its constants but not its instructions; use `disasm`.
+- Between two profiles, a whole number stored as an integer equals the same number stored
+  as a float. Within one profile they differ.
+- `is_complete` is false when a limit was reached. Some functions may then be listed as
+  added and removed although they are versions of each other, and `alignment_complete` is
+  false for a pair shown as one block. A report describes at most 50,000 instructions;
+  `removed_omitted` and `added_omitted` count the rest.
+- `is_identical` means no difference in the compared content. `not_compared` names what is
+  left out. Neither is a claim about behavior.
 
 ### `callees`
 

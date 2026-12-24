@@ -20,6 +20,10 @@ pub const MIN_SIMILARITY: f64 = 0.5;
 const MAX_EDITS: usize = 2_000;
 /// Total comparison steps across one chunk pair.
 const WORK_BUDGET: usize = 200_000_000;
+/// Steps charged for each candidate pair, which bounds the pairs held in memory.
+const CANDIDATE_COST: usize = 64;
+/// Instructions described across one report. The counts stay exact beyond it.
+const MAX_LISTED_INSTRUCTIONS: usize = 50_000;
 
 /// Why two functions were treated as versions of each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -83,6 +87,16 @@ pub struct InstructionRef {
 pub struct InstructionHunk {
     pub removed: Vec<InstructionRef>,
     pub added: Vec<InstructionRef>,
+    /// Further instructions left out of `removed` by the report's size limit.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub removed_omitted: usize,
+    /// Further instructions left out of `added` by the report's size limit.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub added_omitted: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// An aligned jump that now lands on a different instruction.
@@ -100,7 +114,8 @@ pub struct FunctionDiff {
     pub status: FunctionStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_by: Option<MatchBasis>,
-    /// Shared share of instructions, from 0 to 1, when paired by similarity.
+    /// Share of instructions and equal nested functions in common, from 0 to 1, when
+    /// paired by similarity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub similarity: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -189,6 +204,9 @@ enum Field {
     Child(usize),
     Immediate(i64),
     Jump(usize),
+    /// Last register of a range, and how far it is past the first. The length is content;
+    /// where the range starts is allocation.
+    RangeEnd(u16, i64),
 }
 
 struct Decoded {
@@ -206,7 +224,7 @@ fn rk(value: u16) -> Field {
 }
 
 fn decode(proto: &Prototype, pc: usize, role: Lua51PhysicalRole) -> Decoded {
-    use Field::{Child, Constant, Immediate, Jump, Register, Upvalue};
+    use Field::{Child, Constant, Immediate, Jump, RangeEnd, Register, Upvalue};
     let word = &proto.instructions[pc];
     let raw = RawInstruction51::from_word(word);
     let (a, b) = (Register(u16::from(raw.a)), Register(raw.b));
@@ -247,9 +265,8 @@ fn decode(proto: &Prototype, pc: usize, role: Lua51PhysicalRole) -> Decoded {
             vec![a, Constant(raw.bx as usize)]
         }
         Opcode51::LoadBool => vec![a, imm(raw.b), imm(raw.c)],
-        // The register range length is content; where it starts is allocation.
         Opcode51::LoadNil => {
-            vec![a, Immediate(i64::from(raw.b) - i64::from(raw.a))]
+            vec![a, RangeEnd(raw.b, i64::from(raw.b) - i64::from(raw.a))]
         }
         Opcode51::GetUpval | Opcode51::SetUpval => vec![a, Upvalue(raw.b)],
         Opcode51::GetTable | Opcode51::SelfOp => vec![a, b, rk(raw.c)],
@@ -264,7 +281,7 @@ fn decode(proto: &Prototype, pc: usize, role: Lua51PhysicalRole) -> Decoded {
             vec![a, imm(raw.b), imm(raw.c)]
         }
         Opcode51::Concat => {
-            vec![a, b, Immediate(i64::from(raw.c) - i64::from(raw.b))]
+            vec![a, b, RangeEnd(raw.c, i64::from(raw.c) - i64::from(raw.b))]
         }
         Opcode51::Jmp => vec![jump],
         Opcode51::Eq | Opcode51::Lt | Opcode51::Le => {
@@ -309,12 +326,24 @@ impl Interner {
             ConstantValue::Boolean(v) => vec![1, u8::from(*v)],
             // Profiles that store whole numbers differently still mean the same number.
             ConstantValue::Integer { val, .. }
-                if unify_numbers && val.unsigned_abs() <= 1 << 53 =>
+                if unify_numbers && (*val as f64) as i128 == i128::from(*val) =>
             {
                 number(3, (*val as f64).to_bits())
             }
             ConstantValue::Integer { val, .. } => number(2, *val as u64),
-            ConstantValue::Float { val, .. } => number(3, val.to_bits()),
+            // Widening a 4-byte NaN can change its bits, so the stored bytes count too.
+            ConstantValue::Float {
+                val,
+                raw_hex,
+                is_nan,
+                ..
+            } => {
+                let mut key = number(3, val.to_bits());
+                if *is_nan {
+                    key.extend_from_slice(raw_hex.as_bytes());
+                }
+                key
+            }
             ConstantValue::ShortString(s) | ConstantValue::LongString(s) => {
                 let mut key = vec![4];
                 key.extend_from_slice(&s.raw_bytes);
@@ -326,9 +355,18 @@ impl Interner {
     }
 }
 
+/// Where the parent stores a new closure. Compared by exact constant, never by preview.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct StoredName {
+    is_field: bool,
+    constant: u32,
+}
+
 struct Function<'a> {
     proto: &'a Prototype,
     children: Vec<usize>,
+    name: Option<StoredName>,
+    /// Bounded display form of `name`.
     stored_as: Option<String>,
     constants: Vec<u32>,
     /// Instruction content without register numbers, jump distances or child identity.
@@ -342,44 +380,53 @@ struct Function<'a> {
     digest: u32,
 }
 
-fn stored_name(proto: &Prototype, roles: &[Lua51PhysicalRole], pc: usize) -> Option<String> {
+fn stored_name(
+    proto: &Prototype,
+    constants: &[u32],
+    roles: &[Lua51PhysicalRole],
+    pc: usize,
+) -> Option<(StoredName, String)> {
     let register = RawInstruction51::from_word(&proto.instructions[pc]).a;
     let store_pc = (pc + 1..roles.len()).find(|&next| roles[next].is_executable())?;
     let raw = RawInstruction51::from_word(&proto.instructions[store_pc]);
-    let text = |index: usize| match &proto.constants.get(index)?.value {
-        ConstantValue::ShortString(s) | ConstantValue::LongString(s) => {
-            let plain = s.raw_bytes.len() <= 64
-                && s.raw_bytes
-                    .iter()
-                    .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
-            Some(if plain {
-                String::from_utf8_lossy(&s.raw_bytes).into_owned()
-            } else {
-                render_byte_string(&s.raw_bytes)
-            })
-        }
-        _ => None,
-    };
-    match raw.opcode? {
-        Opcode51::SetGlobal if raw.a == register => text(raw.bx as usize),
+    let (is_field, index) = match raw.opcode? {
+        Opcode51::SetGlobal if raw.a == register => (false, raw.bx as usize),
         Opcode51::SetTable if raw.c == u16::from(register) && raw.b & 0x100 != 0 => {
-            text(usize::from(raw.b & 0xff)).map(|name| format!(".{name}"))
+            (true, usize::from(raw.b & 0xff))
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    let (ConstantValue::ShortString(s) | ConstantValue::LongString(s)) =
+        &proto.constants.get(index)?.value
+    else {
+        return None;
+    };
+    let is_plain = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let text = if s.raw_bytes.len() <= 64 && s.raw_bytes.iter().all(is_plain) {
+        String::from_utf8_lossy(&s.raw_bytes).into_owned()
+    } else {
+        render_byte_string(&s.raw_bytes)
+    };
+    let name = StoredName {
+        is_field,
+        constant: constants[index],
+    };
+    Some((name, if is_field { format!(".{text}") } else { text }))
 }
 
 fn index<'a>(
     proto: &'a Prototype,
-    stored_as: Option<String>,
+    stored: Option<(StoredName, String)>,
     unify_numbers: bool,
     interner: &mut Interner,
     out: &mut Vec<Function<'a>>,
 ) -> usize {
     let slot = out.len();
+    let (name, stored_as) = stored.unzip();
     out.push(Function {
         proto,
         children: Vec::new(),
+        name,
         stored_as,
         constants: Vec::new(),
         shape: Vec::new(),
@@ -396,7 +443,7 @@ fn index<'a>(
         .collect();
     let (mut shape, mut placed) = (Vec::new(), Vec::new());
     let (mut child_at, mut jump_at) = (BTreeMap::new(), BTreeMap::new());
-    let mut names: Vec<Option<String>> = vec![None; proto.protos.len()];
+    let mut names: Vec<Option<(StoredName, String)>> = vec![None; proto.protos.len()];
     for (pc, role) in roles.iter().enumerate() {
         let decoded = decode(proto, pc, *role);
         let mut key = vec![decoded.code];
@@ -413,10 +460,11 @@ fn index<'a>(
                 },
                 Field::Upvalue(u) => (3, i64::from(u)),
                 Field::Immediate(v) => (4, v),
+                Field::RangeEnd(_, length) => (7, length),
                 Field::Child(child) => {
                     child_at.insert(pc, child);
                     if let Some(name @ None) = names.get_mut(child) {
-                        *name = stored_name(proto, &roles, pc);
+                        *name = stored_name(proto, &constants, &roles, pc);
                     }
                     (5, 0)
                 }
@@ -459,9 +507,16 @@ fn index<'a>(
             key.push(i64::from(out[*child].digest));
         }
     }
-    // Children no CLOSURE reaches still belong to the content.
+    // CLOSURE already covers the children it reaches, whatever their number. The others
+    // still belong to the content.
+    let reached: HashSet<usize> = child_at.values().copied().collect();
+    let mut unreached: Vec<i64> = (0..children.len())
+        .filter(|child| !reached.contains(child))
+        .map(|child| i64::from(out[children[child]].digest))
+        .collect();
+    unreached.sort_unstable();
     key.push(-3);
-    key.extend(children.iter().map(|&c| i64::from(out[c].digest)));
+    key.extend(unreached);
     let digest = interner.token(key);
     let function = &mut out[slot];
     function.children = children;
@@ -481,20 +536,26 @@ struct Pairing {
     similarity: Option<f64>,
 }
 
+/// What is left of the limits shared by the whole comparison.
+struct Budget {
+    work: usize,
+    listed: usize,
+}
+
 struct Matcher<'a, 'b> {
     old: &'b [Function<'a>],
     new: &'b [Function<'a>],
-    work: usize,
+    budget: Budget,
     complete: bool,
 }
 
 impl Matcher<'_, '_> {
     fn spend(&mut self, steps: usize) -> bool {
-        if self.work < steps {
+        if self.budget.work < steps {
             self.complete = false;
             return false;
         }
-        self.work -= steps;
+        self.budget.work -= steps;
         true
     }
 
@@ -508,8 +569,7 @@ impl Matcher<'_, '_> {
         // Equal content under the same name first, then equal content alone. Equal
         // functions are interchangeable, so order decides among duplicates.
         for by_name in [true, false] {
-            let key =
-                |f: &Function<'_>| (f.digest, if by_name { f.stored_as.clone() } else { None });
+            let key = |f: &Function<'_>| (f.digest, if by_name { f.name } else { None });
             let mut waiting: HashMap<_, VecDeque<usize>> = HashMap::new();
             for &n in &new_left {
                 waiting.entry(key(&news[n])).or_default().push_back(n);
@@ -532,11 +592,11 @@ impl Matcher<'_, '_> {
         }
 
         let unique = |functions: &[Function<'_>], left: &[usize]| {
-            let mut names: HashMap<String, Option<usize>> = HashMap::new();
+            let mut names: HashMap<StoredName, Option<usize>> = HashMap::new();
             for &f in left {
-                if let Some(name) = &functions[f].stored_as {
+                if let Some(name) = functions[f].name {
                     names
-                        .entry(name.clone())
+                        .entry(name)
                         .and_modify(|slot| *slot = None)
                         .or_insert(Some(f));
                 }
@@ -547,10 +607,10 @@ impl Matcher<'_, '_> {
         let old_names = unique(olds, &old_left);
         let mut taken = HashSet::new();
         old_left.retain(|&o| {
-            let Some(name) = &olds[o].stored_as else {
+            let Some(name) = olds[o].name else {
                 return true;
             };
-            match (old_names.get(name), new_names.get(name)) {
+            match (old_names.get(&name), new_names.get(&name)) {
                 (Some(Some(_)), Some(Some(n))) => {
                     taken.insert(*n);
                     pairs.push(Pairing {
@@ -567,23 +627,29 @@ impl Matcher<'_, '_> {
         new_left.retain(|n| !taken.contains(n));
 
         let mut candidates = Vec::new();
-        let sorted = |f: &Function<'_>| {
-            let mut tokens = f.shape.clone();
+        let sorted = |functions: &[Function<'_>], f: usize| {
+            let mut tokens = functions[f].shape.clone();
+            tokens.extend(functions[f].children.iter().map(|&c| functions[c].digest));
             tokens.sort_unstable();
             tokens
         };
-        let cost: usize = old_left
-            .iter()
-            .map(|&o| olds[o].shape.len().saturating_mul(new_left.len()))
-            .chain(
-                new_left
-                    .iter()
-                    .map(|&n| news[n].shape.len().saturating_mul(old_left.len())),
-            )
-            .fold(0, usize::saturating_add);
+        let total = |functions: &[Function<'_>], left: &[usize]| -> usize {
+            let sizes = left.iter().map(|&f| &functions[f]);
+            sizes.map(|f| f.shape.len() + f.children.len()).sum()
+        };
+        // Reading both token lists for every pair, plus storing and sorting the pair.
+        let cost = total(olds, &old_left)
+            .saturating_mul(new_left.len())
+            .saturating_add(total(news, &new_left).saturating_mul(old_left.len()))
+            .saturating_add(
+                old_left
+                    .len()
+                    .saturating_mul(new_left.len())
+                    .saturating_mul(CANDIDATE_COST),
+            );
         if !old_left.is_empty() && !new_left.is_empty() && self.spend(cost) {
-            let old_tokens: Vec<_> = old_left.iter().map(|&o| sorted(&olds[o])).collect();
-            let new_tokens: Vec<_> = new_left.iter().map(|&n| sorted(&news[n])).collect();
+            let old_tokens: Vec<_> = old_left.iter().map(|&o| sorted(olds, o)).collect();
+            let new_tokens: Vec<_> = new_left.iter().map(|&n| sorted(news, n)).collect();
             for (i, a) in old_tokens.iter().enumerate() {
                 for (j, b) in new_tokens.iter().enumerate() {
                     let score = shared_share(a, b);
@@ -735,7 +801,7 @@ fn describe(proto: &Prototype, roles: &[Lua51PhysicalRole], pc: usize) -> Instru
     for field in decoded.fields {
         text.push(' ');
         text.push_str(&match field {
-            Field::Register(r) => format!("R{r}"),
+            Field::Register(r) | Field::RangeEnd(r, _) => format!("R{r}"),
             Field::Constant(k) => proto
                 .constants
                 .get(k)
@@ -802,7 +868,7 @@ fn compare_pair(
     b: &Function<'_>,
     pair: &Pairing,
     child_ids: (&HashMap<usize, u64>, &HashMap<usize, u64>),
-    work: &mut usize,
+    budget: &mut Budget,
 ) -> Option<FunctionDiff> {
     let tokens = |f: &Function<'_>, ids: &HashMap<usize, u64>, side: u64| -> Vec<u64> {
         let mut tokens: Vec<u64> = f.shape.iter().map(|&t| u64::from(t)).collect();
@@ -815,7 +881,7 @@ fn compare_pair(
     };
     let a_tokens = tokens(a, child_ids.0, 1);
     let b_tokens = tokens(b, child_ids.1, 2);
-    let aligned = align(&a_tokens, &b_tokens, work);
+    let aligned = align(&a_tokens, &b_tokens, &mut budget.work);
     let alignment_complete = aligned.is_some();
     let matches = aligned.unwrap_or_default();
 
@@ -855,34 +921,49 @@ fn compare_pair(
     let end = (a_tokens.len(), b_tokens.len());
     for &(next_i, next_j) in matches.iter().chain(std::iter::once(&end)) {
         if i < next_i || j < next_j {
+            let mut list = |proto: &Prototype, roles: &[Lua51PhysicalRole], from, to| {
+                let shown = std::cmp::min(to - from, budget.listed);
+                budget.listed -= shown;
+                let list: Vec<_> = (from..from + shown)
+                    .map(|pc| describe(proto, roles, pc))
+                    .collect();
+                (list, to - from - shown)
+            };
+            let (removed, removed_omitted) = list(a.proto, &a_roles, i, next_i);
+            let (added, added_omitted) = list(b.proto, &b_roles, j, next_j);
             instruction_hunks.push(InstructionHunk {
-                removed: (i..next_i)
-                    .map(|pc| describe(a.proto, &a_roles, pc))
-                    .collect(),
-                added: (j..next_j)
-                    .map(|pc| describe(b.proto, &b_roles, pc))
-                    .collect(),
+                removed,
+                added,
+                removed_omitted,
+                added_omitted,
             });
         }
         (i, j) = (next_i + 1, next_j + 1);
     }
-    // A jump is unchanged when the first aligned instruction at or after its old
-    // target is the partner of the one at or after its new target.
-    let old_landing = |target: usize| matches.partition_point(|m| m.0 < target);
-    let new_landing = |target: usize| matches.partition_point(|m| m.1 < target);
-    for &(x, y) in &matches {
-        if a.placed[x] != b.placed[y] {
-            register_only_changes += 1;
+    // Where a jump lands: an aligned instruction, or a position within an unaligned run.
+    // Replacing the instruction a jump lands on keeps the position and is no jump change.
+    let landing = |target: usize, side: fn(&(usize, usize)) -> usize| {
+        let at = matches.partition_point(|m| side(m) < target);
+        if matches.get(at).is_some_and(|m| side(m) == target) {
+            return (at, None);
         }
+        let run_start = at.checked_sub(1).map_or(0, |last| side(&matches[last]) + 1);
+        (at, Some(target - run_start))
+    };
+    for &(x, y) in &matches {
         if let (Some(&old_target), Some(&new_target)) = (a.jump_at.get(&x), b.jump_at.get(&y)) {
-            if old_landing(old_target) != new_landing(new_target) {
+            if landing(old_target, |m| m.0) != landing(new_target, |m| m.1) {
                 jump_changes.push(JumpChange {
                     old_pc: x,
                     new_pc: y,
                     old_target,
                     new_target,
                 });
+                continue;
             }
+        }
+        if a.placed[x] != b.placed[y] {
+            register_only_changes += 1;
         }
     }
     let constants_removed = only_in(a, b);
@@ -897,7 +978,7 @@ fn compare_pair(
         FunctionStatus::Changed
     } else if register_only_changes > 0 || stack.0 != stack.1 {
         FunctionStatus::RegistersOnly
-    } else if a.stored_as != b.stored_as {
+    } else if a.name != b.name {
         FunctionStatus::Renamed
     } else {
         return None;
@@ -926,6 +1007,19 @@ fn subtree(functions: &[Function<'_>], root: usize) -> Vec<usize> {
         pending.extend(functions[f].children.iter().rev());
     }
     out
+}
+
+/// Number of functions in each function's subtree. Children follow their parent.
+fn subtree_sizes(functions: &[Function<'_>]) -> Vec<usize> {
+    let mut sizes = vec![1; functions.len()];
+    for f in (0..functions.len()).rev() {
+        sizes[f] += functions[f]
+            .children
+            .iter()
+            .map(|&c| sizes[c])
+            .sum::<usize>();
+    }
+    sizes
 }
 
 /// Compare two parsed and validated Lua 5.1 chunks function by function.
@@ -960,26 +1054,13 @@ pub fn align_chunks(old: &Chunk, new: &Chunk) -> Result<AlignedDiff, AlignError>
     if old.dialect != new.dialect {
         header_changes.push(format!("profile: {} -> {}", old.dialect, new.dialect));
     }
-    for (name, a, b) in [
-        (
-            "size_t width",
-            old.header.sizeof_sizet,
-            new.header.sizeof_sizet,
-        ),
-        (
-            "number width",
-            old.header.lua_number_size,
-            new.header.lua_number_size,
-        ),
-        (
-            "instruction width",
-            old.header.instruction_size,
-            new.header.instruction_size,
-        ),
-    ] {
-        if a != b {
-            header_changes.push(format!("{name}: {a} -> {b}"));
-        }
+    let layout = |chunk: &Chunk| {
+        let interpretation = chunk.interpretation.as_ref();
+        interpretation.and_then(|i| i.validated_layout.clone())
+    };
+    if layout(old) != layout(new) {
+        let shown = |chunk: &Chunk| layout(chunk).unwrap_or_else(|| "unknown".to_string());
+        header_changes.push(format!("layout: {} -> {}", shown(old), shown(new)));
     }
     if old.trailing_bytes != new.trailing_bytes {
         header_changes.push("trailing bytes changed".to_string());
@@ -993,7 +1074,10 @@ pub fn align_chunks(old: &Chunk, new: &Chunk) -> Result<AlignedDiff, AlignError>
     let mut matcher = Matcher {
         old: &olds,
         new: &news,
-        work: WORK_BUDGET,
+        budget: Budget {
+            work: WORK_BUDGET,
+            listed: MAX_LISTED_INSTRUCTIONS,
+        },
         complete: true,
     };
     let mut functions = Vec::new();
@@ -1010,7 +1094,7 @@ pub fn align_chunks(old: &Chunk, new: &Chunk) -> Result<AlignedDiff, AlignError>
         if a.digest == b.digest {
             // Equal content, nested functions included, so only the name can differ.
             let size = subtree(&olds, pair.old).len();
-            if a.stored_as == b.stored_as {
+            if a.name == b.name {
                 summary.unchanged += size;
             } else {
                 summary.unchanged += size - 1;
@@ -1040,9 +1124,11 @@ pub fn align_chunks(old: &Chunk, new: &Chunk) -> Result<AlignedDiff, AlignError>
         }
         lost.extend(a.children.iter().filter(|c| !old_ids.contains_key(c)));
         gained.extend(b.children.iter().filter(|c| !new_ids.contains_key(c)));
-        match compare_pair(a, b, &pair, (&old_ids, &new_ids), &mut matcher.work) {
+        match compare_pair(a, b, &pair, (&old_ids, &new_ids), &mut matcher.budget) {
             Some(diff) => {
-                matcher.complete &= diff.alignment_complete;
+                let hunks = diff.instruction_hunks.iter();
+                let omitted: usize = hunks.map(|h| h.removed_omitted + h.added_omitted).sum();
+                matcher.complete &= diff.alignment_complete && omitted == 0;
                 functions.push(diff);
             }
             None => summary.unchanged += 1,
@@ -1050,39 +1136,47 @@ pub fn align_chunks(old: &Chunk, new: &Chunk) -> Result<AlignedDiff, AlignError>
         pending.extend(children.into_iter().rev());
     }
 
-    // Whole functions that only changed parent.
-    let mut by_content: HashMap<u32, VecDeque<usize>> = HashMap::new();
+    // Whole functions that only changed parent, which may itself be new or gone. Largest
+    // first, so that a function moves together with everything nested in it.
+    let all_within = |side: &[Function<'_>], roots: &[usize]| -> Vec<usize> {
+        roots.iter().flat_map(|&root| subtree(side, root)).collect()
+    };
+    let lost = all_within(&olds, &lost);
+    let gained = all_within(&news, &gained);
+    let mut arrivals: HashMap<u32, VecDeque<usize>> = HashMap::new();
     for &n in &gained {
-        by_content.entry(news[n].digest).or_default().push_back(n);
+        arrivals.entry(news[n].digest).or_default().push_back(n);
     }
-    let mut arrived = HashSet::new();
-    lost.retain(|&o| {
-        let Some(n) = by_content
-            .get_mut(&olds[o].digest)
-            .and_then(VecDeque::pop_front)
-        else {
-            return true;
+    let old_sizes = subtree_sizes(&olds);
+    let mut by_size = lost.clone();
+    by_size.sort_by_key(|&o| std::cmp::Reverse(old_sizes[o]));
+    let (mut left, mut arrived) = (HashSet::new(), HashSet::new());
+    for o in by_size {
+        if left.contains(&o) {
+            continue;
+        }
+        let Some(candidates) = arrivals.get_mut(&olds[o].digest) else {
+            continue;
         };
-        arrived.insert(n);
-        summary.unchanged += subtree(&olds, o).len() - 1;
+        let Some(n) = std::iter::from_fn(|| candidates.pop_front()).find(|n| !arrived.contains(n))
+        else {
+            continue;
+        };
+        left.extend(subtree(&olds, o));
+        arrived.extend(subtree(&news, n));
+        summary.unchanged += old_sizes[o] - 1;
         functions.push(FunctionDiff {
             matched_by: Some(MatchBasis::Content),
             old: Some(function_ref(&olds[o])),
             new: Some(function_ref(&news[n])),
             ..FunctionDiff::empty(FunctionStatus::Moved)
         });
-        false
-    });
-    gained.retain(|n| !arrived.contains(n));
-    for (roots, side, status) in [
-        (&lost, &olds, FunctionStatus::Removed),
-        (&gained, &news, FunctionStatus::Added),
-    ] {
-        for &root in roots {
-            for f in subtree(side, root) {
-                functions.push(one_sided(&side[f], status));
-            }
-        }
+    }
+    for &o in lost.iter().filter(|o| !left.contains(o)) {
+        functions.push(one_sided(&olds[o], FunctionStatus::Removed));
+    }
+    for &n in gained.iter().filter(|n| !arrived.contains(n)) {
+        functions.push(one_sided(&news[n], FunctionStatus::Added));
     }
     for function in &functions {
         *match function.status {

@@ -4,7 +4,7 @@ use std::process::{Command, Output};
 
 use luad_analysis::{align_chunks, AlignedDiff, FunctionStatus, MatchBasis};
 use luad_core::disasm::DisassembledPrototype;
-use luad_core::model::{Chunk, Prototype};
+use luad_core::model::{Chunk, ConstantValue, Prototype};
 use luad_dialect_lua51::disassemble_proto_lua51;
 use luad_oracle::{compile_and_parse_lua51, compile_source_lua51, luad_binary_path};
 use serde_json::Value;
@@ -147,7 +147,16 @@ fn each_kind_of_edit_is_reported_as_itself() {
     let inner = "function g() return p.q.r.s end";
     let old = format!("{inner} function f() return 1 end");
     let new = format!("function f() {inner} return 1 end");
-    assert!(only(&old, &new).contains(&Moved));
+    assert_eq!(only(&old, &new), [Changed, Moved]);
+    // The new parent did not exist before.
+    assert_eq!(
+        only(inner, &format!("function f() {inner} end")),
+        [Moved, Added]
+    );
+    assert_eq!(
+        only(&format!("function f() {inner} end"), inner),
+        [Moved, Removed]
+    );
 }
 
 #[test]
@@ -197,7 +206,8 @@ fn meaning(proto: &DisassembledPrototype) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-/// Flip every operand bit of every instruction. A flip must be reported exactly when it
+/// Flip every operand bit of every instruction in the decoded model, where some results
+/// are not chunks a compiler or validator would accept. A flip must be reported exactly when it
 /// changes what the disassembler prints.
 #[test]
 fn every_operand_bit_that_changes_meaning_is_reported() {
@@ -226,7 +236,29 @@ fn every_operand_bit_that_changes_meaning_is_reported() {
                 function_at(&mut edited.main_proto, &path).instructions[pc].raw_word ^= 1 << bit;
                 let differs = meaning(&disassemble_proto_lua51(&edited.main_proto)) != base_meaning;
                 let diff = align_chunks(&base, &edited).unwrap();
-                assert_eq!(!diff.is_identical, differs, "{path:?} pc {pc} bit {bit}");
+                let at = format!("{path:?} pc {pc} bit {bit}");
+                assert_eq!(!diff.is_identical, differs, "{at}");
+                // The report names this function and this instruction, and nothing else.
+                // CLOSURE and SETLIST can change what the next words are, and SETGLOBAL
+                // and SETTABLE can rename a child, so those four are checked above only.
+                let mut original = base.main_proto.clone();
+                let own = function_at(&mut original, &path);
+                let word = own.instructions[pc].raw_word;
+                if differs && ![7, 9, 34, 36].contains(&(word & 0x3f)) {
+                    let expected = own.id.clone();
+                    let [only] = &diff.functions[..] else {
+                        panic!("{at}: {:?}", diff.functions)
+                    };
+                    assert_eq!(only.new.as_ref().unwrap().id, expected, "{at}");
+                    let hunks = only.instruction_hunks.iter();
+                    let listed: Vec<usize> = hunks.flat_map(|h| &h.added).map(|i| i.pc).collect();
+                    let jumps: Vec<usize> = only.jump_changes.iter().map(|j| j.new_pc).collect();
+                    match (&listed[..], &jumps[..], only.register_only_changes) {
+                        ([one], [], 0) | ([], [one], 0) => assert_eq!(*one, pc, "{at}"),
+                        ([], [], 1) => {}
+                        other => panic!("{at}: {other:?}"),
+                    }
+                }
                 if differs {
                     reported += 1;
                 } else {
@@ -333,4 +365,259 @@ fn builds_from_different_compilers_can_be_compared() {
     // 2147483648 does not fit OpenWrt's 32-bit integers. The compiler wraps it.
     assert_eq!(data["functions"][0]["constants_removed"][0], "2147483648.0");
     assert_eq!(data["functions"][0]["constants_added"][0], "-2147483648");
+}
+
+/// Replace one instruction word in the decoded model.
+fn set_word(proto: &mut Prototype, pc: usize, word: u32) {
+    proto.instructions[pc].raw_word = word;
+}
+
+fn abc(opcode: u32, a: u32, b: u32, c: u32) -> u32 {
+    opcode | a << 6 | c << 14 | b << 23
+}
+
+fn jump(opcode: u32, a: u32, distance: i32) -> u32 {
+    opcode | a << 6 | ((distance + 131_071) as u32) << 14
+}
+
+/// A chunk whose main function holds exactly these words.
+fn with_words(words: &[u32]) -> Chunk {
+    let mut chunk = parse("local a = b c(a) d(a) e(a) f(a) g(a)");
+    let main = &mut chunk.main_proto;
+    assert!(words.len() <= main.instructions.len());
+    main.instructions.truncate(words.len());
+    for (pc, word) in words.iter().enumerate() {
+        set_word(main, pc, *word);
+    }
+    chunk
+}
+
+#[test]
+fn a_changed_number_model_is_not_equality() {
+    let source = "local x, y = 1, 2 return x / y";
+    let dir = tempfile::tempdir().unwrap();
+    let float = compile_source_lua51(source, true).unwrap();
+    let mut integer = float.clone();
+    assert_eq!(integer[11], 0);
+    integer[11] = 1;
+    let paths = ["float.luac", "integer.luac"].map(|name| dir.path().join(name));
+    std::fs::write(&paths[0], float).unwrap();
+    std::fs::write(&paths[1], integer).unwrap();
+    let [old, new] = paths.each_ref().map(|p| p.to_str().unwrap());
+    let output = run(&["diff", "--align", old, new, "--format", "json"]);
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["data"]["is_identical"], false);
+    let changes = document["data"]["header_changes"].as_array().unwrap();
+    assert!(
+        changes[0].as_str().unwrap().starts_with("layout: "),
+        "{changes:?}"
+    );
+}
+
+#[test]
+fn renumbering_functions_is_not_a_change() {
+    fn reverse_children(proto: &mut Prototype) {
+        let count = proto.protos.len() as u32;
+        proto.protos.reverse();
+        for word in &mut proto.instructions {
+            if word.raw_word & 0x3f == 36 {
+                let child = word.raw_word >> 14;
+                word.raw_word = word.raw_word & 0x3fff | (count - 1 - child) << 14;
+            }
+        }
+        proto.protos.iter_mut().for_each(reverse_children);
+    }
+    let pair = |x: &str, y: &str| {
+        format!("function() local a = function() return {x} end; return function() return {y} end, a end")
+    };
+    let old = parse(&format!(
+        "return {}, {}",
+        pair("p", "q.r"),
+        pair("s()", "#t")
+    ));
+    let mut new = old.clone();
+    reverse_children(&mut new.main_proto);
+    assert_ne!(old.main_proto, new.main_proto);
+    let diff = align_chunks(&old, &new).unwrap();
+    assert!(diff.is_identical, "{:?}", diff.functions);
+    assert_eq!(diff.summary.unchanged, 7);
+}
+
+#[test]
+fn a_jump_into_inserted_code_is_reported() {
+    let old = with_words(&[jump(22, 0, 1), abc(0, 0, 1, 0), abc(30, 0, 1, 0)]);
+    let new = |distance| {
+        with_words(&[
+            jump(22, 0, distance),
+            abc(0, 0, 1, 0),
+            abc(10, 0, 0, 0),
+            abc(2, 0, 0, 0),
+            abc(30, 0, 1, 0),
+        ])
+    };
+    let changes = |new: &Chunk| {
+        let diff = align_chunks(&old, new).unwrap();
+        assert_eq!(diff.functions[0].instruction_hunks.len(), 1);
+        diff.functions[0].jump_changes.clone()
+    };
+    for (distance, target) in [(1, 2), (2, 3)] {
+        let found = changes(&new(distance));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].old_target, found[0].new_target), (2, target));
+    }
+    assert!(
+        changes(&new(3)).is_empty(),
+        "it still lands on the same RETURN"
+    );
+}
+
+#[test]
+fn a_retargeted_loop_is_not_also_a_register_change() {
+    let tail = [abc(0, 0, 1, 0), abc(0, 1, 0, 0), abc(30, 0, 1, 0)];
+    let chunk = |word| with_words(&[&[word][..], &tail].concat());
+    let diff = align_chunks(&chunk(jump(32, 0, 0)), &chunk(jump(32, 1, 1))).unwrap();
+    assert_eq!(diff.functions[0].jump_changes.len(), 1);
+    assert_eq!(diff.functions[0].register_only_changes, 0);
+}
+
+#[test]
+fn long_names_are_compared_in_full() {
+    let name = |end: &str| format!("{}{end}", "a".repeat(64));
+    let same_body = |end: &str| format!("function {}() return 1 end", name(end));
+    let statuses = |diff: &AlignedDiff| -> Vec<_> {
+        diff.functions
+            .iter()
+            .map(|f| (f.status, f.matched_by))
+            .collect()
+    };
+    use FunctionStatus::{Added, Changed, Removed, Renamed};
+    let root = (Changed, Some(MatchBasis::Root));
+    assert_eq!(
+        statuses(&compare(&same_body("x"), &same_body("y"))),
+        [root, (Renamed, Some(MatchBasis::Content))]
+    );
+    let other = format!("function {}(a, b) while a do b(a.k, #b) end end", name("y"));
+    assert_eq!(
+        statuses(&compare(&same_body("x"), &other)),
+        [root, (Removed, None), (Added, None)]
+    );
+}
+
+#[test]
+fn similarity_pairs_the_closest_function_and_says_how_close() {
+    // Anonymous functions, so names cannot decide. The second old one lost one call.
+    let old = "x(function() p(1) q(2) end, function() r(3) s(4) t(5) end)";
+    let new = "x(function() r(3) t(5) end, function() p(1) q(2) end)";
+    let diff = compare(old, new);
+    let pair = diff
+        .functions
+        .iter()
+        .find(|f| f.matched_by == Some(MatchBasis::Similarity));
+    let pair = pair.expect("a similarity pair");
+    assert_eq!(pair.old.as_ref().unwrap().id.to_string(), "proto:0/1");
+    assert_eq!(pair.new.as_ref().unwrap().id.to_string(), "proto:0/0");
+    // Ten and seven instructions with seven in common.
+    assert_eq!(pair.similarity, Some(0.824));
+    assert_eq!(diff.summary.unchanged, 1);
+    let unrelated = compare(
+        "x(function() p(1) q(2) end)",
+        "x(function(a) return a.b.c.d end)",
+    );
+    assert_eq!((unrelated.summary.added, unrelated.summary.removed), (1, 1));
+}
+
+#[test]
+fn descriptions_give_the_operands_as_encoded() {
+    let texts = |diff: &AlignedDiff, side: fn(&luad_analysis::InstructionHunk) -> &Vec<_>| {
+        let hunks = diff.functions.iter().flat_map(|f| &f.instruction_hunks);
+        hunks
+            .flat_map(side)
+            .map(|i: &luad_analysis::InstructionRef| i.text.clone())
+            .collect::<Vec<_>>()
+    };
+    let diff = compare("return a", "return a, nil, nil, nil");
+    let added = texts(&diff, |h| &h.added);
+    assert!(added.contains(&"LOADNIL R1 R3".to_string()), "{added:?}");
+    let diff = compare(
+        "local a, b return a",
+        "local a, b return a .. b .. 'z' .. a",
+    );
+    let added = texts(&diff, |h| &h.added);
+    assert!(added.contains(&"CONCAT R2 R2 R5".to_string()), "{added:?}");
+    assert!(added.contains(&"LOADK R4 \"z\"".to_string()), "{added:?}");
+
+    let removed = texts(&compare(UTIL_22_03, UTIL_23_05), |h| &h.removed);
+    let assignment = [
+        "GETGLOBAL R6 \"coxpt\"",
+        "GETGLOBAL R7 \"coxpt\"",
+        "GETTABLE R7 R7 R3",
+        "TEST R7 1",
+        "JMP ->59",
+        "TESTSET R7 R3 1",
+        "JMP ->59",
+        "LOADK R7 0.0",
+        "SETTABLE R6 R5 R7",
+    ];
+    assert!(
+        removed.ends_with(&assignment.map(String::from)),
+        "{removed:?}"
+    );
+}
+
+#[test]
+fn stored_nan_bits_and_large_whole_numbers_are_compared() {
+    let mut old = parse("return 5");
+    let mut new = old.clone();
+    let number = |val: f64, raw_hex: &str| ConstantValue::Float {
+        val,
+        raw_hex: raw_hex.into(),
+        is_nan: val.is_nan(),
+        is_inf: false,
+    };
+    // Both 4-byte NaNs widen to the same 8-byte value on some machines.
+    old.main_proto.constants[0].value = number(f64::NAN, "0100807f");
+    new.main_proto.constants[0].value = number(f64::NAN, "0100c07f");
+    assert!(!align_chunks(&old, &new).unwrap().is_identical);
+
+    let whole = |val: i64| ConstantValue::Integer {
+        val,
+        raw_hex: hex::encode(val.to_le_bytes()),
+    };
+    new.dialect = "lua5.1-lnum32".into();
+    for (integer, equal) in [(1 << 54, true), ((1 << 54) + 1, false)] {
+        old.main_proto.constants[0].value = whole(integer);
+        new.main_proto.constants[0].value = number((1u64 << 54) as f64, "");
+        let diff = align_chunks(&old, &new).unwrap();
+        assert_eq!(diff.functions.is_empty(), equal, "{integer}");
+    }
+}
+
+/// Inputs at the parser's limits must finish with a bounded report that says it is partial.
+#[test]
+fn limits_are_reported_as_an_incomplete_comparison() {
+    let body = |first: usize| {
+        let calls = (first..first + 1_500).map(|i| format!("t.k = {i} "));
+        calls.collect::<String>()
+    };
+    let diff = compare(&body(0), &body(10_000));
+    assert!(!diff.is_complete && !diff.functions[0].alignment_complete);
+
+    let calls = |name: &str| format!("{name}() ").repeat(30_000);
+    let diff = compare(&calls("f"), &calls("g"));
+    assert!(!diff.is_complete);
+    let hunk = &diff.functions[0].instruction_hunks[0];
+    assert_eq!(hunk.removed.len() + hunk.added.len(), 50_000);
+    assert_eq!(hunk.removed.len() + hunk.removed_omitted, 60_001);
+    assert_eq!(hunk.added.len() + hunk.added_omitted, 60_001);
+
+    // Every pair of these functions is equally similar.
+    let functions = "function() end,".repeat(4_000);
+    let old = parse(&format!("return {{{functions}}}"));
+    let mut new = old.clone();
+    for child in &mut new.main_proto.protos {
+        child.maxstacksize += 1;
+    }
+    let diff = align_chunks(&old, &new).unwrap();
+    assert!(!diff.is_complete);
+    assert_eq!((diff.summary.removed, diff.summary.added), (4_000, 4_000));
 }

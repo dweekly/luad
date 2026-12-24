@@ -2526,15 +2526,16 @@ fn handle_aligned_diff(
                 writer,
             )?;
         }
-        OutputFormat::Jsonl | OutputFormat::Dot => {
-            eprintln!("{}: --align supports text and json output", "error".red());
-            return Ok(ExitCode::UsageError);
-        }
+        OutputFormat::Jsonl | OutputFormat::Dot => return Ok(ExitCode::UsageError),
     }
     Ok(ExitCode::Success)
 }
 
 fn handle_diff(args: DiffArgs, writer: &mut impl io::Write) -> io::Result<ExitCode> {
+    if args.align && !matches!(args.format, OutputFormat::Text | OutputFormat::Json) {
+        eprintln!("{}: --align supports text and json output", "error".red());
+        return Ok(ExitCode::UsageError);
+    }
     if let Some(selector) = args.ignore.as_deref() {
         if selector != "debug" {
             eprintln!("error: unknown --ignore selector '{selector}'; expected debug");
