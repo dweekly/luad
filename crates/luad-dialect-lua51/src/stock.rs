@@ -123,7 +123,7 @@ impl Writer {
     }
 
     fn string(&self, value: Option<&LuaString>, out: &mut Vec<u8>) {
-        let bytes = value.map(|s| s.raw_bytes.as_slice());
+        let bytes = value.map(|s| &s.raw_bytes[..]);
         let size = bytes.map_or(0, |b| b.len() as u64 + 1);
         out.extend(&size.to_le_bytes()[..usize::from(self.size_t)]);
         if let Some(bytes) = bytes {
