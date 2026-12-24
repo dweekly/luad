@@ -4,6 +4,7 @@
 //! module exports across a batch corpus under explicit conventions such as
 //! `--link-convention luci-module-setglobal`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -16,7 +17,8 @@ use luad_core::id::{ProtoPath, StableId};
 use luad_core::model::{Chunk, ConstantValue};
 
 use crate::callees::{
-    analyze_chunk_callees, analyze_root_global_stores, CalleeResolution, GlobalStoreValue,
+    analyze_chunk_callees, analyze_root_global_stores, CalleeResolution, ChunkCalleeAnalysis,
+    GlobalStoreValue,
 };
 use crate::trusted_init::{TrustedModule, TrustedOutcome};
 
@@ -778,6 +780,36 @@ pub fn resolve_chunk_links_bounded(
     convention: LinkConvention,
     max_links: usize,
 ) -> ChunkLinkResult {
+    resolve_links(identity, chunk, None, index, convention, max_links)
+}
+
+/// [`resolve_chunk_links`] for a caller that already has this chunk's callees.
+#[must_use]
+pub fn resolve_chunk_links_with_callees(
+    identity: &InputIdentity,
+    chunk: &Chunk,
+    callees: &ChunkCalleeAnalysis,
+    index: &ModuleExportIndex,
+    convention: LinkConvention,
+) -> ChunkLinkResult {
+    resolve_links(
+        identity,
+        chunk,
+        Some(callees),
+        index,
+        convention,
+        MAX_LINK_FACTS,
+    )
+}
+
+fn resolve_links(
+    identity: &InputIdentity,
+    chunk: &Chunk,
+    callees: Option<&ChunkCalleeAnalysis>,
+    index: &ModuleExportIndex,
+    convention: LinkConvention,
+    max_links: usize,
+) -> ChunkLinkResult {
     if !matches!(
         convention,
         LinkConvention::LuciModuleSetglobal | LinkConvention::LuciModuleTrustedInit
@@ -803,7 +835,8 @@ pub fn resolve_chunk_links_bounded(
         };
     }
 
-    let callee_analysis = analyze_chunk_callees(chunk);
+    let callee_analysis =
+        callees.map_or_else(|| Cow::Owned(analyze_chunk_callees(chunk)), Cow::Borrowed);
     let mut links = Vec::new();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
 

@@ -8,9 +8,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::callees::{
-    analyze_chunk_global_lookups, analyze_chunk_global_stores, GlobalStoreFact, GlobalStoreValue,
+    analyze_chunk_callees_and_globals, GlobalFacts, GlobalStoreFact, GlobalStoreValue,
 };
-use crate::{analyze_chunk_callees, CalleeResolution, CalleeUnresolvedReason, SymbolicPathBasis};
+use crate::{CalleeResolution, CalleeUnresolvedReason, ChunkCalleeAnalysis, SymbolicPathBasis};
 
 /// Closed evidence bases for a resolved caller-to-prototype relation.
 #[derive(
@@ -112,9 +112,22 @@ pub struct ChunkCallRelationAnalysis {
 /// Analyze every physical Lua 5.1 call against exact closure and unique global-store facts.
 #[must_use]
 pub fn analyze_chunk_call_relations(chunk: &luad_core::model::Chunk) -> ChunkCallRelationAnalysis {
-    let stores = index_global_stores(analyze_chunk_global_stores(chunk));
-    let lookups = analyze_chunk_global_lookups(chunk);
-    let callees = analyze_chunk_callees(chunk);
+    let (callees, globals) = analyze_chunk_callees_and_globals(chunk);
+    call_relations(callees, globals)
+}
+
+/// [`crate::analyze_chunk_callees`] and [`analyze_chunk_call_relations`] for the work of one.
+#[must_use]
+pub fn analyze_chunk_callees_and_relations(
+    chunk: &luad_core::model::Chunk,
+) -> (ChunkCalleeAnalysis, ChunkCallRelationAnalysis) {
+    let (callees, globals) = analyze_chunk_callees_and_globals(chunk);
+    let relations = call_relations(callees.clone(), globals);
+    (callees, relations)
+}
+
+fn call_relations(callees: ChunkCalleeAnalysis, globals: GlobalFacts) -> ChunkCallRelationAnalysis {
+    let stores = index_global_stores(globals.stores);
     let prototypes = callees
         .prototypes
         .into_iter()
@@ -128,7 +141,7 @@ pub fn analyze_chunk_call_relations(chunk: &luad_core::model::Chunk) -> ChunkCal
                     caller: call.proto_path,
                     pc: call.pc,
                     call_kind: call.call_kind,
-                    resolution: resolve_relation(call.resolution, &stores, &lookups),
+                    resolution: resolve_relation(call.resolution, &stores, &globals.lookups),
                 })
                 .collect(),
         })

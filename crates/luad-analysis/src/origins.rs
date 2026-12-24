@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::callees::{exceeds_state_slots, ValueWork};
 use crate::cfg::reverse_postorder;
+use crate::later_writes::LaterWrites;
 use crate::ControlFlowGraph;
 
 const MAX_EXPRESSION_DEPTH: usize = 24;
@@ -1940,17 +1941,31 @@ fn derive_child_captures(
         return BTreeMap::new();
     }
     let mut environments: BTreeMap<usize, CaptureEnvironment> = BTreeMap::new();
-    for closure in instructions
+    let later_writes = LaterWrites::new(instructions, cfg, is_closure_binding);
+    let mut cursor = StateCursor::new(
+        cfg,
+        &dataflow.in_states,
+        instructions,
+        parent_captures,
+        usize::from(proto.maxstacksize),
+    );
+    // Block and position of each closure, in program order.
+    let closures: BTreeMap<usize, (usize, usize)> = cfg
+        .blocks
         .iter()
-        .filter(|instruction| instruction.mnemonic == "CLOSURE")
-    {
-        let Some(block) = cfg
-            .blocks
-            .iter()
-            .find(|block| block.is_reachable && block.instruction_pcs.contains(&closure.pc))
-        else {
-            continue;
-        };
+        .filter(|block| block.is_reachable)
+        .flat_map(|block| {
+            let pcs = block.instruction_pcs.iter().enumerate();
+            pcs.map(|(position, &pc)| (pc, (block.index, position)))
+        })
+        .filter(|(pc, _)| {
+            instructions
+                .get(*pc)
+                .is_some_and(|instruction| instruction.mnemonic == "CLOSURE")
+        })
+        .collect();
+    for (pc, (block, position)) in closures {
+        let closure = &instructions[pc];
         let Some(child_index) = closure.operands.iter().find_map(|operand| match operand {
             TypedOperand::Prototype { index, .. } => Some(*index),
             _ => None,
@@ -1960,14 +1975,7 @@ fn derive_child_captures(
         let Some(child) = proto.protos.get(child_index) else {
             continue;
         };
-        let state = state_before_pc(
-            closure.pc,
-            block,
-            &dataflow.in_states[block.index],
-            instructions,
-            parent_captures,
-            usize::from(proto.maxstacksize),
-        );
+        let state = cursor.before(block, position);
         let destination = register_operand(closure, 0);
         let candidate = environments.entry(child_index).or_default();
         for slot in 0..child.upvalues.len() {
@@ -1982,9 +1990,8 @@ fn derive_child_captures(
                         closure,
                         destination,
                         descriptor,
-                        &state,
-                        instructions,
-                        cfg,
+                        state,
+                        &later_writes,
                         parent_captures,
                         summary,
                     )
@@ -2020,8 +2027,7 @@ fn capture_from_descriptor(
     closure_destination: Option<u8>,
     descriptor: &SemanticInstruction,
     state: &RegisterState,
-    parent_instructions: &[SemanticInstruction],
-    parent_cfg: &ControlFlowGraph,
+    later_writes: &LaterWrites,
     parent_captures: &CaptureEnvironment,
     summary: &crate::capture_mutation::CaptureMutationSummary,
 ) -> OriginExpression {
@@ -2036,12 +2042,7 @@ fn capture_from_descriptor(
         Some(EffectTarget::Register { index }) => {
             if Some(*index) == closure_destination
                 || summary.is_local_register_mutated(&parent.path, *index)
-                || effect_may_be_written_after(
-                    parent_instructions,
-                    parent_cfg,
-                    closure.pc,
-                    &EffectTarget::Register { index: *index },
-                )
+                || later_writes.may_write_register(closure.pc, *index)
             {
                 unknown(OriginUnknownReason::MutableCapture, [])
             } else {
@@ -2050,15 +2051,7 @@ fn capture_from_descriptor(
         }
         Some(EffectTarget::Upvalue { index, .. }) => {
             if summary.is_upvalue_slot_mutated(&parent.path, *index)
-                || effect_may_be_written_after(
-                    parent_instructions,
-                    parent_cfg,
-                    closure.pc,
-                    &EffectTarget::Upvalue {
-                        index: *index,
-                        name: None,
-                    },
-                )
+                || later_writes.may_write_upvalue(closure.pc, *index)
             {
                 unknown(OriginUnknownReason::MutableCapture, [])
             } else {
@@ -2085,24 +2078,54 @@ fn capture_from_descriptor(
     add_expression_evidence(value, [child_id, closure.id.clone(), descriptor.id.clone()])
 }
 
-fn state_before_pc(
-    target_pc: usize,
-    block: &crate::BasicBlock,
-    incoming: &RegisterState,
-    instructions: &[SemanticInstruction],
-    captures: &CaptureEnvironment,
+/// Replays blocks up to chosen instructions, going on from the last one where it can.
+struct StateCursor<'a> {
+    cfg: &'a ControlFlowGraph,
+    in_states: &'a [RegisterState],
+    instructions: &'a [SemanticInstruction],
+    captures: &'a CaptureEnvironment,
     frame_size: usize,
-) -> RegisterState {
-    let mut state = incoming.clone();
-    for &pc in &block.instruction_pcs {
-        if pc >= target_pc {
-            break;
-        }
-        if let Some(instruction) = instructions.get(pc) {
-            transfer(instruction, &mut state, captures, frame_size);
+    block: usize,
+    /// How many instructions of `block` have been applied to `state`.
+    applied: usize,
+    state: RegisterState,
+}
+
+impl<'a> StateCursor<'a> {
+    fn new(
+        cfg: &'a ControlFlowGraph,
+        in_states: &'a [RegisterState],
+        instructions: &'a [SemanticInstruction],
+        captures: &'a CaptureEnvironment,
+        frame_size: usize,
+    ) -> Self {
+        Self {
+            cfg,
+            in_states,
+            instructions,
+            captures,
+            frame_size,
+            block: usize::MAX,
+            applied: 0,
+            state: RegisterState::default(),
         }
     }
-    state
+
+    /// The registers just before the instruction at `position` in `block`.
+    fn before(&mut self, block: usize, position: usize) -> &RegisterState {
+        if self.block != block || self.applied > position {
+            self.block = block;
+            self.applied = 0;
+            self.state = self.in_states[block].clone();
+        }
+        for &pc in &self.cfg.blocks[block].instruction_pcs[self.applied..position] {
+            if let Some(instruction) = self.instructions.get(pc) {
+                transfer(instruction, &mut self.state, self.captures, self.frame_size);
+            }
+        }
+        self.applied = position;
+        &self.state
+    }
 }
 
 fn root_capture_environment(proto: &Prototype) -> CaptureEnvironment {
@@ -2142,80 +2165,6 @@ fn unknown_capture_environment(proto: &Prototype) -> CaptureEnvironment {
             )
         })
         .collect()
-}
-
-fn effect_may_be_written_after(
-    instructions: &[SemanticInstruction],
-    cfg: &ControlFlowGraph,
-    origin_pc: usize,
-    target: &EffectTarget,
-) -> bool {
-    let Some(origin_block) = cfg
-        .blocks
-        .iter()
-        .find(|block| block.instruction_pcs.contains(&origin_pc))
-    else {
-        return true;
-    };
-    let reachable = reachable_blocks_after(cfg, origin_block.index);
-    instructions.iter().any(|instruction| {
-        if is_closure_binding(instruction)
-            || !(write_overlaps(&instruction.writes, target)
-                || crate::call_frame::may_clobber(instruction, target))
-        {
-            return false;
-        }
-        let Some(writer_block) = cfg
-            .blocks
-            .iter()
-            .find(|block| block.instruction_pcs.contains(&instruction.pc))
-        else {
-            return true;
-        };
-        if writer_block.index == origin_block.index {
-            instruction.pc > origin_pc || reachable.contains(&origin_block.index)
-        } else {
-            reachable.contains(&writer_block.index)
-        }
-    })
-}
-
-fn reachable_blocks_after(cfg: &ControlFlowGraph, origin: usize) -> BTreeSet<usize> {
-    let mut reached = BTreeSet::new();
-    let mut queue: VecDeque<_> = cfg.blocks[origin]
-        .successors
-        .iter()
-        .map(|edge| edge.to_block)
-        .collect();
-    while let Some(block) = queue.pop_front() {
-        if reached.insert(block) {
-            queue.extend(
-                cfg.blocks[block]
-                    .successors
-                    .iter()
-                    .map(|edge| edge.to_block),
-            );
-        }
-    }
-    reached
-}
-
-fn write_overlaps(writes: &[EffectTarget], target: &EffectTarget) -> bool {
-    writes.iter().any(|write| match (write, target) {
-        (EffectTarget::Register { index: written }, EffectTarget::Register { index }) => {
-            written == index
-        }
-        (EffectTarget::RegisterRange { start, end }, EffectTarget::Register { index }) => {
-            start <= index && index <= end
-        }
-        (EffectTarget::RegisterRangeToTop { start }, EffectTarget::Register { index }) => {
-            start <= index
-        }
-        (EffectTarget::Upvalue { index: written, .. }, EffectTarget::Upvalue { index, .. }) => {
-            written == index
-        }
-        _ => false,
-    })
 }
 
 fn expression_operand(

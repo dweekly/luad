@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use luad_core::ir::EffectTarget;
 use luad_core::model::{Chunk, Prototype};
 use luad_core::ProtoPath;
 use luad_dialect_lua51::{discover_roles_lua51, Lua51PhysicalRole, Opcode51, RawInstruction51};
@@ -52,7 +51,6 @@ impl CaptureMutationSummary {
 
         // 2. Postorder traversal of prototype tree to collect directly mutated upvalues and propagate to cells.
         collect_mutations_postorder(
-            &chunk.dialect,
             &chunk.main_proto,
             &ProtoPath::root(),
             &mut summary,
@@ -182,7 +180,6 @@ fn map_prototype_upvalues(
 }
 
 fn collect_mutations_postorder(
-    dialect: &str,
     proto: &Prototype,
     path: &ProtoPath,
     summary: &mut CaptureMutationSummary,
@@ -190,7 +187,7 @@ fn collect_mutations_postorder(
 ) {
     for (child_idx, child) in proto.protos.iter().enumerate() {
         let child_path = path.child(child_idx);
-        collect_mutations_postorder(dialect, child, &child_path, summary, remaining_budget);
+        collect_mutations_postorder(child, &child_path, summary, remaining_budget);
         if summary.exhausted {
             return;
         }
@@ -202,21 +199,22 @@ fn collect_mutations_postorder(
     }
     *remaining_budget -= 1;
 
-    let instructions = crate::lift_proto_for_dialect(dialect, proto);
-    for inst in &instructions {
-        for write in &inst.writes {
-            if let EffectTarget::Upvalue { index, .. } = write {
-                let canonical_cells = summary
-                    .upvalue_to_cells
-                    .get(&(path.clone(), *index))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        [(path.clone(), SharedCell::Upvalue(*index))]
-                            .into_iter()
-                            .collect()
-                    });
-                summary.mutated_cells.extend(canonical_cells);
-            }
+    let roles = discover_roles_lua51(proto);
+    for (pc, instruction) in proto.instructions.iter().enumerate() {
+        let raw = RawInstruction51::from_word(instruction);
+        if raw.opcode != Some(Opcode51::SetUpval) || !roles.is_executable(pc) {
+            continue;
         }
+        let slot = raw.b as u8;
+        let cells = summary
+            .upvalue_to_cells
+            .get(&(path.clone(), slot))
+            .cloned()
+            .unwrap_or_else(|| {
+                [(path.clone(), SharedCell::Upvalue(slot))]
+                    .into_iter()
+                    .collect()
+            });
+        summary.mutated_cells.extend(cells);
     }
 }

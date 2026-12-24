@@ -3231,12 +3231,31 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     .collect::<BTreeMap<_, _>>()
             })
             .unwrap_or_default();
+        let selected_for_lua51 =
+            |family: ExportFactFamily| is_lua51_profile && fact_selection.includes(family);
+        let needs_relations = selected_for_lua51(ExportFactFamily::Xref)
+            || selected_for_lua51(ExportFactFamily::CallRelation);
+        let (callee_analysis, call_relation_analysis) = match (
+            selected_for_lua51(ExportFactFamily::Callee),
+            needs_relations,
+        ) {
+            (true, true) => {
+                let (callees, relations) =
+                    luad_analysis::analyze_chunk_callees_and_relations(&chunk);
+                (Some(callees), Some(relations))
+            }
+            (true, false) => (Some(luad_analysis::analyze_chunk_callees(&chunk)), None),
+            (false, true) => (
+                None,
+                Some(luad_analysis::analyze_chunk_call_relations(&chunk)),
+            ),
+            (false, false) => (None, None),
+        };
         let xref_index = fact_selection
             .includes(ExportFactFamily::Xref)
-            .then(|| XrefIndex::build(&chunk));
-        let callee_analysis = (fact_selection.includes(ExportFactFamily::Callee)
-            && is_lua51_profile)
-            .then(|| luad_analysis::analyze_chunk_callees(&chunk));
+            .then(|| XrefIndex::build_with_call_relations(&chunk, call_relation_analysis.as_ref()));
+        let call_relation_analysis = call_relation_analysis
+            .filter(|_| fact_selection.includes(ExportFactFamily::CallRelation));
         let available_callee_count = callee_analysis
             .as_ref()
             .map(|analysis| {
@@ -3247,8 +3266,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     .sum::<usize>()
             })
             .unwrap_or(0);
-        let origin_analysis = (fact_selection.includes(ExportFactFamily::Origin)
-            && is_lua51_profile)
+        let origin_analysis = selected_for_lua51(ExportFactFamily::Origin)
             .then(|| luad_analysis::analyze_chunk_origins(&chunk));
         let available_origin_count = origin_analysis
             .as_ref()
@@ -3260,9 +3278,6 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     .sum::<usize>()
             })
             .unwrap_or(0);
-        let call_relation_analysis = (fact_selection.includes(ExportFactFamily::CallRelation)
-            && is_lua51_profile)
-            .then(|| luad_analysis::analyze_chunk_call_relations(&chunk));
         let available_call_relation_count = call_relation_analysis
             .as_ref()
             .map(|analysis| {

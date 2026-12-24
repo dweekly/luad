@@ -7,6 +7,7 @@ pub mod callgraph;
 pub mod capture_mutation;
 pub mod cfg;
 pub mod diff;
+mod later_writes;
 pub mod linking;
 pub mod origins;
 pub mod prototype_identity;
@@ -24,8 +25,9 @@ pub use callers::{
     CallerFileFacts, CallerSite, FileCallerAttribution, SiteClass,
 };
 pub use callgraph::{
-    analyze_chunk_call_relations, CallRelationAnalysis, CallRelationBasis, CallRelationFact,
-    CallRelationResolution, CallRelationUnresolvedReason, ChunkCallRelationAnalysis,
+    analyze_chunk_call_relations, analyze_chunk_callees_and_relations, CallRelationAnalysis,
+    CallRelationBasis, CallRelationFact, CallRelationResolution, CallRelationUnresolvedReason,
+    ChunkCallRelationAnalysis,
 };
 pub use cfg::{BasicBlock, CfgEdge, CfgEdgeKind, ControlFlowGraph};
 pub use diff::{diff_chunks, ChunkDiff, InstructionDiff, ProtoDiff};
@@ -33,8 +35,9 @@ pub use linking::{
     analyze_corpus_links, analyze_corpus_links_detailed, build_module_export_index,
     build_module_export_index_bounded, index_chunk_module_exports,
     index_chunk_module_exports_bounded, resolve_chunk_links, resolve_chunk_links_bounded,
-    ChunkLinkResult, CrossChunkLinkFact, ExportDefinition, LinkConvention, LinkStatus,
-    ModuleExportIndex, MAX_INDEXED_EXPORTS, MAX_LINK_FACTS, TRUSTED_INIT_ASSUMPTION,
+    resolve_chunk_links_with_callees, ChunkLinkResult, CrossChunkLinkFact, ExportDefinition,
+    LinkConvention, LinkStatus, ModuleExportIndex, MAX_INDEXED_EXPORTS, MAX_LINK_FACTS,
+    TRUSTED_INIT_ASSUMPTION,
 };
 pub use origins::{
     analyze_chunk_origins, has_unknown, CallArgumentWindow, CallOriginFact, ChunkOriginAnalysis,

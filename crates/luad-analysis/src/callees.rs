@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::cfg::reverse_postorder;
+use crate::later_writes::LaterWrites;
 use crate::ControlFlowGraph;
 
 const MAX_PATH_SEGMENTS: usize = 32;
@@ -1255,12 +1256,6 @@ pub fn analyze_chunk_callees_with_mutation_budget(
     budget: usize,
 ) -> ChunkCalleeAnalysis {
     let summary = crate::capture_mutation::CaptureMutationSummary::build(chunk, budget);
-    if summary.exhausted {
-        let mut prototypes = Vec::new();
-        fail_closed_callees(&chunk.dialect, &chunk.main_proto, &mut prototypes);
-        return ChunkCalleeAnalysis { prototypes };
-    }
-
     let mut prototypes = Vec::new();
     analyze_proto_tree(
         &chunk.dialect,
@@ -1268,33 +1263,47 @@ pub fn analyze_chunk_callees_with_mutation_budget(
         &CaptureEnvironment::new(),
         &summary,
         &mut prototypes,
+        None,
     );
     ChunkCalleeAnalysis { prototypes }
+}
+
+/// The global names one chunk loads and stores, found while its callees are analyzed.
+#[derive(Default)]
+pub(crate) struct GlobalFacts {
+    pub(crate) stores: Vec<GlobalStoreFact>,
+    /// The name each `GETGLOBAL` loads.
+    pub(crate) lookups: BTreeMap<StableId, Arc<[u8]>>,
+}
+
+/// [`analyze_chunk_callees`], with the global facts that call relations need as well.
+pub(crate) fn analyze_chunk_callees_and_globals(
+    chunk: &luad_core::model::Chunk,
+) -> (ChunkCalleeAnalysis, GlobalFacts) {
+    let summary = crate::capture_mutation::CaptureMutationSummary::build(
+        chunk,
+        DEFAULT_CAPTURE_MUTATION_BUDGET,
+    );
+    let mut prototypes = Vec::new();
+    let mut globals = GlobalFacts::default();
+    analyze_proto_tree(
+        &chunk.dialect,
+        &chunk.main_proto,
+        &CaptureEnvironment::new(),
+        &summary,
+        &mut prototypes,
+        Some(&mut globals),
+    );
+    globals
+        .stores
+        .sort_by(|left, right| left.store_id.cmp(&right.store_id));
+    (ChunkCalleeAnalysis { prototypes }, globals)
 }
 
 /// Analyze every prototype in structural order with conservative closure captures.
 #[must_use]
 pub fn analyze_chunk_callees(chunk: &luad_core::model::Chunk) -> ChunkCalleeAnalysis {
     analyze_chunk_callees_with_mutation_budget(chunk, DEFAULT_CAPTURE_MUTATION_BUDGET)
-}
-
-fn fail_closed_callees(
-    dialect: &str,
-    proto: &luad_core::model::Prototype,
-    results: &mut Vec<CalleeAnalysis>,
-) {
-    let instructions = crate::lift_proto_for_dialect(dialect, proto);
-    results.push(CalleeAnalysis {
-        proto_id: proto.id.clone(),
-        calls: enumerate_with_reason(
-            &proto.path,
-            &instructions,
-            CalleeUnresolvedReason::AnalysisLimit,
-        ),
-    });
-    for child in &proto.protos {
-        fail_closed_callees(dialect, child, results);
-    }
 }
 
 /// Root initialization stores only; creating a closure does not execute its body.
@@ -1355,61 +1364,25 @@ pub(crate) fn analyze_root_global_stores(
     Ok(stores)
 }
 
-pub(crate) fn analyze_chunk_global_stores(chunk: &luad_core::model::Chunk) -> Vec<GlobalStoreFact> {
-    let summary = crate::capture_mutation::CaptureMutationSummary::build(
-        chunk,
-        DEFAULT_CAPTURE_MUTATION_BUDGET,
-    );
-    let mut stores = Vec::new();
-    collect_global_stores_tree(
-        &chunk.dialect,
-        &chunk.main_proto,
-        &CaptureEnvironment::new(),
-        &summary,
-        &mut stores,
-    );
-    stores.sort_by(|left, right| left.store_id.cmp(&right.store_id));
-    stores
-}
-
-pub(crate) fn analyze_chunk_global_lookups(
-    chunk: &luad_core::model::Chunk,
-) -> BTreeMap<StableId, Arc<[u8]>> {
-    fn collect(
-        dialect: &str,
-        proto: &luad_core::model::Prototype,
-        lookups: &mut BTreeMap<StableId, Arc<[u8]>>,
-    ) {
-        for instruction in crate::lift_proto_for_dialect(dialect, proto) {
-            if instruction.mnemonic == "GETGLOBAL" {
-                if let Some(name) = lua_string_operand(&instruction) {
-                    lookups.insert(instruction.id.clone(), name.raw_bytes.clone());
-                }
+fn collect_global_facts(
+    proto: &luad_core::model::Prototype,
+    instructions: &[SemanticInstruction],
+    cfg: &ControlFlowGraph,
+    dataflow: &DataflowResult,
+    captures: &CaptureEnvironment,
+    globals: &mut GlobalFacts,
+) {
+    for instruction in instructions {
+        if instruction.mnemonic == "GETGLOBAL" {
+            if let Some(name) = lua_string_operand(instruction) {
+                globals
+                    .lookups
+                    .insert(instruction.id.clone(), name.raw_bytes.clone());
             }
         }
-        for child in &proto.protos {
-            collect(dialect, child, lookups);
-        }
     }
-
-    let mut lookups = BTreeMap::new();
-    collect(&chunk.dialect, &chunk.main_proto, &mut lookups);
-    lookups
-}
-
-fn collect_global_stores_tree(
-    dialect: &str,
-    proto: &luad_core::model::Prototype,
-    captures: &CaptureEnvironment,
-    summary: &crate::capture_mutation::CaptureMutationSummary,
-    stores: &mut Vec<GlobalStoreFact>,
-) {
-    let instructions = crate::lift_proto_for_dialect(dialect, proto);
-    let cfg = ControlFlowGraph::build(proto, &instructions);
-    let dataflow = run_dataflow(proto.maxstacksize, &instructions, &cfg, captures);
-
     if dataflow.exhausted {
-        stores.extend(
+        globals.stores.extend(
             instructions
                 .iter()
                 .filter(|instruction| instruction.mnemonic == "SETGLOBAL")
@@ -1426,22 +1399,12 @@ fn collect_global_stores_tree(
     } else {
         collect_reachable_global_stores(
             proto,
-            &instructions,
-            &cfg,
+            instructions,
+            cfg,
             &dataflow.in_states,
             captures,
-            stores,
+            &mut globals.stores,
         );
-    }
-
-    let child_captures =
-        derive_child_captures(proto, &instructions, &cfg, &dataflow, captures, summary);
-    for (index, child) in proto.protos.iter().enumerate() {
-        let environment = child_captures
-            .get(&index)
-            .cloned()
-            .unwrap_or_else(|| unknown_capture_environment(child));
-        collect_global_stores_tree(dialect, child, &environment, summary, stores);
     }
 }
 
@@ -1530,11 +1493,12 @@ fn analyze_proto_tree(
     captures: &CaptureEnvironment,
     summary: &crate::capture_mutation::CaptureMutationSummary,
     results: &mut Vec<CalleeAnalysis>,
+    mut globals: Option<&mut GlobalFacts>,
 ) {
     let instructions = crate::lift_proto_for_dialect(dialect, proto);
     let cfg = ControlFlowGraph::build(proto, &instructions);
     let dataflow = run_dataflow(proto.maxstacksize, &instructions, &cfg, captures);
-    let analysis = if dataflow.exhausted {
+    let analysis = if summary.exhausted || dataflow.exhausted {
         CalleeAnalysis {
             proto_id: proto.id.clone(),
             calls: enumerate_with_reason(
@@ -1557,6 +1521,9 @@ fn analyze_proto_tree(
         }
     };
     results.push(analysis);
+    if let Some(globals) = globals.as_deref_mut() {
+        collect_global_facts(proto, &instructions, &cfg, &dataflow, captures, globals);
+    }
 
     let child_captures =
         derive_child_captures(proto, &instructions, &cfg, &dataflow, captures, summary);
@@ -1565,7 +1532,14 @@ fn analyze_proto_tree(
             .get(&index)
             .cloned()
             .unwrap_or_else(|| unknown_capture_environment(child));
-        analyze_proto_tree(dialect, child, &environment, summary, results);
+        analyze_proto_tree(
+            dialect,
+            child,
+            &environment,
+            summary,
+            results,
+            globals.as_deref_mut(),
+        );
     }
 }
 
@@ -1581,17 +1555,31 @@ fn derive_child_captures(
         return BTreeMap::new();
     }
     let mut environments: BTreeMap<usize, CaptureEnvironment> = BTreeMap::new();
-    for closure in instructions
+    let later_writes = LaterWrites::new(instructions, cfg, is_closure_binding);
+    let mut cursor = StateCursor::new(
+        cfg,
+        &dataflow.in_states,
+        instructions,
+        parent_captures,
+        proto.maxstacksize as usize,
+    );
+    // Block and position of each closure, in program order.
+    let closures: BTreeMap<usize, (usize, usize)> = cfg
+        .blocks
         .iter()
-        .filter(|inst| inst.mnemonic == "CLOSURE")
-    {
-        let Some(block) = cfg
-            .blocks
-            .iter()
-            .find(|block| block.is_reachable && block.instruction_pcs.contains(&closure.pc))
-        else {
-            continue;
-        };
+        .filter(|block| block.is_reachable)
+        .flat_map(|block| {
+            let pcs = block.instruction_pcs.iter().enumerate();
+            pcs.map(|(position, &pc)| (pc, (block.index, position)))
+        })
+        .filter(|(pc, _)| {
+            instructions
+                .get(*pc)
+                .is_some_and(|instruction| instruction.mnemonic == "CLOSURE")
+        })
+        .collect();
+    for (pc, (block, position)) in closures {
+        let closure = &instructions[pc];
         let Some(child_index) = closure.operands.iter().find_map(|operand| match operand {
             TypedOperand::Prototype { index, .. } => Some(*index),
             _ => None,
@@ -1601,21 +1589,13 @@ fn derive_child_captures(
         let Some(child) = proto.protos.get(child_index) else {
             continue;
         };
-        let state = state_before_pc(
-            closure.pc,
-            block,
-            &dataflow.in_states[block.index],
-            instructions,
-            parent_captures,
-            proto.maxstacksize as usize,
-        );
+        let state = cursor.before(block, position);
         let closure_dest = register_operand(closure, 0);
         let derivation = CaptureDerivation {
             closure,
             closure_dest,
-            state: &state,
-            parent_instructions: instructions,
-            parent_cfg: cfg,
+            state,
+            later_writes: &later_writes,
             parent_captures,
         };
         let candidate = environments.entry(child_index).or_default();
@@ -1646,32 +1626,61 @@ fn derive_child_captures(
     environments
 }
 
-fn state_before_pc(
-    target_pc: usize,
-    block: &crate::BasicBlock,
-    incoming: &RegisterState,
-    instructions: &[SemanticInstruction],
-    captures: &CaptureEnvironment,
+/// Replays blocks up to chosen instructions, going on from the last one where it can.
+struct StateCursor<'a> {
+    cfg: &'a ControlFlowGraph,
+    in_states: &'a [RegisterState],
+    instructions: &'a [SemanticInstruction],
+    captures: &'a CaptureEnvironment,
     frame_size: usize,
-) -> RegisterState {
-    let mut state = incoming.clone();
-    for &pc in &block.instruction_pcs {
-        if pc >= target_pc {
-            break;
-        }
-        if let Some(inst) = instructions.get(pc) {
-            transfer(inst, &mut state, captures, frame_size);
+    block: usize,
+    /// How many instructions of `block` have been applied to `state`.
+    applied: usize,
+    state: RegisterState,
+}
+
+impl<'a> StateCursor<'a> {
+    fn new(
+        cfg: &'a ControlFlowGraph,
+        in_states: &'a [RegisterState],
+        instructions: &'a [SemanticInstruction],
+        captures: &'a CaptureEnvironment,
+        frame_size: usize,
+    ) -> Self {
+        Self {
+            cfg,
+            in_states,
+            instructions,
+            captures,
+            frame_size,
+            block: usize::MAX,
+            applied: 0,
+            state: RegisterState::default(),
         }
     }
-    state
+
+    /// The registers just before the instruction at `position` in `block`.
+    fn before(&mut self, block: usize, position: usize) -> &RegisterState {
+        if self.block != block || self.applied > position {
+            self.block = block;
+            self.applied = 0;
+            self.state = self.in_states[block].clone();
+        }
+        for &pc in &self.cfg.blocks[block].instruction_pcs[self.applied..position] {
+            if let Some(instruction) = self.instructions.get(pc) {
+                transfer(instruction, &mut self.state, self.captures, self.frame_size);
+            }
+        }
+        self.applied = position;
+        &self.state
+    }
 }
 
 struct CaptureDerivation<'a> {
     closure: &'a SemanticInstruction,
     closure_dest: Option<u8>,
     state: &'a RegisterState,
-    parent_instructions: &'a [SemanticInstruction],
-    parent_cfg: &'a ControlFlowGraph,
+    later_writes: &'a LaterWrites,
     parent_captures: &'a CaptureEnvironment,
 }
 
@@ -1691,12 +1700,9 @@ fn capture_from_descriptor(
         Some(EffectTarget::Register { index }) => {
             if Some(*index) == context.closure_dest
                 || summary.is_local_register_mutated(parent_path, *index)
-                || effect_may_be_written_after(
-                    context.parent_instructions,
-                    context.parent_cfg,
-                    context.closure.pc,
-                    &EffectTarget::Register { index: *index },
-                )
+                || context
+                    .later_writes
+                    .may_write_register(context.closure.pc, *index)
             {
                 CaptureValue::Unknown {
                     reason: CalleeUnresolvedReason::MutableCapture,
@@ -1707,15 +1713,9 @@ fn capture_from_descriptor(
         }
         Some(EffectTarget::Upvalue { index, .. }) => {
             if summary.is_upvalue_slot_mutated(parent_path, *index)
-                || effect_may_be_written_after(
-                    context.parent_instructions,
-                    context.parent_cfg,
-                    context.closure.pc,
-                    &EffectTarget::Upvalue {
-                        index: *index,
-                        name: None,
-                    },
-                )
+                || context
+                    .later_writes
+                    .may_write_upvalue(context.closure.pc, *index)
             {
                 CaptureValue::Unknown {
                     reason: CalleeUnresolvedReason::MutableCapture,
@@ -1881,80 +1881,6 @@ fn add_capture_evidence(value: &mut CaptureValue, id: &StableId) {
         evidence.sort();
         evidence.dedup();
     }
-}
-
-fn effect_may_be_written_after(
-    instructions: &[SemanticInstruction],
-    cfg: &ControlFlowGraph,
-    origin_pc: usize,
-    target: &EffectTarget,
-) -> bool {
-    let Some(origin_block) = cfg
-        .blocks
-        .iter()
-        .find(|block| block.instruction_pcs.contains(&origin_pc))
-    else {
-        return true;
-    };
-    let reachable_blocks = reachable_blocks_after(cfg, origin_block.index);
-    instructions.iter().any(|inst| {
-        if is_closure_binding(inst)
-            || !(write_overlaps(&inst.writes, target)
-                || crate::call_frame::may_clobber(inst, target))
-        {
-            return false;
-        }
-        let Some(writer_block) = cfg
-            .blocks
-            .iter()
-            .find(|block| block.instruction_pcs.contains(&inst.pc))
-        else {
-            return true;
-        };
-        if writer_block.index == origin_block.index {
-            inst.pc > origin_pc || reachable_blocks.contains(&origin_block.index)
-        } else {
-            reachable_blocks.contains(&writer_block.index)
-        }
-    })
-}
-
-fn reachable_blocks_after(cfg: &ControlFlowGraph, origin: usize) -> BTreeSet<usize> {
-    let mut reached = BTreeSet::new();
-    let mut queue: VecDeque<_> = cfg.blocks[origin]
-        .successors
-        .iter()
-        .map(|edge| edge.to_block)
-        .collect();
-    while let Some(block) = queue.pop_front() {
-        if reached.insert(block) {
-            queue.extend(
-                cfg.blocks[block]
-                    .successors
-                    .iter()
-                    .map(|edge| edge.to_block),
-            );
-        }
-    }
-    reached
-}
-
-fn write_overlaps(writes: &[EffectTarget], target: &EffectTarget) -> bool {
-    writes.iter().any(|write| match (write, target) {
-        (EffectTarget::Register { index: written }, EffectTarget::Register { index }) => {
-            written == index
-        }
-        (EffectTarget::RegisterRange { start, end }, EffectTarget::Register { index }) => {
-            start <= index && index <= end
-        }
-        (EffectTarget::RegisterRangeToTop { start }, EffectTarget::Register { index }) => {
-            start <= index
-        }
-        (EffectTarget::Upvalue { index: written, .. }, EffectTarget::Upvalue { index, .. }) => {
-            written == index
-        }
-        _ => false,
-    })
 }
 
 fn unknown_capture_environment(proto: &luad_core::model::Prototype) -> CaptureEnvironment {
