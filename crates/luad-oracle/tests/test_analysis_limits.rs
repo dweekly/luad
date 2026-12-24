@@ -551,12 +551,28 @@ fn test_a_table_changed_through_a_value_a_limit_hides_is_not_known() {
             "--where",
             "origin.kind == \"table\"",
         ];
-        let (_, records) = json_lines(&source, &query);
+        let (code, records) = json_lines(&source, &query);
         assert_eq!(
             records.last().expect("summary")["total_records"],
             0,
             "{count}"
         );
+        let limited = count > 1000;
+        assert_eq!(code, Some(if limited { 5 } else { 0 }), "{count}");
+
+        // Here the table is one of two options, so the limit also hides the kind of the set.
+        let source = format!(
+            "{} local k = other return function()
+                local t = {{'old'}}
+                if more then k[1] = 'new' end
+                sink(t)
+            end",
+            stopping(count)
+        );
+        let (code, records) = json_lines(&source, &query);
+        assert_eq!(code, Some(if limited { 5 } else { 0 }), "{count}");
+        let summary = records.last().expect("summary");
+        assert_eq!(summary["is_truncated"], limited, "{count}");
     }
 }
 
@@ -577,5 +593,37 @@ fn test_only_a_hidden_table_makes_parameter_fields_incomplete() {
             (exit, count_of(&records, "parameter_field")),
             (Some(code), found)
         );
+    }
+
+    // An unknown table that never was the parameter's, whatever limit it reached.
+    let nested = format!(
+        "return function(p) local t = {{}} {} return p.ok, t[1] end",
+        "t = {t} ".repeat(24)
+    );
+    let choices: String = (1..9).map(|n| format!("if f then t = g{n} end ")).collect();
+    let choices = format!(
+        "local v = {long} return function(p) local t = g0 {choices} return p.ok, t.x, v end"
+    );
+    for source in [nested, choices] {
+        let (code, records) = json_lines(&source, &origins);
+        assert_eq!((code, count_of(&records, "parameter_field")), (Some(0), 1));
+    }
+
+    // A captured key that a limit hides leaves out the fields below it. So does a long path that
+    // a loop brings back to an access before it.
+    let path = ".x".repeat(24);
+    let key = |count| {
+        let before = stopping(count);
+        format!("{before} local k = 'k' return function(p) return p[k].x end")
+    };
+    let looped = format!(
+        "return function(p) local t = p
+            while more do t.y = 1 if f then t = p{path} else t = p{path} end end
+        end"
+    );
+    let (code, records) = json_lines(&key(1), &origins);
+    assert_eq!((code, count_of(&records, "parameter_field")), (Some(0), 1));
+    for source in [key(1_500), looped] {
+        assert_eq!(json_lines(&source, &origins).0, Some(5), "{source:.80}");
     }
 }

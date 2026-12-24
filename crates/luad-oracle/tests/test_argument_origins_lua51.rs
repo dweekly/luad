@@ -2492,7 +2492,7 @@ fn rotation(count: usize, value: &str) -> String {
     next.rotate_left(1);
     let (names, next) = (names.join(","), next.join(","));
     let values = vec![value; count].join(",");
-    format!("local {names} = {values} while more() do {names} = {next} end ")
+    format!("local {names} = {values} while more do {names} = {next} end ")
 }
 
 #[test]
@@ -2506,7 +2506,7 @@ fn a_value_passed_around_a_loop_is_still_known() {
         let analysis = analyze_chunk_origins(&chunk);
         let function = &analysis.prototypes[1];
         assert_eq!(function.parameter_fields.len(), 1, "{count}");
-        let CallArgumentWindow::Fixed { arguments } = &function.calls[1].argument_window else {
+        let CallArgumentWindow::Fixed { arguments } = &function.calls[0].argument_window else {
             panic!("a fixed argument");
         };
         assert!(
@@ -2526,22 +2526,80 @@ fn a_value_passed_around_a_loop_is_still_known() {
 fn a_table_changed_through_a_copy_passed_around_a_loop_is_not_known() {
     for count in [2, 3, 4, 5, 20] {
         let source = format!(
-            "local t = {{'old'}} {} v0[1] = 'new' sink(t)",
+            "local t = {{'old'}} {} sink(t) v0[1] = 'new' sink(t)",
             rotation(count, "t")
         );
         let chunk = luad_oracle::compile_and_parse_lua51(&source, false).expect("compile");
         let analysis = analyze_chunk_origins(&chunk);
-        let origins = fixed_origins(&analysis);
-        assert_eq!(origins.len(), 1);
-        assert_eq!(root_kind(origins[0]), "unknown", "{count}");
+        let kinds: Vec<_> = fixed_origins(&analysis)
+            .into_iter()
+            .map(root_kind)
+            .collect();
+        assert_eq!(kinds, ["table", "unknown"], "{count}");
+        // The same write through a table that holds one of the copies.
+        let source = format!(
+            "local t = {{'old'}} {} local box = {{v0}} box[1][1] = 'new' sink(t)",
+            rotation(count, "t")
+        );
+        let chunk = luad_oracle::compile_and_parse_lua51(&source, false).expect("compile");
+        let analysis = analyze_chunk_origins(&chunk);
+        assert_eq!(root_kind(fixed_origins(&analysis)[0]), "unknown", "{count}");
     }
     // Values that differ settle on nothing, and the table may be any of them.
     let source = "local t = {'old'} local a, b, c = t, t, t
-        while more() do a, b, c = b, c, a .. '' end
+        while more do a, b, c = b, c, a .. '' end
         a[1] = 'new' sink(t)";
     let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
     let analysis = analyze_chunk_origins(&chunk);
     assert_eq!(root_kind(fixed_origins(&analysis)[0]), "unknown");
+}
+
+#[test]
+fn equal_values_from_separate_loops_keep_their_own_evidence() {
+    let source = "local a, b, c, d, e, f = 'x', 'x', 'x', 'x', 'x', 'x'
+        local g, h, i, j, k, l = 'x', 'x', 'x', 'x', 'x', 'x'
+        for n = 1, 10 do
+            a, b, c, d, e, f = b, c, d, e, f, a
+            g, h, i, j, k, l = h, i, j, k, l, g
+        end
+        sink(a, g)";
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    let pcs: Vec<std::collections::BTreeSet<_>> = fixed_origins(&analysis)
+        .into_iter()
+        .map(|origin| {
+            assert_eq!(root_kind(origin), "literal");
+            let ids = origin.evidence.iter().map(ToString::to_string);
+            ids.filter(|id| id.contains(":pc:")).collect()
+        })
+        .collect();
+    // Each has its six loads and the moves of its own loop, and nothing of the other.
+    assert_eq!(pcs.len(), 2);
+    assert!(pcs[0].is_disjoint(&pcs[1]), "{pcs:?}");
+    assert_eq!(pcs[0].len(), pcs[1].len());
+    assert!(pcs[0].len() > 12, "{pcs:?}");
+}
+
+#[test]
+fn a_change_to_a_table_leaves_what_was_computed_before() {
+    let source = "local t = {'old'} local n = #t local m = t
+        if more then m = 42 end
+        other[1] = 'new' sink(n, m, t)
+        helper() sink(n, m, t)";
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    let kinds: Vec<_> = fixed_origins(&analysis)
+        .into_iter()
+        .map(root_kind)
+        .collect();
+    let expected = ["unary", "alternatives", "unknown"];
+    assert_eq!(kinds, [expected, expected].concat());
+    // A set whose options all become unknown is one unknown value, not several.
+    let source = "local t = {'a'} if more then t = {'b', 'c'} end helper() sink(t)";
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    let origins = fixed_origins(&analysis);
+    assert_eq!(root_kind(origins[origins.len() - 1]), "unknown");
 }
 
 #[test]

@@ -19,19 +19,22 @@ is promoted to a supported tier and no interface carries a compatibility promise
   `ANA-LIMIT-004` for calls with a known target, and `ANA-LIMIT-005` for `query` on
   `origin.kind`. No limit was reached by the ordinary files we tried.
 - `origins` treats values that change inside a loop differently: it gives up on one register at
-  a time, and never because a loop passes one value around several variables. Among 87,320
-  arguments in 655 ordinary files, 57 changed: 28 are now described more fully, 10 that were
-  partly known are now `unknown`, and 19 differ in the reason or in detail.
+  a time, and never because a loop passes one value around several variables.
 - luad no longer reports the old value of a local variable that an inner function may have
   changed. After `local cmd = "ls"; local function set() cmd = x end; set()`, 0.6.0 said that
   `os.execute(cmd)` runs `"ls"`. Any call made once such a function exists now makes the
   variable `mutable-capture`, until it is assigned again. Targets of calls and links between
-  files had the same fault. Among the same 87,320 arguments, 177 changed.
+  files had the same fault.
 - `origins` no longer shows what a table held before something else may have changed it: a call
   that can reach it through a closure or another table, a write through a value loaded from
-  elsewhere, or a write under an unknown key. Of the same arguments, 68 changed.
+  elsewhere, or a write under an unknown key. What was computed from the table earlier, such as
+  its length, stays described.
 - When a function starts with a loop, `origins` now covers the values that later passes bring,
   not only those of the first.
+- Together, these changes to `origins` affect 731 of 87,320 arguments in 655 ordinary files. Of
+  these, 146 were unknown and now have at least part of a description, and 138 had one and are
+  now unknown, most of them because an inner function may have changed the value. The other 447
+  differ in detail, reason or evidence.
 - A chain of more than 24 field names, such as `p.a.b.c`, now gives `ANA-LIMIT-003` in `origins`
   and `export` when it starts at a parameter. The rest of the chain was left out silently.
 - `require` of a name longer than 1,024 bytes, counted with its escapes, no longer gives its

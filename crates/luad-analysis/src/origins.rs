@@ -328,12 +328,19 @@ impl ChunkOriginAnalysis {
             .prototypes
             .iter()
             .flat_map(|prototype| &prototype.calls)
-            .filter(|call| match &call.argument_window {
-                CallArgumentWindow::Fixed { arguments } => arguments.iter().any(|argument| {
-                    matches!(argument.origin.kind, OriginExpressionKind::Unknown { .. })
-                }),
-                CallArgumentWindow::Open { argument_count, .. } => {
-                    argument_count.is_some_and(|count| count > 0)
+            .filter(|call| {
+                let unsettled =
+                    |argument: &FixedArgumentOrigin| kind_is_unsettled(&argument.origin);
+                match &call.argument_window {
+                    CallArgumentWindow::Fixed { arguments } => arguments.iter().any(unsettled),
+                    CallArgumentWindow::Open {
+                        arguments,
+                        argument_count,
+                        ..
+                    } => {
+                        argument_count.is_some_and(|count| count > 0)
+                            || arguments.iter().any(unsettled)
+                    }
                 }
             });
         let first = limited.next()?;
@@ -344,6 +351,16 @@ impl ChunkOriginAnalysis {
             first.call_id.clone(),
             format!("Argument origins may be missing: an analysis limit may have affected {count} call(s)"),
         ))
+    }
+}
+
+/// Whether the kind of this origin could be another one if more were known. A set of
+/// alternatives has that kind only for as long as its options stay different.
+fn kind_is_unsettled(origin: &OriginExpression) -> bool {
+    match origin.kind {
+        OriginExpressionKind::Unknown { .. } => true,
+        OriginExpressionKind::Alternatives { .. } => has_unknown(origin),
+        _ => false,
     }
 }
 
@@ -720,40 +737,106 @@ struct SlotChanges {
     evidence: u8,
 }
 
-/// Give registers that hold the same value all of the evidence for it.
+/// Give registers that pass one value around between them all of the evidence for it.
 ///
-/// A loop that passes one value around several registers brings each of them the evidence of
-/// all the others, one step per pass. This goes there at once.
+/// A loop brings each of them the evidence of all the others, one step per pass. This goes
+/// there at once.
 fn pool_evidence(
     state: &mut RegisterState,
     previous: &RegisterState,
     registers: &[usize],
     work: &mut ValueWork,
 ) {
-    let mut groups: Vec<(OriginExpression, Vec<usize>)> = Vec::new();
-    for &index in registers {
-        let (FlowValue::Origin(next), FlowValue::Origin(prior)) = (&state[index], &previous[index])
-        else {
-            continue;
-        };
-        let group = match groups.iter().position(|(value, _)| same_shape(value, next)) {
-            Some(found) => &mut groups[found],
-            None => {
-                groups.push((OriginExpression::clone(next), Vec::new()));
-                groups.last_mut().expect("just added")
+    let held: Vec<(usize, Arc<HeldOrigin>, &HeldOrigin)> = registers
+        .iter()
+        .filter_map(|&index| match (&state[index], &previous[index]) {
+            (FlowValue::Origin(next), FlowValue::Origin(prior)) => {
+                Some((index, Arc::clone(next), &**prior))
             }
-        };
-        union_expression_evidence(&mut group.0, next);
-        union_expression_evidence(&mut group.0, prior);
-        work.charge(retained_nodes(&group.0));
-        group.1.push(index);
-    }
-    for (value, members) in groups {
+            _ => None,
+        })
+        .collect();
+    for members in circles(&held, work) {
+        let mut value = held[members[0]].1.expression.clone();
+        for &member in &members {
+            union_expression_evidence(&mut value, &held[member].1);
+            union_expression_evidence(&mut value, held[member].2);
+            work.charge(retained_nodes(&value));
+        }
         let value = FlowValue::origin(value);
-        for index in members {
-            state[index] = value.clone();
+        for member in members {
+            state[held[member].0] = value.clone();
         }
     }
+}
+
+/// The groups of two or more registers whose values reach each other.
+///
+/// Every instruction that copies a value adds itself to the evidence, so one register's value
+/// reached another when all of its evidence did. Two registers with equal values are not
+/// enough: each may have its own source.
+fn circles(
+    held: &[(usize, Arc<HeldOrigin>, &HeldOrigin)],
+    work: &mut ValueWork,
+) -> Vec<Vec<usize>> {
+    let mut reached_by: Vec<Vec<usize>> = Vec::with_capacity(held.len());
+    let mut reaches: Vec<Vec<usize>> = vec![Vec::new(); held.len()];
+    for (to, (_, next, _)) in held.iter().enumerate() {
+        let sources: Vec<usize> = held
+            .iter()
+            .enumerate()
+            .filter(|(from, (_, _, prior))| {
+                *from != to
+                    && next.evidence.len() >= prior.evidence.len()
+                    && includes(&next.evidence, &prior.evidence)
+                    && same_shape(next, prior)
+            })
+            .map(|(from, _)| from)
+            .collect();
+        work.charge(held.len() + next.evidence.len());
+        for &from in &sources {
+            reaches[from].push(to);
+        }
+        reached_by.push(sources);
+    }
+    let walk = |start: usize, edges: &[Vec<usize>]| {
+        let mut seen = vec![false; edges.len()];
+        let mut pending = vec![start];
+        while let Some(at) = pending.pop() {
+            if !std::mem::replace(&mut seen[at], true) {
+                pending.extend(&edges[at]);
+            }
+        }
+        seen
+    };
+    let mut grouped = vec![false; held.len()];
+    let mut groups = Vec::new();
+    for start in 0..held.len() {
+        if grouped[start] || reaches[start].is_empty() || reached_by[start].is_empty() {
+            continue;
+        }
+        let (after, before) = (walk(start, &reaches), walk(start, &reached_by));
+        let members: Vec<usize> = (start..held.len())
+            .filter(|&member| after[member] && before[member])
+            .collect();
+        for &member in &members {
+            grouped[member] = true;
+        }
+        if members.len() > 1 {
+            groups.push(members);
+        }
+    }
+    groups
+}
+
+/// Whether sorted `all` has every ID of sorted `part`.
+fn includes(all: &[StableId], part: &[StableId]) -> bool {
+    let mut rest = all.iter();
+    part.iter().all(|wanted| {
+        rest.by_ref()
+            .find(|id| *id >= wanted)
+            .is_some_and(|id| id == wanted)
+    })
 }
 
 /// Join the states reaching a block, selecting each predecessor's out-state by edge kind.
@@ -837,17 +920,7 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
             collect_candidate_options(left, &mut candidates);
             collect_candidate_options(right, &mut candidates);
 
-            let mut deduplicated: Vec<OriginExpression> = Vec::new();
-            for candidate in candidates {
-                if let Some(existing) = deduplicated
-                    .iter_mut()
-                    .find(|existing| same_shape(existing, &candidate))
-                {
-                    union_expression_evidence(existing, &candidate);
-                } else {
-                    deduplicated.push(candidate);
-                }
-            }
+            let deduplicated = distinct_options(candidates);
 
             let mut outer_evidence: BTreeSet<StableId> = left
                 .evidence
@@ -871,8 +944,6 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
                     outer_evidence,
                 ));
             }
-
-            deduplicated.sort();
 
             let result = bounded_expression(
                 OriginExpressionKind::Alternatives {
@@ -1462,44 +1533,36 @@ fn invalidate_table_aliases(
                 continue;
             }
             let mut rewritten = OriginExpression::clone(candidate);
-            let mut invalidated = false;
-            for alias in &aliases {
-                if invalidate_aliased_subexpressions(&mut rewritten, alias, instruction) {
-                    invalidated = true;
-                }
-            }
-            if invalidated {
+            let is_alias = |part: &OriginExpression| {
+                contains_table(part) && aliases.iter().any(|alias| same_shape(part, alias))
+            };
+            if forget_tables(&mut rewritten, &is_alias, instruction) {
                 *slot = FlowValue::origin(rewritten);
             }
         }
     }
 }
 
-/// Replace every subexpression that is the table this instruction mutates, reporting whether
-/// anything was replaced.
+/// Replace every part of an expression that is a table this instruction may change, and say
+/// whether there was one.
 ///
-/// Recursive rather than whole-slot: an aliased table can sit inside a larger expression, most
-/// visibly as one option of an `Alternatives` set reaching a partly resolved join. Comparing
-/// only the whole slot left such an option advertising the contents the table held before the
-/// write, which is a resolved candidate that is simply wrong. The `contains_table` guard keeps
-/// an unresolved base from matching unrelated unknowns by shape.
-fn invalidate_aliased_subexpressions(
+/// What was computed from the table before, such as its length, still describes the value, and
+/// so do the other options of a set.
+fn forget_tables(
     expression: &mut OriginExpression,
-    base: &OriginExpression,
+    may_change: &dyn Fn(&OriginExpression) -> bool,
     instruction: &SemanticInstruction,
 ) -> bool {
-    if same_shape(expression, base) && contains_table(expression) {
+    if may_change(expression) {
         *expression = unknown(
             OriginUnknownReason::UnsupportedValue,
             [instruction.id.clone()],
         );
         return true;
     }
-    let mut invalidated = false;
+    let mut forgotten = false;
     let mut recurse = |child: &mut OriginExpression| {
-        if invalidate_aliased_subexpressions(child, base, instruction) {
-            invalidated = true;
-        }
+        forgotten |= forget_tables(child, may_change, instruction);
     };
     match &mut expression.kind {
         OriginExpressionKind::Field { base: inner, .. }
@@ -1518,19 +1581,51 @@ fn invalidate_aliased_subexpressions(
         }
         OriginExpressionKind::Alternatives { options } => {
             options.iter_mut().for_each(recurse);
+            if forgotten {
+                let options = distinct_options(std::mem::take(options));
+                if let [only] = options.as_slice() {
+                    let evidence = std::mem::take(&mut expression.evidence);
+                    *expression = add_expression_evidence(only.clone(), evidence);
+                } else {
+                    expression.kind = OriginExpressionKind::Alternatives { options };
+                }
+            }
         }
         _ => {}
     }
-    invalidated
+    forgotten
+}
+
+/// The options of a set in order, with the evidence of equal ones joined.
+fn distinct_options(candidates: Vec<OriginExpression>) -> Vec<OriginExpression> {
+    let mut distinct: Vec<OriginExpression> = Vec::new();
+    for candidate in candidates {
+        match distinct
+            .iter_mut()
+            .find(|existing| same_shape(existing, &candidate))
+        {
+            Some(existing) => union_expression_evidence(existing, &candidate),
+            None => distinct.push(candidate),
+        }
+    }
+    distinct.sort();
+    distinct
 }
 
 fn invalidate_table_values(state: &mut RegisterState, instruction: &SemanticInstruction) {
+    let is_table = |part: &OriginExpression| {
+        matches!(
+            part.kind,
+            OriginExpressionKind::Table { .. } | OriginExpressionKind::TableLiteral { .. }
+        )
+    };
     for value in state {
-        if matches!(value, FlowValue::Origin(origin) if origin.has_table) {
-            *value = FlowValue::origin(unknown(
-                OriginUnknownReason::UnsupportedValue,
-                [instruction.id.clone()],
-            ));
+        if let FlowValue::Origin(origin) = value {
+            if origin.has_table {
+                let mut rewritten = origin.expression.clone();
+                forget_tables(&mut rewritten, &is_table, instruction);
+                *value = FlowValue::origin(rewritten);
+            }
         }
     }
 }
@@ -2066,43 +2161,113 @@ fn collect_parameter_fields(
     in_states: &[RegisterState],
     captures: Captures<OriginExpression>,
 ) -> (Vec<ParameterFieldFact>, bool) {
+    if proto.numparams == 0 {
+        return (Vec::new(), false);
+    }
     let frame_size = usize::from(proto.maxstacksize);
     let mut facts = Vec::new();
+    let mut lost = LostFields::new(proto, captures);
+    let mut has_hidden_base = false;
     let mut incomplete = false;
-    // A limit in this function alone means one value with too many possible sources, which its
-    // origin says. A captured limit can hide that the value is a parameter.
-    let captures_limited = captures.limited
-        || captures
-            .upvalues
-            .values()
-            .any(|capture| first_cutoff(capture).is_some());
-    for block in cfg.blocks.iter().filter(|block| block.is_reachable) {
-        let mut state = in_states[block.index].clone();
-        for &pc in &block.instruction_pcs {
-            let Some(instruction) = instructions.get(pc) else {
-                continue;
-            };
-            let access = match instruction.mnemonic.as_str() {
-                // `SELF` reads a method name off its base exactly as `GETTABLE` reads a key.
-                "GETTABLE" | "SELF" => Some(ParameterFieldAccess::Read),
-                "SETTABLE" => Some(ParameterFieldAccess::Write),
-                _ => None,
-            };
-            if let Some(access) = access {
-                if let Some(fact) = parameter_field_fact(proto, instruction, &state, access) {
-                    facts.push(fact);
-                } else if !incomplete && proto.numparams > 0 {
-                    let cutoff = hidden_base_cutoff(instruction, &state, access);
-                    incomplete = cutoff.is_some_and(|reason| {
-                        captures_limited || reason == OriginUnknownReason::ExpressionDepthLimit
-                    });
+    // The second time, the fields that a loop brings back are known too.
+    for repeated in [false, true] {
+        if repeated && (incomplete || !has_hidden_base || lost.reads.is_empty()) {
+            break;
+        }
+        for block in cfg.blocks.iter().filter(|block| block.is_reachable) {
+            let mut state = in_states[block.index].clone();
+            for &pc in &block.instruction_pcs {
+                let Some(instruction) = instructions.get(pc) else {
+                    continue;
+                };
+                let access = match instruction.mnemonic.as_str() {
+                    // `SELF` reads a method name off its base exactly as `GETTABLE` reads a key.
+                    "GETTABLE" | "SELF" => Some(ParameterFieldAccess::Read),
+                    "SETTABLE" => Some(ParameterFieldAccess::Write),
+                    _ => None,
+                };
+                if let Some(access) = access {
+                    if let Some(base) = hidden_base(instruction, &state, access) {
+                        has_hidden_base = true;
+                        // Where a limit stopped the search for writes by inner functions, a
+                        // call may have made any local unknown, also one that has a parameter.
+                        incomplete |= captures.limited || lost.may_be(base);
+                    } else if !repeated {
+                        facts.extend(parameter_field_fact(proto, instruction, &state, access));
+                    }
+                }
+                let reads = access == Some(ParameterFieldAccess::Read);
+                let hides = reads && lost.may_hide(instruction, &state);
+                transfer(instruction, &mut state, captures, frame_size);
+                if hides {
+                    lost.note_result(instruction, &state);
                 }
             }
-            transfer(instruction, &mut state, captures, frame_size);
         }
     }
     facts.sort_by_key(|fact| fact.pc);
     (facts, incomplete)
+}
+
+/// Reads of a parameter's fields whose result a limit left unknown.
+///
+/// Only a further access to such a result is missing from the list. An unknown table that
+/// comes from elsewhere is no field of a parameter, whatever limit it reached.
+struct LostFields<'a> {
+    owner: &'a ProtoPath,
+    /// Captured values that a limit left unknown. One may be the key of a field.
+    captures: BTreeSet<StableId>,
+    reads: BTreeSet<StableId>,
+}
+
+impl<'a> LostFields<'a> {
+    fn new(proto: &'a Prototype, captures: Captures<OriginExpression>) -> Self {
+        let limited = captures
+            .upvalues
+            .iter()
+            .filter(|(_, value)| first_cutoff(value).is_some())
+            .map(|(&index, _)| StableId::upvalue(proto.path.clone(), usize::from(index)))
+            .collect();
+        Self {
+            owner: &proto.path,
+            captures: limited,
+            reads: BTreeSet::new(),
+        }
+    }
+
+    /// Whether this read is of a parameter's field, and a limit in it is not one on its key.
+    ///
+    /// A key with too many possible values names no single field, so nothing is lost with it.
+    fn may_hide(&self, instruction: &SemanticInstruction, before: &RegisterState) -> bool {
+        let origin = |ordinal| {
+            register_operand(instruction, ordinal)
+                .and_then(|register| before.get(usize::from(register)))
+        };
+        let Some(FlowValue::Origin(base)) = origin(1) else {
+            return false;
+        };
+        if parameter_root_path(base, self.owner).is_none() {
+            return false;
+        }
+        match origin(2) {
+            Some(FlowValue::Origin(key)) if first_cutoff(key).is_some() => {
+                key.evidence.iter().any(|id| self.captures.contains(id))
+            }
+            _ => true,
+        }
+    }
+
+    fn note_result(&mut self, instruction: &SemanticInstruction, after: &RegisterState) {
+        let result =
+            register_operand(instruction, 0).and_then(|register| after.get(usize::from(register)));
+        if matches!(result, Some(FlowValue::Origin(value)) if first_cutoff(value).is_some()) {
+            self.reads.insert(instruction.id.clone());
+        }
+    }
+
+    fn may_be(&self, value: &OriginExpression) -> bool {
+        value.evidence.iter().any(|id| self.reads.contains(id))
+    }
 }
 
 /// The constant at an exact operand position, or `None` if that operand is not a constant.
@@ -2137,17 +2302,16 @@ fn accessed_base_and_key(
     }
 }
 
-/// The limit that left the table of a constant-key access unknown, if one did. The access may
-/// then be to a field of a parameter.
-fn hidden_base_cutoff(
+/// The table of a constant-key access, if a limit left it unknown.
+fn hidden_base<'a>(
     instruction: &SemanticInstruction,
-    state: &RegisterState,
+    state: &'a RegisterState,
     access: ParameterFieldAccess,
-) -> Option<OriginUnknownReason> {
+) -> Option<&'a OriginExpression> {
     let (base_register, key_position) = accessed_base_and_key(instruction, access)?;
     constant_at(instruction, key_position)?;
     match state.get(usize::from(base_register)) {
-        Some(FlowValue::Origin(base)) => first_cutoff(base),
+        Some(FlowValue::Origin(base)) => first_cutoff(base).map(|_| &base.expression),
         _ => None,
     }
 }
