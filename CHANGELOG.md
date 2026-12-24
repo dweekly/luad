@@ -20,6 +20,15 @@ is promoted to a supported tier and no interface carries a compatibility promise
   `missing-definition`.
 - `origins` no longer reports a list's old contents after a write that reaches it through
   another table, as in `o[1][1] = x` after `o = {list}`.
+- `origins`, `callees` and `callgraph` no longer report a local's old value after a closure
+  may have changed it. In `local x = 1; local function set() x = 5 end; set(); f(x)`, luad
+  said `f` receives `1`. Any call after such a closure is created now makes the local
+  unknown, until its block ends. `--link-convention` no longer links a call to a function
+  that a closure had already replaced when the global was stored.
+- `origins` no longer reports table fields that something else may have overwritten. It
+  missed method calls on the table (`t:clear()`), closures that capture it, references kept
+  in another table, and any call made while a global or upvalue holds it. The same goes for
+  a table inside a field, and a write with an unknown key now drops the fields before it.
 - Small hostile files no longer make luad use gigabytes of memory in any way we know of. The
   causes were one constant used many times, deep nesting, many tiny blocks, long chains of
   copies, calls with hundreds of arguments, and many calls to a name with many stores. A 1 MB

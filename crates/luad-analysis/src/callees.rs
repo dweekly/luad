@@ -1312,7 +1312,13 @@ pub(crate) fn analyze_root_global_stores(
     chunk: &luad_core::model::Chunk,
 ) -> Result<Vec<GlobalStoreFact>, CalleeUnresolvedReason> {
     let proto = &chunk.main_proto;
-    let instructions = crate::lift_proto_for_dialect(&chunk.dialect, proto);
+    let mut instructions = crate::lift_proto_for_dialect(&chunk.dialect, proto);
+    let summary = crate::capture_mutation::CaptureMutationSummary::build(
+        chunk,
+        DEFAULT_CAPTURE_MUTATION_BUDGET,
+    );
+    let cfg = ControlFlowGraph::build(proto, &instructions);
+    summary.add_captured_local_writes(proto, &cfg, &mut instructions);
     let captures = CaptureEnvironment::new();
     let frame_size = proto.maxstacksize as usize;
     let mut state = vec![FlowValue::Bottom; frame_size];
@@ -1495,8 +1501,9 @@ fn analyze_proto_tree(
     results: &mut Vec<CalleeAnalysis>,
     mut globals: Option<&mut GlobalFacts>,
 ) {
-    let instructions = crate::lift_proto_for_dialect(dialect, proto);
+    let mut instructions = crate::lift_proto_for_dialect(dialect, proto);
     let cfg = ControlFlowGraph::build(proto, &instructions);
+    summary.add_captured_local_writes(proto, &cfg, &mut instructions);
     let dataflow = run_dataflow(proto.maxstacksize, &instructions, &cfg, captures);
     let analysis = if summary.exhausted || dataflow.exhausted {
         CalleeAnalysis {

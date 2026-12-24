@@ -101,7 +101,7 @@ fn lift_instruction_55(
 
     match op {
         Opcode55::Move => {
-            citations.push("lua-5.5.1:src/lvm.c:1130".to_string());
+            citations.push("lua-5.5.1:src/lvm.c:OP_MOVE".to_string());
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Register { index: raw.b });
             reads.push(EffectTarget::Register { index: raw.b });
@@ -109,7 +109,7 @@ fn lift_instruction_55(
             explanation = format!("Copy value from R({}) into R({})", raw.b, raw.a);
         }
         Opcode55::Loadi => {
-            citations.push("lua-5.5.1:src/lvm.c:1133".to_string());
+            citations.push("lua-5.5.1:src/lvm.c:OP_LOADI".to_string());
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::ImmediateInt {
                 value: raw.sbx as i64,
@@ -118,7 +118,7 @@ fn lift_instruction_55(
             explanation = format!("Load integer constant {} into R({})", raw.sbx, raw.a);
         }
         Opcode55::Loadf => {
-            citations.push("lua-5.5.1:src/lvm.c:1136".to_string());
+            citations.push("lua-5.5.1:src/lvm.c:OP_LOADF".to_string());
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::ImmediateFloat {
                 value: raw.sbx as f64,
@@ -127,7 +127,7 @@ fn lift_instruction_55(
             explanation = format!("Load float constant {}.0 into R({})", raw.sbx, raw.a);
         }
         Opcode55::Loadk => {
-            citations.push("lua-5.5.1:src/lvm.c:1139".to_string());
+            citations.push("lua-5.5.1:src/lvm.c:OP_LOADK".to_string());
             let k_idx = raw.bx as usize;
             let k_val = get_const_val(k_idx);
             operands.push(TypedOperand::Register { index: raw.a });
@@ -144,7 +144,7 @@ fn lift_instruction_55(
             );
         }
         Opcode55::Loadkx => {
-            citations.push("lua-5.5.1:src/lvm.c:1142".to_string());
+            citations.push("lua-5.5.1:src/lvm.c:OP_LOADKX".to_string());
             let extra_ax = next
                 .filter(|n| n.opcode == Some(Opcode55::Extraarg))
                 .map(|n| n.ax as usize)
