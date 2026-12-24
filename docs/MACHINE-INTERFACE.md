@@ -641,7 +641,8 @@ or an argument that is unknown or has an unknown alternative, because functions 
 values and globals. They can therefore count calls that the limit did not affect.
 
 A question that the limit cannot affect is not marked, such as `xrefs --to-string`, or a query
-for the limit itself, such as `call.reason == "analysis-limit"`. In `query -f json`,
+for the limit itself, such as `call.reason == "analysis-limit"`. A query for `"path-limit"` is
+marked only if another limit may hide such a path. In `query -f json`,
 `is_truncated: true` without a `next_cursor` means that no further page exists.
 
 Resolved records also appear as `calls` xrefs from the call instruction to the child

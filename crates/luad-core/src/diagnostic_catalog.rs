@@ -89,7 +89,7 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "ANA-LIMIT-004",
         severity: Severity::Error,
         category: DiagnosticCategory::Analysis,
-        semantics: "An analysis limit left some calls without a target, so cross-references, cross-chunk links or query matches that depend on call targets may be missing.",
+        semantics: "An analysis limit left some calls without a target, so cross-references or cross-chunk links may be missing, and matches of a query on call targets may be missing or wrong.",
         suggested_action: "List the affected calls with `luad query FILE --where 'call.reason == \"analysis-limit\" or call.reason == \"path-limit\"'` and read them with `luad disasm`. The count also covers calls in the file that have no target for another reason, because the limit may have affected them.",
     },
     StaticDiagnosticDescriptor {

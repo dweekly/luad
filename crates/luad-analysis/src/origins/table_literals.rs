@@ -125,7 +125,13 @@ impl<'a> BlockTables<'a> {
                 .and_then(|&pc| self.instructions.get(pc))
             {
                 if !scan.lost {
-                    scan.pass(inst, self.instructions, &self.stored, self.closure_writes);
+                    scan.pass(
+                        inst,
+                        self.instructions,
+                        &self.stored,
+                        self.closure_writes,
+                        &created.id,
+                    );
                 }
             }
             scan.next += 1;
@@ -191,6 +197,7 @@ impl TableScan {
         instructions: &[SemanticInstruction],
         stored: &BTreeMap<usize, StoredField>,
         closure_writes: &ClosureWrites,
+        created: &StableId,
     ) {
         let pc = inst.pc;
         if inst.mnemonic == "CLOSURE" && !self.reachable_elsewhere {
@@ -279,7 +286,12 @@ impl TableScan {
                                     }
                                     _ => value,
                                 });
-                                if let Some(val_expr) = stored {
+                                if let Some(mut val_expr) = stored {
+                                    // The value may hold this table, which this write changes.
+                                    let is_this = |value: &OriginExpression| {
+                                        is_table(value) && value.evidence.contains(created)
+                                    };
+                                    forget_tables(&mut val_expr, &is_this, inst);
                                     let replaces = self.fields.contains_key(&key);
                                     self.incomplete |= replaces;
                                     if self.fields.len() >= MAX_TABLE_FIELDS && !replaces {
@@ -376,6 +388,16 @@ impl TableScan {
             for (key, _) in self.nested.drain(..) {
                 forget_nested_table(&mut self.fields, &key, inst);
             }
+        }
+
+        // A closure keeps what is in the variable when its scope ends.
+        if inst.mnemonic == "CLOSE" {
+            let kept = closure_writes.registers_captured_at(pc);
+            let first = register_operand(inst, 0).unwrap_or(0);
+            self.reachable_elsewhere |= self
+                .aliases
+                .iter()
+                .any(|register| register >= first && kept.contains(register));
         }
 
         // `SELF` also copies the table, to the register after the method it loads.

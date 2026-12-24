@@ -142,6 +142,20 @@ impl ChunkCallRelationAnalysis {
         self.limit_diagnostic_where(|call| &call.call_id == call_id)
     }
 
+    /// [`Self::limit_diagnostic`] for the calls whose target is not known to be a path that is
+    /// too long.
+    pub(crate) fn work_limit_diagnostic(&self) -> Option<Diagnostic> {
+        self.limit_diagnostic_where(|call| {
+            !matches!(
+                call.resolution,
+                CallRelationResolution::Unresolved {
+                    reason: CallRelationUnresolvedReason::PathLimit,
+                    ..
+                }
+            )
+        })
+    }
+
     fn limit_diagnostic_where(
         &self,
         selected: impl Fn(&CallRelationFact) -> bool,

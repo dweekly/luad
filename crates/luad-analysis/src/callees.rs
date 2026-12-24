@@ -215,10 +215,28 @@ impl ChunkCalleeAnalysis {
     /// the calls whose target is known.
     #[must_use]
     pub fn limit_diagnostic(&self) -> Option<Diagnostic> {
+        self.limit_diagnostic_where(|_| true)
+    }
+
+    /// [`Self::limit_diagnostic`] for the calls whose target is not known to be a path that is
+    /// too long.
+    pub(crate) fn work_limit_diagnostic(&self) -> Option<Diagnostic> {
+        self.limit_diagnostic_where(|call| {
+            !matches!(
+                call.resolution,
+                CalleeResolution::Unresolved {
+                    reason: CalleeUnresolvedReason::PathLimit
+                }
+            )
+        })
+    }
+
+    fn limit_diagnostic_where(&self, selected: impl Fn(&CalleeFact) -> bool) -> Option<Diagnostic> {
         crate::callgraph::missing_targets(
             self.prototypes
                 .iter()
                 .flat_map(|prototype| &prototype.calls)
+                .filter(|call| selected(call))
                 .filter(|call| match call.resolution {
                     CalleeResolution::Unresolved { reason } => self.stopped || reason.is_limit(),
                     CalleeResolution::LookupLabel { .. } => self.stopped,
