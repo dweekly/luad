@@ -227,8 +227,14 @@ EdgeTX's desktop compiler declares a 4-byte `size_t` but writes 8-byte lengths f
 file with such a string. In rare cases the bytes also fit the declared width, and luad then
 reports wrong constants. Files compiled on the radio aren't affected.
 
-A big-endian file in any of these layouts is refused. A 4-byte float decodes to the exact
-value it stores, so 0.1 prints as `0.10000000149011612`.
+Big-endian files are read like little-endian ones, and `validated_layout` says `endian=0`
+instead of `endian=1`. The two builds of one program decode to the same content:
+`raw_word` is the instruction as a number, `disasm` repeats that number in hexadecimal as the
+instruction's `raw_hex`, and every other `raw_hex` of an instruction or constant lists the bytes
+least significant first. A `source` holds the bytes as they are in the file. The one big-endian
+form that is refused is a header with a byte-order byte of 1.
+
+A 4-byte float decodes to the exact value it stores, so 0.1 prints as `0.10000000149011612`.
 
 Under `lua5.1-lnum32-tplink`, `raw_word`, `raw_hex` and `opcode_num` keep the stored values,
 instruction words in chunk JSON add `standard_opcode`, and
@@ -517,24 +523,27 @@ Closed members are discoverable from the corresponding schema. An operand that c
 be applied to its field is a usage error; it never degrades to an empty or unfiltered
 answer. Results use structural prototype order, then physical PC or constant order.
 
-`==` matches every register in a reported range, such as a call's arguments. On Lua 5.4, a
-range can run up to the stack top, as in `f(a, g())`. The file doesn't say where it ends, so
-it counts as covering every register from its start, and `!=` leaves the instruction out for
-all of them. Lua 5.1 effects don't report these open ranges yet, so the filters miss them.
+`==` matches every register in a reported range, such as a call's arguments. A range
+can run up to the stack top, as in `f(a, g())`. The file doesn't say where it ends, so it
+counts as covering every register from its start, and `!=` leaves the instruction out for all
+of them.
 
-Capture xrefs support both parent register/upvalue to child upvalue and child upvalue
-back to its binding evidence. Each Lua 5.1 closure site emits its own closure-owner and
-descriptor-instruction `binds` edges. The descriptor's `reads` edge identifies the
-site-specific parent register or upvalue, including when one child prototype is
-instantiated more than once. A convenience `upvalues` rendering can be added, but it
-must be a view of the same capture facts rather than a second analysis implementation.
+Capture xrefs support both parent local/upvalue to child upvalue and child upvalue back to
+its binding evidence. A `local` ID there is the variable's position in the debug data, as
+everywhere else. A stripped function has no variables, so there the number is the register's.
+If the debug data has variables but none at the captured position, the parent's entries are
+left out. A record missing from damaged debug data can shift the variables after it. Each Lua 5.1 closure site emits its own closure-owner and descriptor-instruction `binds`
+edges. The descriptor's `reads` edge identifies the site-specific parent local or upvalue,
+including when one child prototype is instantiated more than once. A convenience `upvalues`
+rendering can be added, but it must be a view of the same capture facts rather than a second
+analysis implementation.
 
 ### `convert`
 
 `luad convert FILE -o COPY [--size-t 4|8]` writes a Lua 5.1 chunk in the layout an unmodified
 little-endian `luac` uses: 8-byte floating-point numbers, standard opcode numbers and, by
 default, an 8-byte `size_t`. `--size-t 4` suits a 32-bit `luac`. The input can be any Lua 5.1
-profile luad reads, within the limits below.
+profile luad reads, in either byte order, within the limits below.
 
 Function order, instructions, registers, constants and debug data are kept, so every
 `proto:…:pc:…` ID means the same thing in both files. Byte offsets and hashes can differ. A

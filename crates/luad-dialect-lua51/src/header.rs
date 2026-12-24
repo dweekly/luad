@@ -5,7 +5,7 @@ use luad_core::dialect::DetectionResult;
 use luad_core::id::StableId;
 use luad_core::model::Header;
 use luad_core::provenance::{Confidence, SourceLocation};
-use luad_core::reader::SafeReader;
+use luad_core::reader::{ByteOrder, SafeReader};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -138,8 +138,10 @@ impl ChunkLayout {
                 "Unsupported sizeof(lua_Number): {lua_number_size} (expected 4 or 8)"
             ));
         }
-        if endianness != 1 {
-            return Err(format!("Unsupported endianness {endianness}: only Little-Endian (1) is currently supported"));
+        if endianness > 1 {
+            return Err(format!(
+                "Invalid endianness {endianness}: expected 1 (little-endian) or 0 (big-endian)"
+            ));
         }
         // Byte 11 means different things per profile. Stock Lua 5.1 writes the
         // integral flag (0 = float VM, 1 = integer VM). The LNUM patch reuses the
@@ -331,6 +333,10 @@ pub fn parse_header_lua51(
         )
         .with_source(SourceLocation::new(err_offset, &err_bytes))
     })?;
+
+    if endianness == ByteOrder::Big.header_byte() {
+        reader.set_byte_order(ByteOrder::Big);
+    }
 
     let header_bytes = reader.slice_from_cursor(start_cursor)?;
     let loc = SourceLocation::new(start_pos, header_bytes);

@@ -453,8 +453,8 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L52-COMPANION-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "Lua 5.2 companion instruction pairing failed: EXTRAARG without preceding LOADKX, or LOADKX without following EXTRAARG.",
-        suggested_action: "Verify that LOADKX is followed immediately by EXTRAARG and that EXTRAARG is not standalone.",
+        semantics: "Lua 5.2 instruction pairing failed: LOADKX or an extended SETLIST without EXTRAARG, or EXTRAARG on its own.",
+        suggested_action: "Check for damaged code or a vendor opcode order that differs from stock Lua 5.2.",
     },
     StaticDiagnosticDescriptor {
         code: "L52-CONST-001",
@@ -476,6 +476,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         category: DiagnosticCategory::Parse,
         semantics: "Unrecognized constant tag in a Lua 5.2 prototype.",
         suggested_action: "Inspect the tag byte and verify the producer format.",
+    },
+    StaticDiagnosticDescriptor {
+        code: "L52-CONST-004",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Parse,
+        semantics: "A Lua 5.2 string constant is marked as having no value, which the compiler never writes.",
+        suggested_action: "Check the constant's length; an empty string is stored as length one.",
     },
     StaticDiagnosticDescriptor {
         code: "L52-HEADER-001",
@@ -502,8 +509,8 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L52-HEADER-004",
         severity: Severity::Error,
         category: DiagnosticCategory::Structure,
-        semantics: "Lua 5.2 header specifies unsupported endianness; expected 1 (little-endian).",
-        suggested_action: "Big-endian bytecode chunks are not supported.",
+        semantics: "Lua 5.2 header gives a byte order other than 1 (little-endian) or 0 (big-endian).",
+        suggested_action: "Check the seventh byte of the file for damage.",
     },
     StaticDiagnosticDescriptor {
         code: "L52-HEADER-005",
@@ -628,8 +635,8 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L52-UPVAL-002",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "Lua 5.2 instruction references an upvalue index exceeding prototype upvalue list bounds.",
-        suggested_action: "Verify that upvalue operand references a valid upvalue declared in the prototype.",
+        semantics: "A Lua 5.2 instruction, or a child function's capture, names a variable that does not exist.",
+        suggested_action: "Compare the upvalue operand, or the child's upvalue descriptor, with the upvalues and registers the function declares.",
     },
     StaticDiagnosticDescriptor {
         code: "L53-CHUNK-001",
@@ -649,8 +656,8 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L53-COMPANION-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "Lua 5.3 companion instruction pairing failed: EXTRAARG without preceding LOADKX, or LOADKX without following EXTRAARG.",
-        suggested_action: "Verify that LOADKX is followed immediately by EXTRAARG and that EXTRAARG is not standalone.",
+        semantics: "Lua 5.3 instruction pairing failed: LOADKX or an extended SETLIST without EXTRAARG, or EXTRAARG on its own.",
+        suggested_action: "Check for damaged code or a vendor opcode order that differs from stock Lua 5.3.",
     },
     StaticDiagnosticDescriptor {
         code: "L53-CONST-001",
@@ -672,6 +679,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         category: DiagnosticCategory::Instruction,
         semantics: "Lua 5.3 instruction references a constant index exceeding prototype constant table bounds.",
         suggested_action: "Ensure constant operand index references an existing constant in the prototype table.",
+    },
+    StaticDiagnosticDescriptor {
+        code: "L53-CONST-004",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Parse,
+        semantics: "A Lua 5.3 string constant is marked as having no value, which the compiler never writes.",
+        suggested_action: "Check the constant's length; an empty string is stored as length one.",
     },
     StaticDiagnosticDescriptor {
         code: "L53-HEADER-001",
@@ -740,8 +754,8 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L53-HEADER-010",
         severity: Severity::Error,
         category: DiagnosticCategory::Structure,
-        semantics: "Lua 5.3 header holds neither the LUAC_INT test integer 0x5678 nor a vendor layout that luad reads in its place.",
-        suggested_action: "Check chunk byte order; big-endian chunks are not supported.",
+        semantics: "Lua 5.3 header holds neither the LUAC_INT test integer 0x5678 in either byte order nor a vendor layout that luad reads in its place.",
+        suggested_action: "Check the header for damage or a different integer type.",
     },
     StaticDiagnosticDescriptor {
         code: "L53-HEADER-011",
@@ -807,13 +821,6 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         suggested_action: "Inspect the instruction counts and owning prototype stack bound.",
     },
     StaticDiagnosticDescriptor {
-        code: "L53-STACK-001",
-        severity: Severity::Warning,
-        category: DiagnosticCategory::Structure,
-        semantics: "Lua 5.3 prototype declares an unusually large maxstacksize exceeding typical limits.",
-        suggested_action: "Inspect prototype frame allocation for potential stack overflow or corruption.",
-    },
-    StaticDiagnosticDescriptor {
         code: "L53-STR-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Parse,
@@ -831,8 +838,8 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L53-UPVAL-002",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "Lua 5.3 instruction references an upvalue index exceeding prototype upvalue list bounds.",
-        suggested_action: "Verify that upvalue operand references a valid upvalue declared in the prototype.",
+        semantics: "A Lua 5.3 instruction, or a child function's capture, names a variable that does not exist.",
+        suggested_action: "Compare the upvalue operand, or the child's upvalue descriptor, with the upvalues and registers the function declares.",
     },
     StaticDiagnosticDescriptor {
         code: "L54-CHUNK-001",
@@ -1039,10 +1046,10 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
     },
     StaticDiagnosticDescriptor {
         code: "L54-VAL-REG-001",
-        severity: Severity::Warning,
+        severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "Lua 5.4 instruction target register exceeds declared prototype maxstacksize.",
-        suggested_action: "Verify register operand A against the prototype maxstacksize allocation.",
+        semantics: "Lua 5.4 instruction uses a register beyond the declared prototype maxstacksize.",
+        suggested_action: "Check the instruction's registers against the prototype's maxstacksize.",
     },
     StaticDiagnosticDescriptor {
         code: "L54-VAL-TABLE-001",
@@ -1090,8 +1097,8 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L55-COMPANION-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "Lua 5.5 companion instruction pairing failed: EXTRAARG without preceding LOADKX, or LOADKX without following EXTRAARG.",
-        suggested_action: "Verify that LOADKX is followed immediately by EXTRAARG and that EXTRAARG is not standalone.",
+        semantics: "Lua 5.5 instruction pairing failed: arithmetic without its MMBIN form, an extended operand without EXTRAARG, or either companion on its own.",
+        suggested_action: "Check for damaged code or a vendor opcode order that differs from stock Lua 5.5.",
     },
     StaticDiagnosticDescriptor {
         code: "L55-CONST-001",
@@ -1113,6 +1120,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         category: DiagnosticCategory::Parse,
         semantics: "Unrecognized constant tag in a Lua 5.5 prototype.",
         suggested_action: "Inspect the tag byte and verify the producer format.",
+    },
+    StaticDiagnosticDescriptor {
+        code: "L55-CONST-004",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Parse,
+        semantics: "A Lua 5.5 string constant is marked as having no value, which Lua refuses to load.",
+        suggested_action: "Check the constant's length and index bytes; an empty string is stored as length one.",
     },
     StaticDiagnosticDescriptor {
         code: "L55-HEADER-001",
@@ -1255,13 +1269,6 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         suggested_action: "Inspect the instruction counts and owning prototype stack bound.",
     },
     StaticDiagnosticDescriptor {
-        code: "L55-STACK-001",
-        severity: Severity::Warning,
-        category: DiagnosticCategory::Structure,
-        semantics: "Lua 5.5 prototype declares an unusually large maxstacksize exceeding typical limits.",
-        suggested_action: "Inspect prototype frame allocation for potential stack overflow or corruption.",
-    },
-    StaticDiagnosticDescriptor {
         code: "L55-STR-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Parse,
@@ -1276,6 +1283,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         suggested_action: "Check string length field in chunk or increase reader max string bytes limit.",
     },
     StaticDiagnosticDescriptor {
+        code: "L55-TABLE-001",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Instruction,
+        semantics: "A NEWTABLE instruction asks for a larger hash or array part than Lua 5.5 accepts.",
+        suggested_action: "Inspect the instruction: vB holds log2 of the hash size, plus one, and vC and the EXTRAARG after it hold the array size.",
+    },
+    StaticDiagnosticDescriptor {
         code: "L55-UPVAL-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Parse,
@@ -1286,8 +1300,8 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L55-UPVAL-002",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "Lua 5.5 instruction references an upvalue index exceeding prototype upvalue list bounds.",
-        suggested_action: "Verify that upvalue operand references a valid upvalue declared in the prototype.",
+        semantics: "A Lua 5.5 instruction, or a child function's capture, names a variable that does not exist.",
+        suggested_action: "Compare the upvalue operand, or the child's upvalue descriptor, with the upvalues and registers the function declares.",
     },
     StaticDiagnosticDescriptor {
         code: "L55-VARINT-001",
@@ -1307,7 +1321,7 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "PARSE-SOURCE-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Parse,
-        semantics: "The input is plain Lua source rather than compiled bytecode accepted by this command.",
+        semantics: "The input looks like plain text, such as Lua source, rather than compiled bytecode accepted by this command.",
         suggested_action: "Compile trusted source explicitly or provide a compiled Lua chunk.",
     },
     StaticDiagnosticDescriptor {

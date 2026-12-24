@@ -212,7 +212,7 @@ fn test_batch_query_mixed_outcomes_no_false_zero_matches() {
     assert!(source_end["error"]
         .as_str()
         .unwrap()
-        .contains("source text is unsupported"));
+        .contains("looks like plain text, such as Lua source"));
 
     let corrupt_end = file_ends
         .iter()

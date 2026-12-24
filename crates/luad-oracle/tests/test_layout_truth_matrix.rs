@@ -145,7 +145,7 @@ fn test_cli_rejection_of_corrupted_headers_with_exact_offset_and_code() {
         ("lua5.2", 11, "offset 11", "integral flag"),
         ("lua5.3", 5, "offset 5", "Format mismatch"),
         ("lua5.3", 15, "offset 15", "lua_Integer size"),
-        ("lua5.3", 17, "offset 17", "Endianness mismatch"),
+        ("lua5.3", 17, "offset 17", "Invalid LUAC_INT test integer"),
         ("lua5.3", 25, "offset 25", "Float format mismatch"),
         ("lua5.5", 5, "offset 5", "Format mismatch"),
         ("lua5.5", 13, "offset 13", "int test integer"),

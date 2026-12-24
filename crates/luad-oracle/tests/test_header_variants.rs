@@ -1,12 +1,14 @@
-//! Lua 5.2 to 5.4 layouts that differ from the default 64-bit build.
+//! Lua layouts that differ from the default 64-bit build.
 
 use luad_core::dialect::SelectionMode;
 use luad_core::model::{Chunk, Prototype};
 use luad_core::reader::SafeReader;
 use luad_core::{ConstantValue, Diagnostic, Verdict};
+use luad_dialect_lua51::decode_chunk_lua51;
 use luad_dialect_lua52::decode_chunk_lua52;
 use luad_dialect_lua53::decode_chunk_lua53;
 use luad_dialect_lua54::decode_chunk_lua54;
+use luad_dialect_lua55::decode_chunk_lua55;
 
 type Decode = fn(&mut SafeReader) -> Result<Chunk, Diagnostic>;
 
@@ -250,4 +252,76 @@ fn lua52_strings_over_40_bytes_are_long() {
         .map(|constant| matches!(constant.value, ConstantValue::LongString(_)))
         .collect();
     assert_eq!(kinds, [false, true]);
+}
+
+/// The big-endian fixtures come from the official compilers built for s390x.
+#[test]
+fn a_big_endian_file_says_the_same_as_a_little_endian_one() {
+    type Compile = fn(&str, bool) -> Result<Vec<u8>, String>;
+    let versions: [(&str, Decode, Compile); 5] = [
+        (
+            "lua51",
+            decode_chunk_lua51,
+            luad_oracle::compile_source_lua51,
+        ),
+        (
+            "lua52",
+            decode_chunk_lua52,
+            luad_oracle::compile_source_lua52,
+        ),
+        (
+            "lua53",
+            decode_chunk_lua53,
+            luad_oracle::compile_source_lua53,
+        ),
+        (
+            "lua54",
+            decode_chunk_lua54,
+            luad_oracle::compile_source_lua54,
+        ),
+        (
+            "lua55",
+            decode_chunk_lua55,
+            luad_oracle::compile_source_lua55,
+        ),
+    ];
+    let root = luad_oracle::find_workspace_root();
+    for (directory, decode, compile) in versions {
+        for name in ["closures", "numerics"] {
+            let source =
+                std::fs::read_to_string(root.join(format!("tests/fixtures/{name}.lua"))).unwrap();
+            let little = compile(&source, false).unwrap();
+            let big = fixture(&format!("{directory}_big_endian"), name);
+            let [little_chunk, big_chunk] = [&little, &big].map(|bytes| {
+                let mut chunk = decode(&mut SafeReader::new(bytes)).expect(directory);
+                // The name of the source file is the one thing the two compilations differ in.
+                clear_source_names(&mut chunk.main_proto);
+                chunk
+            });
+            assert_eq!(big_chunk.verdict, little_chunk.verdict);
+            assert_eq!(big_chunk.trailing_bytes, None);
+            assert_eq!(
+                content(&big_chunk.main_proto),
+                content(&little_chunk.main_proto),
+                "{directory} {name}"
+            );
+            let layouts = [&little_chunk, &big_chunk].map(|chunk| {
+                let interpretation = chunk.interpretation.as_ref().unwrap();
+                interpretation.validated_layout.clone().unwrap()
+            });
+            assert!(layouts[1].contains("endian=0"), "{}", layouts[1]);
+            assert_eq!(layouts[1].replace("endian=0", "endian=1"), layouts[0]);
+
+            let word = &big_chunk.main_proto.instructions[0];
+            let offset = word.source.byte_offset;
+            assert_eq!(big[offset..offset + 4], word.raw_word.to_be_bytes());
+            assert_eq!(word.source.raw_hex, hex::encode(&big[offset..offset + 4]));
+            assert_eq!(word.raw_hex, hex::encode(word.raw_word.to_le_bytes()));
+        }
+    }
+}
+
+fn clear_source_names(proto: &mut Prototype) {
+    proto.source_name = None;
+    proto.protos.iter_mut().for_each(clear_source_names);
 }

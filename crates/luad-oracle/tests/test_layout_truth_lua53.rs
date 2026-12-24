@@ -164,7 +164,7 @@ fn test_lua53_negative_control_corrupted_luac_int_canary() {
     let err = parse_header_lua53(&mut reader).unwrap_err();
     assert_eq!(err.code, "L53-HEADER-010");
     assert_eq!(err.source.as_ref().map(|s| s.byte_offset), Some(17));
-    assert!(err.message.contains("Endianness mismatch"));
+    assert!(err.message.contains("Invalid LUAC_INT test integer"));
 }
 
 #[test]
