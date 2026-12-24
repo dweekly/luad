@@ -515,10 +515,10 @@ arithmetic. It also exits 4 when Lua 5.1.5 would refuse to load the copy, which 
 a file that `validate` passes: Lua's loader has rules about code that never runs. An existing
 output file is never overwritten: that exits 3. Other failures use the exit codes of every
 command that reads a chunk, such as 1 for an invalid chunk and 5 for a resource limit.
-`COPY` doesn't exist after any of these. It is written under a temporary name in the same
-folder and only gets its own name once it is complete, so a run that is killed can leave a
-`.luad-….part` file but never part of `COPY`. If the copy was made and only the message on
-stdout couldn't be written, the exit code is 3 and the complete copy stays. There is no JSON
+`COPY` doesn't exist after any of these. Two cases can leave it behind. If the copy was made
+and only the message on stdout couldn't be written, the exit code is 3 and the complete copy
+stays. If luad is killed while it writes, `COPY` can be incomplete; delete it before trying
+again, because luad won't overwrite it. A script can tell by the exit code. There is no JSON
 output.
 
 ### `callees`

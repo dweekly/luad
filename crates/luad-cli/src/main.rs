@@ -2323,42 +2323,16 @@ fn handle_batch_query(
     }
 }
 
-/// Creates `path` with all of `bytes`, or not at all, even if the process is killed.
-/// An existing file, folder or link at `path` is an error and stays as it is.
+/// Creates `path` and writes `bytes` to it. Anything already at `path` is an error and stays
+/// as it is. If writing fails, the unfinished file is removed.
 fn write_new_file(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
-    let mut attempt = 0;
-    let (part, mut file) = loop {
-        let name = format!(".luad-{}-{attempt}.part", std::process::id());
-        let part = path.with_file_name(name);
-        let created = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&part);
-        match created {
-            Ok(file) => break (part, file),
-            // Left by a run that was killed and had the same process number.
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 100 => attempt += 1,
-            Err(e) => return Err(e),
-        }
-    };
-    let written = file.write_all(bytes);
-    drop(file);
-    // A hard link, unlike a rename, fails when the name is taken.
-    let published = written.and_then(|()| match std::fs::hard_link(&part, path) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
-            // Some file systems have no hard links. Claim the name first, then replace it.
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)?;
-            std::fs::rename(&part, path).inspect_err(|_| {
-                let _ = std::fs::remove_file(path);
-            })
-        }
-        result => result,
-    });
-    let _ = std::fs::remove_file(&part);
-    published
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(bytes).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
 }
 
 fn handle_convert(args: &ConvertArgs, writer: &mut impl io::Write) -> io::Result<ExitCode> {

@@ -191,18 +191,15 @@ fn a_real_openwrt_build_becomes_listable_by_stock_luac() {
     let input = root.join("tests/fixtures/authority/lua51-openwrt-lnum32/authority_lnum32.luac");
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("copy.luac");
-    let accepts = |path: &std::path::Path| {
-        let mut list = Command::new(require_luac51());
-        list.args(["-l", "-p"])
-            .arg(path)
-            .output()
-            .unwrap()
-            .status
-            .success()
+    let list = |path: &std::path::Path| {
+        let mut luac = Command::new(require_luac51());
+        luac.args(["-l", "-p"]).arg(path).output().unwrap()
     };
-    assert!(!accepts(&input));
+    let refused = list(&input);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("bad header"));
     assert!(convert(&input, &output, &[]).status.success());
-    assert!(accepts(&output));
+    assert!(list(&output).status.success());
 }
 
 /// A chunk with a 4-byte `size_t`, written by moving a 64-bit one's string sizes.
@@ -345,6 +342,12 @@ fn nothing_is_written_when_there_is_no_faithful_copy() {
     let last = stock.len() - 1;
     refuse(&stock[..last], &[], 1);
     refuse(&stock, &["--size-t", "5"], 2);
+    // luad reads a function with 251 registers. Lua's loader doesn't.
+    let mut registers = Vendor::new(&stock, false);
+    registers.function();
+    let mut too_many = stock.clone();
+    too_many[registers.functions[0].0 + 11] = 251;
+    refuse(&too_many, &[], 4);
     assert!(!output.exists());
 
     std::fs::write(&output, "keep").unwrap();
@@ -352,38 +355,44 @@ fn nothing_is_written_when_there_is_no_faithful_copy() {
     assert_eq!(std::fs::read(&output).unwrap(), b"keep");
 }
 
-/// Neither a full disk nor a killed process may leave half a file that looks like a result.
+/// A disk that fills up must not leave half a file that looks like a result.
 #[cfg(target_os = "linux")]
 #[test]
-fn an_interrupted_write_leaves_no_partial_file() {
+fn a_failed_write_leaves_no_partial_file() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("in.luac");
     let output = dir.path().join("out.luac");
     let source = format!("return {{{}}}", "'x',".repeat(20_000));
-    let stock = compile_source_lua51(&source, true).unwrap();
-    std::fs::write(&input, &stock).unwrap();
-    let names = || {
-        let entries = std::fs::read_dir(dir.path()).unwrap();
-        let mut names: Vec<_> = entries.map(|e| e.unwrap().file_name()).collect();
-        names.sort();
-        names
-    };
-    // `ulimit -f 1` stops the write partway. The signal kills luad unless it is ignored, in
-    // which case the write returns an error.
-    for (setup, code) in [("trap '' XFSZ;", Some(3)), ("", None)] {
-        let result = Command::new("bash")
-            .arg("-c")
-            .arg(format!("{setup} ulimit -f 1; exec \"$@\""))
-            .args(["bash", luad_binary_path().to_str().unwrap(), "convert"])
-            .args([&input, &std::path::PathBuf::from("-o"), &output])
-            .output()
-            .unwrap();
-        assert_eq!(result.status.code(), code, "{result:?}");
-        assert!(!output.exists());
-        if code.is_some() {
-            assert_eq!(names(), ["in.luac"]);
-        }
-    }
-    assert!(convert(&input, &output, &[]).status.success());
-    assert!(std::fs::read(&output).unwrap() == stock);
+    std::fs::write(&input, compile_source_lua51(&source, true).unwrap()).unwrap();
+    // `ulimit -f 1` stops the write partway, and ignoring the signal turns that into an error.
+    let result = Command::new("bash")
+        .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$@\"", "bash"])
+        .arg(luad_binary_path())
+        .arg("convert")
+        .args([&input, &std::path::PathBuf::from("-o"), &output])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(3), "{result:?}");
+    assert!(!output.exists());
+}
+
+/// 4,000 functions that share a source name of 1 MB took minutes when each one read it again.
+#[test]
+fn a_long_source_name_is_not_read_again_for_every_function() {
+    let root = "f = nil ".to_string() + &"function f() end ".repeat(4_000);
+    let stock = compile_source_lua51(&root, false).unwrap();
+    let size = u64::from_le_bytes(stock[12..20].try_into().unwrap()) as usize;
+    let name = "n".repeat(1 << 20);
+    let long = [
+        &stock[..12],
+        &(name.len() as u64 + 1).to_le_bytes(),
+        name.as_bytes(),
+        &stock[20 + size - 1..],
+    ]
+    .concat();
+    let chunk = Lua51Dialect::default().decode_chunk(&mut SafeReader::new(&long));
+    let start = std::time::Instant::now();
+    assert!(write_stock_chunk_lua51(chunk.unwrap(), 8).unwrap() == long);
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_secs() < 20, "{elapsed:?}");
 }
