@@ -99,14 +99,13 @@
   <h2>Decompile Lua your tools refuse</h2>
   <p>
     <code>sys.luac</code> is LuCI's system library, built with OpenWrt's own compiler, the
-    way a router ships it. Decompilers such as
-    <a href="https://sourceforge.net/projects/unluac/">unluac</a> stop with an error:
+    way a router ships it. The <a href="https://github.com/x3zvawq/unluac-rs">unluac-rs</a>
+    decompiler stops with an error:
   </p>
-<pre><span class="c">$</span> java -jar unluac.jar sys.luac
-<span class="e">The input chunk reports an invalid code for lua number integrality: 4</span></pre>
+<pre><span class="c">$</span> unluac-cli sys.luac
+<span class="e">error: invalid constant tag 9 at offset 1820</span></pre>
   <p>
-    Convert the file, then decompile the copy. We suggest
-    <a href="https://github.com/x3zvawq/unluac-rs">unluac-rs</a>, which did best on our files:
+    Convert the file, then decompile the copy:
   </p>
 <pre><span class="c">$</span> luad convert sys.luac -o sys-standard.luac
 Wrote sys-standard.luac (lua5.1-lnum32 to lua5.1, 8-byte size_t). Instructions,
@@ -120,7 +119,9 @@ end</pre>
     TP-Link's Archer routers go further and renumber Lua's opcodes. luad recognizes that
     from the file and converts it with the same command. We tried 811 Lua files from four
     Archer and two Netgear Orbi models. unluac-rs 2.0.0 could read 2 of them as shipped, and
-    all 811 after conversion.
+    all 811 after conversion. The older Java
+    <a href="https://sourceforge.net/projects/unluac/">unluac</a> went from none to all, but
+    its source had more mistakes.
   </p>
   <h3>Check what the decompiler left out</h3>
   <p>

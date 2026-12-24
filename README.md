@@ -154,13 +154,13 @@ description of the bytecode, not recovered source. `calls` only works on Lua 5.1
 ### Decompile a router's Lua
 
 Decompilers expect the format that ordinary `luac` writes, and many routers use another
-one. Convert the file first, then decompile the copy. We suggest
+one. Convert the file first, then decompile the copy. This uses
 [unluac-rs](https://github.com/x3zvawq/unluac-rs), which did best on our files; the older
 Java [unluac](https://sourceforge.net/projects/unluac/) works on the copies too.
 
 ```console
-$ java -jar unluac.jar sys.luac
-… The input chunk reports an invalid code for lua number integrality: 4
+$ unluac-cli sys.luac
+error: invalid constant tag 9 at offset 1820
 $ luad convert sys.luac -o sys-standard.luac
 Wrote sys-standard.luac (lua5.1-lnum32 to lua5.1, 8-byte size_t). Instructions, constants and debug data match the original.
 $ unluac-cli sys-standard.luac -o sys.lua

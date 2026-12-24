@@ -115,7 +115,7 @@ tools make mistakes on stripped files that ordinary `luac5.1 -s` writes:
 
 - unluac 1.3.0 turns `print("q: " .. (env.getenv("Q") or ""))` into `print("q: " .. "")`.
 - unluac-rs 2.0.0 leaves out functions that nothing uses, even one that calls `os.execute`,
-  and doesn't say so. Its output has fewer functions than the original in 104 of the 811
+  and doesn't say so. `unluac-cli --list-protos` does list them. Its output has fewer functions than the original in 104 of the 811
   files. The checker above still counts such a file as the same.
 
 With variable names kept, the Java tool's source for 12 of the 13 LuCI files above compiles to
