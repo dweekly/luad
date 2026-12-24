@@ -78,6 +78,16 @@ source. Neither tool's output is always valid Lua 5.1: for 10 of the 13 files, t
 printed `goto` labels, which Lua 5.1 doesn't have. unluac's `--opmap` and `--typemap` options
 were not tried. [unluac](https://sourceforge.net/projects/unluac/)
 
+People already do this conversion by hand. Published accounts, read on 2026-12-24 and not
+reproduced here:
+
+- Forescout [wrote a normalizer script](https://www.forescout.com/blog/new-tp-link-router-vulnerabilities-a-primer-on-rooting-routers/)
+  for TP-Link's Lua, whose numbers used tag 9, before luadec could read it.
+- hackyboiz [patched luadec](https://hackyboiz.github.io/2025/10/04/newp1ayer48/lua/en) to
+  accept constant type 9.
+- jhalon published [a script that builds luadec](https://gist.github.com/jhalon/97d5d14aa4554bb7df555e6261ef867c)
+  with the opcode order from TP-Link's source release.
+
 ### Cache, toolchain and release-artifact trials, 2026-11-22
 
 The trials used the published macOS ARM64 0.4.1 binary. The local CLI at
