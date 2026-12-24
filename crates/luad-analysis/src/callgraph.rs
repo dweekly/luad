@@ -52,6 +52,14 @@ pub enum CallRelationUnresolvedReason {
     LookupLabelOnly,
 }
 
+impl CallRelationUnresolvedReason {
+    /// True for a target that is unknown only because a limit stopped the analysis.
+    #[must_use]
+    pub const fn is_limit(self) -> bool {
+        matches!(self, Self::PathLimit | Self::AnalysisLimit)
+    }
+}
+
 impl From<CalleeUnresolvedReason> for CallRelationUnresolvedReason {
     fn from(reason: CalleeUnresolvedReason) -> Self {
         match reason {
@@ -142,10 +150,7 @@ impl ChunkCallRelationAnalysis {
                 .filter(|call| {
                     matches!(
                         call.resolution,
-                        CallRelationResolution::Unresolved {
-                            reason: CallRelationUnresolvedReason::AnalysisLimit,
-                            ..
-                        }
+                        CallRelationResolution::Unresolved { reason, .. } if reason.is_limit()
                     )
                 })
                 .map(|call| &call.call_id),
@@ -344,11 +349,10 @@ fn resolve_global(
             evidence_incomplete,
         },
         GlobalStoreValue::Unknown { reason } => unresolved(
-            match reason {
-                CalleeUnresolvedReason::AnalysisLimit => {
-                    CallRelationUnresolvedReason::AnalysisLimit
-                }
-                _ => CallRelationUnresolvedReason::AmbiguousStoreValue,
+            if reason.is_limit() {
+                (*reason).into()
+            } else {
+                CallRelationUnresolvedReason::AmbiguousStoreValue
             },
             lookup_evidence
                 .into_iter()

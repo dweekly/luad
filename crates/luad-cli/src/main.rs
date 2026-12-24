@@ -245,6 +245,7 @@ fn is_resource_limit_code(code: &str) -> bool {
             | "ANA-LIMIT-002"
             | "ANA-LIMIT-003"
             | "ANA-LIMIT-004"
+            | "ANA-LIMIT-005"
             | "L51-CODE-001"
             | "L51-CONST-001"
             | "L51-PROTO-001"
@@ -1713,8 +1714,8 @@ fn handle_origins(args: OriginsArgs, writer: &mut impl io::Write) -> io::Result<
 }
 
 /// Says on stderr that a limit left facts out of the output, which repeats it as a diagnostic.
-fn warn_missing_facts(file: &str, limit: Option<&Diagnostic>) {
-    if let Some(diagnostic) = limit {
+fn warn_missing_facts<'a>(file: &str, limits: impl IntoIterator<Item = &'a Diagnostic>) {
+    for diagnostic in limits {
         eprintln!(
             "{}: {file}: {}",
             "warning".yellow().bold(),
@@ -1931,10 +1932,10 @@ fn handle_query(args: QueryArgs, writer: &mut impl io::Write) -> io::Result<Exit
                 }
             };
 
-            let limit = response.limit_diagnostic.clone();
-            warn_missing_facts(file, limit.as_ref());
+            let limits = &response.limit_diagnostics;
+            warn_missing_facts(file, limits);
             let mut diagnostics = chunk.diagnostics.clone();
-            diagnostics.extend(limit.clone());
+            diagnostics.extend(limits.iter().cloned());
 
             match format {
                 OutputFormat::Text => render::render_query(&response, writer)?,
@@ -1966,7 +1967,7 @@ fn handle_query(args: QueryArgs, writer: &mut impl io::Write) -> io::Result<Exit
                         record_type: "summary".to_string(),
                         total_records: response.matches.len(),
                         diagnostic_count: diagnostics.len(),
-                        is_truncated: response.is_truncated || limit.is_some(),
+                        is_truncated: response.is_truncated,
                     };
                     render::print_json_line(&summary, writer)?;
                 }
@@ -1976,7 +1977,7 @@ fn handle_query(args: QueryArgs, writer: &mut impl io::Write) -> io::Result<Exit
                 }
             }
 
-            Ok(limit_exit(limit.as_ref()))
+            Ok(limit_exit(limits.first()))
         }
         (false, true) => {
             let input_list = args.input_list.clone().unwrap();
@@ -2302,8 +2303,8 @@ fn handle_batch_query(
             render::print_json_line(&rec, writer)?;
         }
 
-        any_limit_exceeded |= response.limit_diagnostic.is_some();
-        for diag in chunk.diagnostics.iter().chain(&response.limit_diagnostic) {
+        any_limit_exceeded |= !response.limit_diagnostics.is_empty();
+        for diag in chunk.diagnostics.iter().chain(&response.limit_diagnostics) {
             let rec = JsonlDataRecord {
                 record_type: "diagnostic".to_string(),
                 context: context.clone(),
@@ -2321,9 +2322,8 @@ fn handle_batch_query(
             status: "succeeded".to_string(),
             error: None,
             instruction_count: 0,
-            diagnostic_count: chunk.diagnostics.len()
-                + usize::from(response.limit_diagnostic.is_some()),
-            is_truncated: response.is_truncated || response.limit_diagnostic.is_some(),
+            diagnostic_count: chunk.diagnostics.len() + response.limit_diagnostics.len(),
+            is_truncated: response.is_truncated,
             emitted_fact_count: response.matches.len(),
             available_fact_count,
         };
@@ -3420,12 +3420,14 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
         let limit = origin_analysis
             .as_ref()
             .and_then(luad_analysis::ChunkOriginAnalysis::limit_diagnostic);
-        let facts_missing = limit.is_some() || xref_limit.is_some();
         for diag in link_diagnostics.into_iter().chain(limit).chain(xref_limit) {
             if !file_diagnostics.iter().any(|d| d.code == diag.code) {
                 file_diagnostics.push(diag);
             }
         }
+        let facts_missing = file_diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code.starts_with("ANA-LIMIT-"));
 
         for diag in &file_diagnostics {
             if classify_diagnostic(diag) == ExitCode::LimitExceeded {

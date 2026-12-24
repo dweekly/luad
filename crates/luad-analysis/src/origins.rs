@@ -91,6 +91,20 @@ pub enum OriginUnknownReason {
     Unreachable,
 }
 
+impl OriginUnknownReason {
+    /// True for a value that is unknown only because a limit stopped the analysis.
+    #[must_use]
+    pub const fn is_limit(self) -> bool {
+        matches!(
+            self,
+            Self::ExpressionDepthLimit
+                | Self::ExpressionNodeLimit
+                | Self::RegisterWindowLimit
+                | Self::AnalysisLimit
+        )
+    }
+}
+
 /// One eager, cycle-free value-expression node.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 pub struct OriginExpression {
@@ -276,6 +290,10 @@ pub struct OriginAnalysis {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ChunkOriginAnalysis {
     pub prototypes: Vec<OriginAnalysis>,
+    /// True when a limit on the work for a function or the file was reached. False when a
+    /// value is only too large to describe, which is a property of that value.
+    #[serde(skip)]
+    pub(crate) stopped: bool,
 }
 
 impl ChunkOriginAnalysis {
@@ -296,6 +314,37 @@ impl ChunkOriginAnalysis {
             format!(
                 "Parameter field accesses may be missing: {count} function(s) reached an analysis limit"
             ),
+        ))
+    }
+
+    /// Says that the analysis stopped before it had the origin of some arguments, for output that selects
+    /// calls by the kind of origin and so has nowhere to give the reason.
+    pub(crate) fn argument_limit_diagnostic(&self) -> Option<Diagnostic> {
+        if !self.stopped {
+            return None;
+        }
+        let mut limited = self
+            .prototypes
+            .iter()
+            .flat_map(|prototype| &prototype.calls)
+            .filter(|call| match &call.argument_window {
+                CallArgumentWindow::Fixed { arguments } => arguments.iter().any(|argument| {
+                    matches!(
+                        argument.origin.kind,
+                        OriginExpressionKind::Unknown { reason } if reason.is_limit()
+                    )
+                }),
+                CallArgumentWindow::Open { argument_count, .. } => {
+                    argument_count.is_some_and(|count| count > 0)
+                }
+            });
+        let first = limited.next()?;
+        let count = 1 + limited.count();
+        Some(Diagnostic::error(
+            "ANA-LIMIT-005",
+            DiagnosticCategory::Analysis,
+            first.call_id.clone(),
+            format!("Argument origins are missing: {count} call(s) reached an analysis limit"),
         ))
     }
 }
@@ -322,6 +371,8 @@ struct ArgumentBudget {
     nodes: Cell<usize>,
     /// Arguments that can still be listed without their origin once `nodes` runs out.
     placeholders: Cell<usize>,
+    /// Whether a limit on the work for a function or the file was reached.
+    stopped: Cell<bool>,
 }
 
 impl ArgumentBudget {
@@ -330,26 +381,28 @@ impl ArgumentBudget {
             lookback_steps: Cell::new(MAX_TABLE_LOOKBACK_STEPS),
             nodes: Cell::new(MAX_ARGUMENT_NODES),
             placeholders: Cell::new(MAX_ARGUMENT_PLACEHOLDERS),
+            stopped: Cell::new(false),
         }
     }
 
     fn look_back_one(&self) -> bool {
-        Self::charge(&self.lookback_steps, 1)
+        self.charge(&self.lookback_steps, 1)
     }
 
     fn keep(&self, expression: &OriginExpression) -> bool {
-        Self::charge(&self.nodes, retained_nodes(expression))
+        self.charge(&self.nodes, retained_nodes(expression))
     }
 
     fn keep_placeholder(&self) -> bool {
-        Self::charge(&self.placeholders, 1)
+        self.charge(&self.placeholders, 1)
     }
 
     /// Once anything does not fit, nothing later does, so results do not depend on the sizes
     /// of what follows.
-    fn charge(remaining: &Cell<usize>, amount: usize) -> bool {
+    fn charge(&self, remaining: &Cell<usize>, amount: usize) -> bool {
         let left = remaining.get().checked_sub(amount);
         remaining.set(left.unwrap_or(0));
+        self.stopped.set(self.stopped.get() || left.is_none());
         left.is_some()
     }
 }
@@ -378,15 +431,20 @@ pub fn analyze_chunk_origins(chunk: &luad_core::model::Chunk) -> ChunkOriginAnal
     );
     let mut prototypes = Vec::new();
     let root_captures = root_capture_environment(&chunk.main_proto);
+    let budget = ArgumentBudget::new();
+    budget.stopped.set(summary.exhausted);
     analyze_proto_tree(
         &chunk.dialect,
         &chunk.main_proto,
         &root_captures,
         &summary,
-        &ArgumentBudget::new(),
+        &budget,
         &mut prototypes,
     );
-    ChunkOriginAnalysis { prototypes }
+    ChunkOriginAnalysis {
+        prototypes,
+        stopped: budget.stopped.get(),
+    }
 }
 
 fn analyze_proto_tree(
@@ -400,6 +458,9 @@ fn analyze_proto_tree(
     let instructions = crate::lift_proto_for_dialect(dialect, proto);
     let cfg = ControlFlowGraph::build(proto, &instructions);
     let dataflow = run_dataflow(proto, &instructions, &cfg, captures);
+    if dataflow.exhausted {
+        budget.stopped.set(true);
+    }
     let calls = if dataflow.exhausted {
         enumerate_calls_with_reason(
             proto,
@@ -440,13 +501,19 @@ fn analyze_proto_tree(
         summary,
         budget,
     );
+    // Without the registers of this function, nothing is known of what its children capture.
+    let missing_capture = if dataflow.exhausted {
+        OriginUnknownReason::AnalysisLimit
+    } else {
+        OriginUnknownReason::AmbiguousCapture
+    };
     // Freed before going deeper, so nesting does not hold one function's registers per level.
     drop((instructions, cfg, dataflow));
     for (index, child) in proto.protos.iter().enumerate() {
         let environment = children
             .get(&index)
             .cloned()
-            .unwrap_or_else(|| unknown_capture_environment(child));
+            .unwrap_or_else(|| unknown_capture_environment(child, missing_capture));
         analyze_proto_tree(dialect, child, &environment, summary, budget, results);
     }
 }
@@ -2128,7 +2195,9 @@ fn derive_child_captures(
 fn join_capture(left: &OriginExpression, right: &OriginExpression) -> OriginExpression {
     merge_equal(left, right).unwrap_or_else(|| {
         unknown(
-            OriginUnknownReason::AmbiguousCapture,
+            first_cutoff(left)
+                .or_else(|| first_cutoff(right))
+                .unwrap_or(OriginUnknownReason::AmbiguousCapture),
             left.evidence.iter().chain(&right.evidence).cloned(),
         )
     })
@@ -2148,6 +2217,12 @@ fn capture_from_descriptor(
     summary: &crate::capture_mutation::CaptureMutationSummary,
 ) -> OriginExpression {
     let child_id = StableId::upvalue(child.path.clone(), slot as usize);
+    if summary.exhausted {
+        return unknown(
+            OriginUnknownReason::AnalysisLimit,
+            [child_id, closure.id.clone(), descriptor.id.clone()],
+        );
+    }
     if summary.is_child_slot_mutated(&child.path, slot) || !is_closure_binding(descriptor) {
         return unknown(
             OriginUnknownReason::MutableCapture,
@@ -2266,7 +2341,10 @@ fn root_capture_environment(proto: &Prototype) -> CaptureEnvironment {
         .collect()
 }
 
-fn unknown_capture_environment(proto: &Prototype) -> CaptureEnvironment {
+fn unknown_capture_environment(
+    proto: &Prototype,
+    reason: OriginUnknownReason,
+) -> CaptureEnvironment {
     proto
         .upvalues
         .iter()
@@ -2274,10 +2352,7 @@ fn unknown_capture_environment(proto: &Prototype) -> CaptureEnvironment {
         .map(|(index, _)| {
             (
                 index as u8,
-                unknown(
-                    OriginUnknownReason::AmbiguousCapture,
-                    [StableId::upvalue(proto.path.clone(), index)],
-                ),
+                unknown(reason, [StableId::upvalue(proto.path.clone(), index)]),
             )
         })
         .collect()
@@ -2401,17 +2476,7 @@ fn bounded_expression(
 
 fn first_cutoff(expression: &OriginExpression) -> Option<OriginUnknownReason> {
     match &expression.kind {
-        OriginExpressionKind::Unknown { reason }
-            if matches!(
-                reason,
-                OriginUnknownReason::ExpressionDepthLimit
-                    | OriginUnknownReason::ExpressionNodeLimit
-                    | OriginUnknownReason::RegisterWindowLimit
-                    | OriginUnknownReason::AnalysisLimit
-            ) =>
-        {
-            Some(*reason)
-        }
+        OriginExpressionKind::Unknown { reason } if reason.is_limit() => Some(*reason),
         OriginExpressionKind::Field { base, .. }
         | OriginExpressionKind::Unary { operand: base, .. } => first_cutoff(base),
         OriginExpressionKind::Binary { left, right, .. } => {

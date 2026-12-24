@@ -533,10 +533,22 @@ Relations through global stores share a budget for the evidence they copy from t
 A relation past the budget keeps its result and is marked `evidence_incomplete: true`; it cites
 the one store without the instructions behind the stored value, or none of several stores.
 
-`xrefs`, `call.target` and `callee` queries, and the `xref` export family list only calls whose
-target is known. If an analysis limit left the target of any call unknown, they carry an
-`ANA-LIMIT-004` diagnostic, set `is_truncated: true` where the format has it, and exit 5. A
-lookup that calls cannot answer, such as `xrefs --to-string`, is not affected.
+When a limit stops an analysis, what depends on it is unknown for the same reason, also in the
+functions nested inside. `callees`, `callgraph` and `origins` give the reason with each call: it
+is `analysis-limit`, `path-limit` or another that ends in `-limit`. (`path-limit` is a path of
+more than 32 names, or a module name of more than 1,024 bytes with its escapes.) Output that
+lists only what is known has no place for the reason. If a limit may have changed it, it carries
+a diagnostic, sets `is_truncated: true` where the format has it, and exits 5:
+
+- `ANA-LIMIT-004`: some calls have no target. Applies to `xrefs`, the `xref` export family,
+  cross-chunk links, and queries on `call.*` and `callee.*` fields.
+- `ANA-LIMIT-005`: the analysis stopped before it had the origin of some arguments. Applies to
+  queries on `origin.kind`. An argument whose one value is too large to describe, such as one
+  with more than eight alternatives, is not a stop: its kind is `unknown`.
+
+A question that the limit cannot affect is not marked, such as `xrefs --to-string`, or a query
+for the limit itself, such as `call.reason == "analysis-limit"`. In `query -f json`,
+`is_truncated: true` without a `next_cursor` means that no further page exists.
 
 Resolved records also appear as `calls` xrefs from the call instruction to the child
 prototype. JSON uses the `callgraph` schema. JSONL and recursive export use

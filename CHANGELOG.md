@@ -29,8 +29,13 @@ is promoted to a supported tier and no interface carries a compatibility promise
     the evidence and set `evidence_incomplete`.
   - `origins`, `xrefs`, `query` and `export` exit 5 when a limit may have left facts out.
     `ANA-LIMIT-003` says so for the parameter fields a function accesses, `ANA-LIMIT-004`
-    for call targets. `origins` marks the function `parameter_fields_incomplete`.
-- `require` of a name longer than 1,024 bytes is reported as `path-limit`.
+    for call targets and `ANA-LIMIT-005` for the origins of arguments. `origins` marks the
+    function `parameter_fields_incomplete`.
+  - Everything that depends on the missing value is reported as `analysis-limit` or
+    `path-limit` too, also in nested functions. Some of it used to read `lookup-label`,
+    `ambiguous-capture`, `mutable-capture` or `control-flow-conflict`.
+- `require` of a name longer than 1,024 bytes, counted with its escapes, is reported as
+  `path-limit`.
 - `origins` no longer gives up on some loops that assign two locals from each other. It used to
   report `analysis-limit` for every call in such a function, for example the one that writes
   the output buffer in LuCI's `json.lua`.

@@ -18,7 +18,8 @@ use crate::merge_tree::MergeTree;
 use crate::ControlFlowGraph;
 
 const MAX_PATH_SEGMENTS: usize = 32;
-/// Longest module name split into a path. Every `require` of a name copies its segments.
+/// Longest module name split into a path, in bytes of its escaped form. Every `require` of a
+/// name copies its segments.
 const MAX_MODULE_NAME_BYTES: usize = 1024;
 const MAX_TRANSFER_STEPS: usize = 1_000_000;
 /// Most register values kept for one function: one per register at the start of every block.
@@ -139,6 +140,18 @@ pub enum CalleeUnresolvedReason {
     Unreachable,
 }
 
+impl CalleeUnresolvedReason {
+    /// True for a value that is unknown only because a limit stopped the analysis.
+    ///
+    /// Whatever is computed from such a value is unknown for the same reason: a join, a
+    /// lookup, a `require` or a capture keeps the limit instead of giving a reason of its own.
+    /// That is what lets a list of known targets tell whether it is complete.
+    #[must_use]
+    pub const fn is_limit(self) -> bool {
+        matches!(self, Self::PathLimit | Self::AnalysisLimit)
+    }
+}
+
 /// Resolution attached to one physical call instruction.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "kebab-case")]
@@ -199,9 +212,7 @@ impl ChunkCalleeAnalysis {
                 .filter(|call| {
                     matches!(
                         call.resolution,
-                        CalleeResolution::Unresolved {
-                            reason: CalleeUnresolvedReason::AnalysisLimit
-                        }
+                        CalleeResolution::Unresolved { reason } if reason.is_limit()
                     )
                 })
                 .map(|call| &call.call_id),
@@ -690,7 +701,18 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
             })
         }
         (FlowValue::Unknown(a), FlowValue::Unknown(b)) if a == b => FlowValue::Unknown(*a),
+        _ if flow_limit(left).max(flow_limit(right)).is_some() => {
+            FlowValue::Unknown(flow_limit(left).max(flow_limit(right)).expect("a limit"))
+        }
         _ => FlowValue::Unknown(CalleeUnresolvedReason::ControlFlowConflict),
+    }
+}
+
+/// The limit that left this value unknown, if one did.
+fn flow_limit(value: &FlowValue) -> Option<CalleeUnresolvedReason> {
+    match value {
+        FlowValue::Unknown(reason) if reason.is_limit() => Some(*reason),
+        _ => None,
     }
 }
 
@@ -839,6 +861,10 @@ fn transfer_table_lookup(
                 );
             }
         }
+        // The receiver could have been a path or a module, so the key alone is not the answer.
+        (UnsharedValue::Unknown(reason), _) if reason.is_limit() => {
+            set_register(state, dest, FlowValue::Unknown(reason));
+        }
         _ => {
             set_register(
                 state,
@@ -884,7 +910,11 @@ fn transfer_require(
         }) if matches!(segments.as_slice(), [name] if &**name == "require")
     );
     let argument = get_register(before, base.saturating_add(1));
-    if exact_shape && is_require {
+    let limit = flow_limit(&get_register(before, base))
+        .or_else(|| flow_limit(&argument).filter(|_| is_require));
+    if let (true, Some(reason)) = (exact_shape, limit) {
+        set_register(state, base, FlowValue::Unknown(reason));
+    } else if exact_shape && is_require {
         if let UnsharedValue::Known(KnownValue {
             kind: ValueKind::LiteralString(module),
             mut evidence,
@@ -1667,13 +1697,19 @@ fn analyze_proto_tree(
         summary,
         budget,
     );
+    // Without the registers of this function, nothing is known of what its children capture.
+    let missing_capture = if dataflow.exhausted {
+        CalleeUnresolvedReason::AnalysisLimit
+    } else {
+        CalleeUnresolvedReason::AmbiguousCapture
+    };
     // Freed before going deeper, so nesting does not hold one function's registers per level.
     drop((instructions, cfg, dataflow));
     for (index, child) in proto.protos.iter().enumerate() {
         let environment = child_captures
             .get(&index)
             .cloned()
-            .unwrap_or_else(|| unknown_capture_environment(child));
+            .unwrap_or_else(|| unknown_capture_environment(child, missing_capture));
         analyze_proto_tree(
             dialect,
             child,
@@ -2014,8 +2050,17 @@ fn join_capture(left: &CaptureValue, right: &CaptureValue) -> CaptureValue {
             CaptureValue::Unknown { reason: *left }
         }
         _ => CaptureValue::Unknown {
-            reason: CalleeUnresolvedReason::AmbiguousCapture,
+            reason: capture_limit(left)
+                .max(capture_limit(right))
+                .unwrap_or(CalleeUnresolvedReason::AmbiguousCapture),
         },
+    }
+}
+
+fn capture_limit(value: &CaptureValue) -> Option<CalleeUnresolvedReason> {
+    match value {
+        CaptureValue::Unknown { reason } if reason.is_limit() => Some(*reason),
+        _ => None,
     }
 }
 
@@ -2043,16 +2088,12 @@ fn add_capture_evidence(value: &mut CaptureValue, id: &StableId) {
     }
 }
 
-fn unknown_capture_environment(proto: &luad_core::model::Prototype) -> CaptureEnvironment {
+fn unknown_capture_environment(
+    proto: &luad_core::model::Prototype,
+    reason: CalleeUnresolvedReason,
+) -> CaptureEnvironment {
     (0..proto.upvalues.len())
-        .map(|index| {
-            (
-                index as u8,
-                CaptureValue::Unknown {
-                    reason: CalleeUnresolvedReason::AmbiguousCapture,
-                },
-            )
-        })
+        .map(|index| (index as u8, CaptureValue::Unknown { reason }))
         .collect()
 }
 

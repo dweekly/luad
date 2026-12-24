@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CallArgumentWindow, CallRelationBasis, CallRelationResolution, CallRelationUnresolvedReason,
-    CalleeResolution, CalleeUnresolvedReason, ChunkCallRelationAnalysis, ChunkCalleeAnalysis,
-    ChunkLinkResult, ChunkOriginAnalysis, CrossChunkLinkFact, LinkConvention, LinkStatus,
+    CalleeResolution, ChunkCallRelationAnalysis, ChunkCalleeAnalysis, ChunkLinkResult,
+    ChunkOriginAnalysis, CrossChunkLinkFact, LinkConvention, LinkStatus,
 };
 
 /// One accepted fact naming the target as a call site's callee.
@@ -124,20 +124,6 @@ pub struct AttributedCaller {
 pub struct FileCallerAttribution {
     pub callers: Vec<AttributedCaller>,
     pub counts: CallSiteCounts,
-}
-
-fn is_limit_callee(reason: CalleeUnresolvedReason) -> bool {
-    matches!(
-        reason,
-        CalleeUnresolvedReason::PathLimit | CalleeUnresolvedReason::AnalysisLimit
-    )
-}
-
-fn is_limit_relation(reason: CallRelationUnresolvedReason) -> bool {
-    matches!(
-        reason,
-        CallRelationUnresolvedReason::PathLimit | CallRelationUnresolvedReason::AnalysisLimit
-    )
 }
 
 /// The serialized (kebab-case) name of a reason; callee reasons share these names.
@@ -295,12 +281,12 @@ fn classify_site(
     }
 
     if let CalleeResolution::Unresolved { reason } = callee {
-        if is_limit_callee(*reason) {
+        if reason.is_limit() {
             return SiteClass::Degraded(format!("callee:{}", reason_name((*reason).into())));
         }
     }
     if let Some(CallRelationResolution::Unresolved { reason, .. }) = relation {
-        if is_limit_relation(*reason) {
+        if reason.is_limit() {
             return SiteClass::Degraded(format!("call_relation:{}", reason_name(*reason)));
         }
     }

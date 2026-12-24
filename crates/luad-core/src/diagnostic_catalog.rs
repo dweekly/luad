@@ -89,8 +89,15 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "ANA-LIMIT-004",
         severity: Severity::Error,
         category: DiagnosticCategory::Analysis,
-        semantics: "An analysis limit left some calls without a target, so cross-references or query matches that depend on call targets may be missing.",
-        suggested_action: "List the affected calls with `luad query FILE --where 'call.reason == \"analysis-limit\"'` and read them with `luad disasm`.",
+        semantics: "An analysis limit left some calls without a target, so cross-references, cross-chunk links or query matches that depend on call targets may be missing.",
+        suggested_action: "List the affected calls with `luad query FILE --where 'call.reason == \"analysis-limit\" or call.reason == \"path-limit\"'` and read them with `luad disasm`.",
+    },
+    StaticDiagnosticDescriptor {
+        code: "ANA-LIMIT-005",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Analysis,
+        semantics: "An analysis limit left the origin of some call arguments unknown, so matches of a query on `origin.kind` may be missing or wrong.",
+        suggested_action: "List the affected arguments with `luad origins FILE`, where they are `unknown` with a reason that ends in `-limit`, and read them with `luad disasm`.",
     },
     StaticDiagnosticDescriptor {
         code: "ANA-PRECOND-001",

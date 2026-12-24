@@ -6,11 +6,12 @@ use std::process::{Command, Output};
 
 use serde_json::{json, Value};
 
-const PINNED_CODES: [&str; 174] = [
+const PINNED_CODES: [&str; 175] = [
     "ANA-LIMIT-001",
     "ANA-LIMIT-002",
     "ANA-LIMIT-003",
     "ANA-LIMIT-004",
+    "ANA-LIMIT-005",
     "ANA-PRECOND-001",
     "CORE-LIMIT-001",
     "CORE-LIMIT-002",
@@ -237,11 +238,12 @@ const CONTROL_FLOW_CODES: [&str; 7] = [
     "L55-JMP-001",
 ];
 
-const ANALYSIS_CODES: [&str; 6] = [
+const ANALYSIS_CODES: [&str; 7] = [
     "ANA-LIMIT-001",
     "ANA-LIMIT-002",
     "ANA-LIMIT-003",
     "ANA-LIMIT-004",
+    "ANA-LIMIT-005",
     "ANA-PRECOND-001",
     "INTERNAL-IDENTITY-001",
 ];

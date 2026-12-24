@@ -1,0 +1,427 @@
+//! When a limit stops Lua 5.1 analysis, every command either answers as it would without the
+//! limit or says that the limit may have changed the answer.
+
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::Value;
+
+fn compile_to(path: &Path, source: &str) {
+    let bytes = luad_oracle::compile_source_lua51(source, true).expect("compile");
+    std::fs::write(path, bytes).expect("write chunk");
+}
+
+fn luad(args: &[&str]) -> (Option<i32>, String) {
+    let output = Command::new(luad_oracle::luad_binary_path())
+        .args(args)
+        .output()
+        .expect("run luad");
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 output");
+    (output.status.code(), stdout)
+}
+
+fn records(lines: &str) -> Vec<Value> {
+    lines
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("JSON record"))
+        .collect()
+}
+
+/// Runs luad on Lua 5.1 source and returns its exit code and JSON Lines output.
+fn json_lines(source: &str, args: &[&str]) -> (Option<i32>, Vec<Value>) {
+    let file = tempfile::NamedTempFile::new().expect("temporary file");
+    compile_to(file.path(), source);
+    let mut args = args.to_vec();
+    args.push(file.path().to_str().expect("UTF-8 path"));
+    let (code, lines) = luad(&args);
+    (code, records(&lines))
+}
+
+/// Calls whose targets and arguments all depend on what the enclosing function did before.
+fn program(before: &str, module: &str) -> String {
+    format!(
+        "{before}
+        local f, q, p, s = function() end, require('{module}'), print, 5
+        X = f
+        return function(z)
+            f(s) q.run(s) p(z) X() z:m(s)
+            local either = z and f or q
+            either(q)
+            return f
+        end"
+    )
+}
+
+/// The same program below and above a limit, with the name of its module.
+fn below_and_above_each_limit() -> Vec<(&'static str, [(String, String); 2])> {
+    let history = |count| "local x = 1 local y ".to_string() + &"y = x x = y ".repeat(count);
+    let wide = |count| {
+        let names: Vec<_> = (0..180).map(|index| format!("r{index}")).collect();
+        format!("local {} ", names.join(",")) + &"if r0 then end ".repeat(count)
+    };
+    let module = || "luci.sys".to_string();
+    vec![
+        (
+            "history of a value",
+            [1, 1_500].map(|count| (history(count), module())),
+        ),
+        (
+            "registers times blocks",
+            [1, 11_000].map(|count| (wide(count), module())),
+        ),
+        (
+            "module name",
+            [1_024, 1_025].map(|length| (String::new(), "m".repeat(length))),
+        ),
+        (
+            "module path",
+            [30, 33].map(|parts| (String::new(), vec!["m"; parts].join("."))),
+        ),
+    ]
+}
+
+/// What luad lists for each call in the inner function, without what moves when code is added
+/// before it.
+fn listed_calls(file: &str, command: &str) -> Vec<Value> {
+    fn strip(value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                fields.retain(|name, _| {
+                    !matches!(name.as_str(), "evidence" | "constant_id" | "call_id" | "pc")
+                });
+                fields.values_mut().for_each(strip);
+            }
+            Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let (code, lines) = luad(&[command, "-f", "jsonl", file]);
+    assert_eq!(code, Some(0), "{command}");
+    records(&lines)
+        .into_iter()
+        .map(|mut record| record["data"].take())
+        .filter(|data| data["proto_path"] == "0/1" && !data["call_id"].is_null())
+        .map(|mut data| {
+            strip(&mut data);
+            data
+        })
+        .collect()
+}
+
+/// How much a command found, and whether it said that a limit may have left something out.
+fn found(file: &str, provider: &str, command: &[&str]) -> (usize, bool) {
+    let mut args = command.to_vec();
+    match command[0] {
+        "callers" => args.extend([provider, file]),
+        "export" => args.extend([file, provider]),
+        _ => args.push(file),
+    }
+    let (code, output) = luad(&args);
+    let limited = code == Some(5);
+    assert!(limited || code == Some(0), "{command:?} gave {code:?}");
+    if command.contains(&"json") {
+        let document: Value = serde_json::from_str(&output).expect("JSON document");
+        let (count, said) = match command[0] {
+            "callers" => (
+                &document["data"]["summary"]["caller_count"],
+                &document["data"]["summary"]["degraded"],
+            ),
+            _ => (
+                &document["data"]["count"],
+                &document["data"]["is_truncated"],
+            ),
+        };
+        assert_eq!(*said, limited, "{command:?}");
+        return (count.as_u64().expect("count") as usize, limited);
+    }
+    let records = records(&output);
+    let has_diagnostic = records.iter().any(|record| {
+        record["data"]["code"]
+            .as_str()
+            .is_some_and(|code| code.starts_with("ANA-LIMIT-"))
+            || record["record_type"] == "summary" && record["diagnostic_count"] == 1
+    });
+    let truncated = records.iter().any(|record| record["is_truncated"] == true);
+    assert_eq!(
+        (has_diagnostic, truncated),
+        (limited, limited),
+        "{command:?}"
+    );
+    let count = records
+        .iter()
+        .filter(|record| {
+            record["data"]["relation"] == "calls"
+                || record["data"]["status"] == "resolved"
+                || record["record_type"] == "query_match"
+        })
+        .count();
+    (count, limited)
+}
+
+#[test]
+fn test_no_command_hides_that_a_limit_changed_its_answer() {
+    let queries = [
+        "call.target == \"proto:0/0\"",
+        "call.reason == \"symbolic-path-only\"",
+        "callee.path contains \"run\"",
+        "callee.lookup.key == \"m\"",
+        "callee.lookup.kind == \"self\"",
+        "callee.status == \"resolved-prototype\"",
+        "callee.status != \"resolved-prototype\"",
+        "callee.reason == \"control-flow-conflict\"",
+        "callee.reason != \"missing-definition\"",
+        "origin.kind == \"literal\"",
+        "origin.kind != \"literal\"",
+        "origin.argument.index == 0",
+    ];
+    let mut commands: Vec<Vec<&str>> = queries
+        .iter()
+        .flat_map(|query| {
+            ["json", "jsonl"].map(|format| vec!["query", "-f", format, "--where", query])
+        })
+        .collect();
+    let convention = ["--link-convention", "luci-module-setglobal"];
+    commands.extend([
+        vec!["xrefs", "-f", "jsonl"],
+        vec!["xrefs", "-f", "jsonl", "--to", "proto:0/0"],
+        vec!["export", "--facts", "xref"],
+        [&["export", "--facts", "constant"], &convention[..]].concat(),
+        [
+            &["callers", "-f", "json", "--proto", "0/0"],
+            &convention[..],
+        ]
+        .concat(),
+    ]);
+
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let mut changed = 0;
+    for (limit, versions) in below_and_above_each_limit() {
+        let files = versions.map(|(before, module)| {
+            ["program", "provider"].map(|name| {
+                let path =
+                    dir.path()
+                        .join(format!("{name}-{}-{}.luac", module.len(), before.len()));
+                let source = match name {
+                    "program" => program(&before, &module),
+                    _ => format!("module('{module}') function run() end"),
+                };
+                compile_to(&path, &source);
+                path.to_str().expect("UTF-8 path").to_string()
+            })
+        });
+        let [below, above] = &files;
+
+        for command in ["callees", "callgraph", "origins"] {
+            let (below, above) = (
+                listed_calls(&below[0], command),
+                listed_calls(&above[0], command),
+            );
+            assert_eq!(below.len(), above.len(), "{limit}: {command}");
+            for (below, above) in below.iter().zip(&above) {
+                let above_text = above.to_string();
+                assert!(!below.to_string().contains("-limit\""), "{limit}: {below}");
+                if below != above {
+                    changed += 1;
+                    assert!(
+                        above_text.contains("-limit\""),
+                        "{limit}: {command} changed {below} to {above}"
+                    );
+                }
+            }
+        }
+        for command in &commands {
+            let (expected, limited) = found(&below[0], &below[1], command);
+            assert!(!limited, "{limit}: {command:?}");
+            assert!(expected > 0, "{limit}: {command:?} finds nothing");
+            let (count, limited) = found(&above[0], &above[1], command);
+            if count != expected {
+                changed += 1;
+                assert!(
+                    limited,
+                    "{limit}: {command:?} found {count}, not {expected}"
+                );
+            }
+        }
+    }
+    // The limits do take answers away here, or the checks above would prove nothing.
+    assert!(changed > 60, "{changed}");
+}
+
+#[test]
+fn test_a_query_for_the_limit_itself_is_complete() {
+    let source = swaps(1_500) + "return function() f(1) end";
+    for (query, matches) in [
+        ("call.reason == \"analysis-limit\"", 1),
+        ("callee.reason == \"analysis-limit\"", 1),
+        ("callee.status == \"unresolved\"", 1),
+        ("origin.kind == \"unknown\"", 0),
+    ] {
+        let (code, records) = json_lines(&source, &["query", "-f", "jsonl", "--where", query]);
+        assert_eq!(code, Some(0), "{query}");
+        assert_eq!(records.last().expect("summary")["total_records"], matches);
+    }
+}
+
+#[test]
+fn test_a_query_page_cut_by_its_size_and_by_a_limit_can_be_continued() {
+    let source = swaps(500) + &"f(); ".repeat(2_500);
+    let file = tempfile::NamedTempFile::new().expect("temporary file");
+    compile_to(file.path(), &source);
+    let path = file.path().to_str().expect("UTF-8 path");
+    let where_target = ["--where", "call.target == \"proto:0/0\"", path];
+    let page = |limit: &str, cursor: &[&str]| {
+        let args = [
+            &["query", "-f", "json", "--limit", limit],
+            cursor,
+            &where_target,
+        ]
+        .concat();
+        let (code, output) = luad(&args);
+        assert_eq!(code, Some(5));
+        let mut document: Value = serde_json::from_str(&output).expect("JSON document");
+        assert_eq!(document["data"]["is_truncated"], true);
+        document["data"].take()
+    };
+    let all = page("3000", &[]);
+    assert!(all["next_cursor"].is_null());
+    let first = page("100", &[]);
+    let next = first["next_cursor"].as_str().expect("another page");
+    let rest = page("3000", &["--cursor", next]);
+    assert!(rest["next_cursor"].is_null());
+    let total = |pages: &[&Value]| -> u64 {
+        pages
+            .iter()
+            .map(|page| page["count"].as_u64().expect("count"))
+            .sum()
+    };
+    assert_eq!(total(&[&first, &rest]), total(&[&all]));
+}
+
+fn swaps(count: usize) -> String {
+    "local f = function() end; local g; ".to_string() + &"g = f; f = g; ".repeat(count)
+}
+
+#[test]
+fn test_a_callee_does_not_depend_on_the_other_facts_exported() {
+    let source = swaps(500) + &"X = f; ".repeat(2_100) + "return function() print(1) end";
+    let callees = |facts: &str| {
+        let (code, records) = json_lines(&source, &["export", "--facts", facts]);
+        assert_eq!(code, Some(0), "{facts}");
+        records
+            .into_iter()
+            .filter(|record| record["record_type"] == "callee")
+            .map(|record| record["data"].clone())
+            .collect::<Vec<_>>()
+    };
+    let alone = callees("callee");
+    assert_eq!(alone.len(), 1);
+    assert_eq!(alone[0]["resolution"]["status"], "resolved-path");
+    assert_eq!(callees("callee,call_relation"), alone);
+}
+
+#[test]
+fn test_every_call_to_a_name_stored_once_has_its_target() {
+    let source = swaps(1_000) + "X = f; " + &"X(); ".repeat(1_000);
+    let (code, records) = json_lines(&source, &["xrefs", "-f", "jsonl", "--to", "proto:0/0"]);
+    assert_eq!(code, Some(0));
+    let calls = records
+        .iter()
+        .filter(|record| record["data"]["relation"] == "calls");
+    assert_eq!(calls.count(), 1_000);
+
+    let (_, relations) = json_lines(&source, &["callgraph", "-f", "jsonl"]);
+    let shortened: Vec<_> = relations
+        .iter()
+        .map(|record| &record["data"]["resolution"])
+        .filter(|resolution| resolution["evidence_incomplete"] == true)
+        .collect();
+    assert!(!shortened.is_empty() && shortened.len() < 1_000);
+    for resolution in shortened {
+        // The load of the name, the call and the store.
+        let evidence = resolution["evidence"].as_array().expect("evidence");
+        assert!(evidence.contains(&"proto:0:pc:2002".into()), "{evidence:?}");
+        assert!(evidence.len() <= 4, "{evidence:?}");
+    }
+}
+
+#[test]
+fn test_calls_missing_from_xrefs_and_queries_are_reported() {
+    let source = swaps(500) + &"f(); ".repeat(2_500);
+    let (_, relations) = json_lines(&source, &["callgraph", "-f", "jsonl"]);
+    let limited: Vec<_> = relations
+        .iter()
+        .filter(|record| record["data"]["resolution"]["reason"] == "analysis-limit")
+        .map(|record| record["data"]["call_id"].as_str().expect("call ID"))
+        .collect();
+    assert!(
+        !limited.is_empty() && limited.len() < 2_500,
+        "{}",
+        limited.len()
+    );
+
+    let target = "call.target == \"proto:0/0\"";
+    for args in [
+        &["xrefs", "-f", "jsonl", "--to", "proto:0/0"][..],
+        &["query", "-f", "jsonl", "--limit", "2000", "--where", target],
+    ] {
+        let (code, records) = json_lines(&source, args);
+        let summary = records.last().expect("summary");
+        assert_eq!(code, Some(5), "{args:?}");
+        assert_eq!(summary["is_truncated"], true, "{args:?}");
+        assert_eq!(summary["diagnostic_count"], 1, "{args:?}");
+    }
+    let (code, export) = json_lines(&source, &["export", "--facts", "xref"]);
+    assert_eq!(code, Some(5));
+    assert!(export
+        .iter()
+        .any(|record| record["data"]["code"] == "ANA-LIMIT-004"));
+
+    // Questions whose answer is complete are not marked.
+    for args in [
+        &["xrefs", "-f", "jsonl", "--from", limited[0]][..],
+        &["xrefs", "-f", "jsonl", "--from", "proto:0:pc:1"],
+        &["xrefs", "-f", "jsonl", "--to-string", "X"],
+        &[
+            "query",
+            "-f",
+            "jsonl",
+            "--where",
+            "call.reason == \"analysis-limit\"",
+        ],
+    ] {
+        let expected = if args.contains(&limited[0]) { 5 } else { 0 };
+        assert_eq!(json_lines(&source, args).0, Some(expected), "{args:?}");
+    }
+}
+
+#[test]
+fn test_every_call_keeps_its_number_of_arguments() {
+    let call = format!("f({}) ", vec!["nil"; 239].join(","));
+    let source = "local f ".to_string() + &call.repeat(12_000);
+    let bytes = luad_oracle::compile_source_lua51(&source, true).expect("compile");
+    let mut reader = luad_core::SafeReader::new(&bytes);
+    let chunk = luad_dialect_lua51::decode_chunk_lua51(&mut reader).expect("chunk");
+    let analysis = luad_analysis::analyze_chunk_origins(&chunk);
+    let windows: Vec<_> = analysis.prototypes[0]
+        .calls
+        .iter()
+        .map(|call| &call.argument_window)
+        .collect();
+    assert_eq!(windows.len(), 12_000);
+    assert!(windows
+        .iter()
+        .all(|window| window.argument_count() == Some(239)));
+    assert!(windows
+        .iter()
+        .any(|window| matches!(window, luad_analysis::CallArgumentWindow::Open { .. })));
+
+    for (index, matches) in [("238", 12_000), ("239", 0)] {
+        let query = format!("origin.argument.index == {index}");
+        let args = [
+            "query", "-f", "jsonl", "--limit", "20000", "--where", &query,
+        ];
+        let (code, records) = json_lines(&source, &args);
+        assert_eq!(code, Some(0));
+        assert_eq!(records.last().expect("summary")["total_records"], matches);
+    }
+}

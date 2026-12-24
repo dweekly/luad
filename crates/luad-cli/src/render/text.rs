@@ -1166,15 +1166,20 @@ pub fn render_query(
 ) -> io::Result<()> {
     writeln!(writer, "{}", "=== Query Results ===".bold())?;
     writeln!(writer, "{:<18} {}", "Matches:".dimmed(), response.count)?;
-    if response.is_truncated {
+    if !response.limit_diagnostics.is_empty() {
+        writeln!(
+            writer,
+            "{:<18} an analysis limit may have left out matches",
+            "Incomplete:".yellow()
+        )?;
+    }
+    if let Some(cursor) = &response.next_cursor {
         writeln!(
             writer,
             "{:<18} yes (use --cursor to continue)",
             "Truncated:".yellow()
         )?;
-        if let Some(cursor) = &response.next_cursor {
-            writeln!(writer, "{:<18} {}", "Next Cursor:".dimmed(), cursor)?;
-        }
+        writeln!(writer, "{:<18} {}", "Next Cursor:".dimmed(), cursor)?;
     }
 
     if response.matches.is_empty() {
