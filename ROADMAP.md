@@ -197,15 +197,16 @@ from these baselines before claiming performance or implementing a new optimizat
 No persistent index, schema redesign, or uniform limit increase without a demonstrated
 bottleneck and a falsifiable improvement target. Baseline (release build, monster4, 2026-10-23): `luad callers`
 on the vendored LuCI `luci.sys` takes 0.06 s, and a linked query over the 13-module
-subset takes 0.14 s, so ordinary use needs no optimization. The chunk-wide
-instruction budget (2,000,000 by default) sets the worst case, not the input-size ceiling.
-A generated 7.6 MB stripped Lua 5.1 chunk of 1.9 million instructions in 1,000 functions
-peaks at 310 MB for `validate`, `inspect -f json` and `disasm -f json`, 640 MB for one
-`callers` query and at least 840 MB for `export` (release build, 4-core Linux, 2026-12-24;
-0.5.0 took 8.5 GB for `disasm -f json`). Memory is now mostly the parsed model (#117).
-Time is the lead: that `callers` query takes 29 s and `export` more than 60 s. Real chunks sit far below the budget: the 55 public LuCI modules have a
-median of 222 instructions and a maximum of 5,171. The cheapest further reduction is a lower
-default budget, checked first against the largest private firmware chunk.
+subset takes 0.14 s, so ordinary use needs no optimization. The chunk-wide instruction
+budget (2,000,000 by default) sets the worst case, not the input-size ceiling. A generated
+7.6 MB stripped Lua 5.1 chunk of 1.9 million instructions in 1,000 functions peaks at 310 MB
+for `validate`, `inspect -f json` and `disasm -f json`, 640 MB for one `callers` query and
+at least 840 MB for `export` (release build, 4-core Linux, 2026-12-24; 0.5.0 took 8.5 GB for
+`disasm -f json`). Memory is now mostly the parsed model (#117). Time is the lead: that
+`callers` query takes 29 s and `export` more than 60 s. Real chunks sit far below the
+budget: the 55 public LuCI modules have a median of 222 instructions and a maximum of 5,171.
+The cheapest further reduction is a lower default budget, checked first against the largest
+private firmware chunk.
 
 **Exit:** each workflow has reproducible commands, exact expected answers and failure
 cases, applicable profile/tool versions, bounded output, and byte evidence. A user

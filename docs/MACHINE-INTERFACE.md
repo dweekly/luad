@@ -391,6 +391,10 @@ structured resolved value. Text may add an escaped, bounded preview; machine
 consumers must not parse that preview in place of the typed value. Lua 5.4.8 public
 disassembly and experimental Lua 5.1 public disassembly provide this record.
 
+The `diagnostics` of each prototype repeat those of its instructions and nested functions.
+At most 10,000 per file are repeated this way, followed by one `CORE-LIMIT-003` entry. An
+instruction's own `diagnostics` are always complete.
+
 ### `validate`
 
 Runs structural and dialect validation. A security-sensitive caller must not treat a valid-for-analysis verdict as authoritative until the exact dialect/profile and relevant analysis-precondition gate are represented in release evidence.
