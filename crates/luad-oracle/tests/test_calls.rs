@@ -100,7 +100,6 @@ fn tables_that_a_call_could_change_are_not_described() {
         "local t = {'a'} G = t G[1] = 'b' sink(t)",
         "local t = {'a'} for _ in function(s) s[1] = 'b' end, t do end sink(t)",
         "local t = {'a'} G = t for _ in g do sink(t) end",
-        "local i = {} local t = {i, x and 'v' or 'q', 'a'} i.k = 1 sink(t)",
         "local i = {} local t = {i, 'a'} local function g() return t end i.k = 1 sink(t)",
     ] {
         let found = sinks(source);
@@ -598,6 +597,10 @@ fn a_table_that_holds_itself_is_not_described_inside() {
     assert_eq!(
         sinks("local t = {} local o = {t} t.k = o t.x = 'a' sink(t)"),
         [r#"sink({k = {<unsupported-value>}, x = "a", <more>})"#]
+    );
+    assert_eq!(
+        sinks("local i = {} local t = {i, x and 'v' or 'q', 'a'} i.k = 1 sink(t)"),
+        [r#"sink({<unsupported-value>, <"v" | "q">, "a"})"#]
     );
     // Writing one table leaves another that nothing else refers to as it was.
     assert_eq!(
