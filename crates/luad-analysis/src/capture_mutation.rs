@@ -24,6 +24,8 @@ pub struct CaptureMutationSummary {
     pub mutated_cells: BTreeSet<(ProtoPath, SharedCell)>,
     /// Map from a prototype upvalue slot to every canonical shared cell that can feed it.
     pub upvalue_to_cells: BTreeMap<(ProtoPath, u8), BTreeSet<CanonicalCell>>,
+    /// Upvalue slots that the prototype, or one nested in it, assigns through that very slot.
+    written_slots: BTreeSet<(ProtoPath, u8)>,
     /// Whether analysis budget was exhausted during summary construction.
     pub exhausted: bool,
 }
@@ -70,6 +72,13 @@ impl CaptureMutationSummary {
         } else {
             false
         }
+    }
+
+    /// Check whether running a prototype may assign to one of its upvalue slots.
+    ///
+    /// Other closures that share the variable are not counted.
+    pub(crate) fn assigns_slot(&self, path: &ProtoPath, slot: u8) -> bool {
+        self.exhausted || self.written_slots.contains(&(path.clone(), slot))
     }
 
     /// Check whether a prototype's local register is captured and mutated by any closure.
@@ -202,10 +211,27 @@ fn collect_mutations_postorder(
     let roles = discover_roles_lua51(proto);
     for (pc, instruction) in proto.instructions.iter().enumerate() {
         let raw = RawInstruction51::from_word(instruction);
+        // A nested function assigns through this slot if it captured it and assigns to its own.
+        if let Lua51PhysicalRole::ClosureBinding {
+            owner_pc,
+            upvalue_index,
+        } = roles.get(pc)
+        {
+            let child = proto.instructions.get(owner_pc).map(|owner| {
+                let child = RawInstruction51::from_word(owner).bx as usize;
+                (path.child(child), upvalue_index as u8)
+            });
+            if raw.opcode == Some(Opcode51::GetUpval)
+                && child.is_some_and(|slot| summary.written_slots.contains(&slot))
+            {
+                summary.written_slots.insert((path.clone(), raw.b as u8));
+            }
+        }
         if raw.opcode != Some(Opcode51::SetUpval) || !roles.is_executable(pc) {
             continue;
         }
         let slot = raw.b as u8;
+        summary.written_slots.insert((path.clone(), slot));
         let cells = summary
             .upvalue_to_cells
             .get(&(path.clone(), slot))

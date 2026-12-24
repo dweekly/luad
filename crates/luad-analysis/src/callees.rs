@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::closure_writes::{Captures, ClosureWrites};
 use crate::later_writes::LaterWrites;
-use crate::merge_tree::MergeTree;
+use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
 use crate::ControlFlowGraph;
 
 const MAX_PATH_SEGMENTS: usize = 32;
@@ -365,7 +365,7 @@ pub fn analyze_callees(
     captures: &CaptureEnvironment,
 ) -> CalleeAnalysis {
     // Nothing tells which captured registers the closures write, so all of them may be.
-    let closure_writes = ClosureWrites::new(instructions, cfg, is_closure_binding, |_| true);
+    let closure_writes = ClosureWrites::new(instructions, cfg, is_closure_binding, |_, _| true);
     let captures = Captures {
         upvalues: captures,
         closure_writes: &closure_writes,
@@ -511,6 +511,20 @@ fn meet_predecessors(
     frame_size: usize,
 ) -> RegisterState {
     let mut result = vec![FlowValue::Bottom; frame_size];
+    let states = || {
+        let predecessors = block.predecessors.iter();
+        predecessors.filter_map(|predecessor| out_states.get(*predecessor))
+    };
+    if block.predecessors.len() >= MANY_PREDECESSORS {
+        for (index, slot) in result.iter_mut().enumerate() {
+            let mut joined = MergeTree::default();
+            for value in states().filter_map(|state| state.get(index)) {
+                joined.push(value.clone(), meet_value);
+            }
+            *slot = joined.finish(meet_value).unwrap_or(FlowValue::Bottom);
+        }
+        return result;
+    }
     for predecessor in &block.predecessors {
         if let Some(state) = out_states.get(*predecessor) {
             for (slot, incoming) in result.iter_mut().zip(state) {
@@ -1499,9 +1513,10 @@ pub(crate) fn analyze_root_global_stores(
         chunk,
         DEFAULT_CAPTURE_MUTATION_BUDGET,
     );
-    let closure_writes = ClosureWrites::new(&instructions, &cfg, is_closure_binding, |register| {
-        summary.is_local_register_mutated(&proto.path, register)
-    });
+    let closure_writes =
+        ClosureWrites::new(&instructions, &cfg, is_closure_binding, |child, slot| {
+            summary.assigns_slot(child, slot)
+        });
     let captures = Captures {
         upvalues: &CaptureEnvironment::new(),
         closure_writes: &closure_writes,
@@ -1709,9 +1724,10 @@ fn analyze_proto_tree(
 ) {
     let instructions = crate::lift_proto_for_dialect(dialect, proto);
     let cfg = ControlFlowGraph::build(proto, &instructions);
-    let closure_writes = ClosureWrites::new(&instructions, &cfg, is_closure_binding, |register| {
-        summary.is_local_register_mutated(&proto.path, register)
-    });
+    let closure_writes =
+        ClosureWrites::new(&instructions, &cfg, is_closure_binding, |child, slot| {
+            summary.assigns_slot(child, slot)
+        });
     let captures = Captures {
         upvalues: captures,
         closure_writes: &closure_writes,

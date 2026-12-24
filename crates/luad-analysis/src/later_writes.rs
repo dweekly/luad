@@ -30,11 +30,7 @@ impl IndexSet {
             return Self::default();
         };
         let kept = Self::range(0, last);
-        self.intersection(kept)
-    }
-
-    pub(crate) fn intersection(self, other: Self) -> Self {
-        Self([self.0[0] & other.0[0], self.0[1] & other.0[1]])
+        Self([self.0[0] & kept.0[0], self.0[1] & kept.0[1]])
     }
 
     /// The indices in the set, lowest first.

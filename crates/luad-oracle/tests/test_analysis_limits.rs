@@ -616,14 +616,20 @@ fn test_only_a_hidden_table_makes_parameter_fields_incomplete() {
         let before = stopping(count);
         format!("{before} local k = 'k' return function(p) return p[k].x end")
     };
+    let two_keys = |count| {
+        let before = stopping(count);
+        format!("{before} local k = 'k' return function(p) local r = 'r' return p[k][r].x end")
+    };
     let looped = format!(
         "return function(p) local t = p
             while more do t.y = 1 if f then t = p{path} else t = p{path} end end
         end"
     );
-    let (code, records) = json_lines(&key(1), &origins);
-    assert_eq!((code, count_of(&records, "parameter_field")), (Some(0), 1));
-    for source in [key(1_500), looped] {
+    for source in [key(1), two_keys(1)] {
+        let (code, records) = json_lines(&source, &origins);
+        assert_eq!((code, count_of(&records, "parameter_field")), (Some(0), 1));
+    }
+    for source in [key(1_500), two_keys(1_500), looped] {
         assert_eq!(json_lines(&source, &origins).0, Some(5), "{source:.80}");
     }
 }

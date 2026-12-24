@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::callees::{exceeds_state_slots, ValueWork};
 use crate::closure_writes::{Captures, ClosureWrites};
 use crate::later_writes::LaterWrites;
-use crate::merge_tree::MergeTree;
+use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
 use crate::ControlFlowGraph;
 
 const MAX_EXPRESSION_DEPTH: usize = 24;
@@ -493,9 +493,10 @@ fn analyze_proto_tree(
 ) {
     let instructions = crate::lift_proto_for_dialect(dialect, proto);
     let cfg = ControlFlowGraph::build(proto, &instructions);
-    let closure_writes = ClosureWrites::new(&instructions, &cfg, is_closure_binding, |register| {
-        summary.is_local_register_mutated(&proto.path, register)
-    });
+    let closure_writes =
+        ClosureWrites::new(&instructions, &cfg, is_closure_binding, |child, slot| {
+            summary.assigns_slot(child, slot)
+        });
     let captures = Captures {
         upvalues: captures,
         closure_writes: &closure_writes,
@@ -852,28 +853,67 @@ fn meet_predecessors(
     skip_states: &[Option<RegisterState>],
     frame_size: usize,
 ) -> RegisterState {
-    let mut result = vec![FlowValue::Bottom; frame_size];
-    for predecessor in &block.predecessors {
+    let states = block.predecessors.iter().filter_map(|predecessor| {
         let skipped = blocks.get(*predecessor).is_some_and(|previous| {
             previous.successors.iter().any(|edge| {
                 edge.to_block == block.index && edge.kind == crate::CfgEdgeKind::ConditionalSkip
             })
         });
-        let state = if skipped {
-            match skip_states.get(*predecessor).and_then(Option::as_ref) {
-                Some(state) => Some(state),
-                None => out_states.get(*predecessor),
-            }
-        } else {
-            out_states.get(*predecessor)
-        };
-        if let Some(state) = state {
-            for (slot, incoming) in result.iter_mut().zip(state) {
-                *slot = meet_value(slot, incoming);
-            }
+        let after_skip = skip_states.get(*predecessor).and_then(Option::as_ref);
+        after_skip
+            .filter(|_| skipped)
+            .or_else(|| out_states.get(*predecessor))
+    });
+    let mut result = vec![FlowValue::Bottom; frame_size];
+    if block.predecessors.len() >= MANY_PREDECESSORS {
+        let states: Vec<_> = states.collect();
+        for (index, slot) in result.iter_mut().enumerate() {
+            *slot = meet_many(states.iter().filter_map(|state| state.get(index)));
+        }
+        return result;
+    }
+    for state in states {
+        for (slot, incoming) in result.iter_mut().zip(state) {
+            *slot = meet_value(slot, incoming);
         }
     }
     result
+}
+
+/// Join many values as `meet_value` does one after another, but join equal ones first, so that
+/// their evidence is not copied once for each of them.
+fn meet_many<'a>(values: impl Iterator<Item = &'a FlowValue>) -> FlowValue {
+    /// Different values kept apart. A set of alternatives holds fewer, so with more than this
+    /// the result is one unknown value.
+    const MAX_KINDS: usize = 2 * MAX_ALTERNATIVES;
+
+    let same = |left: &FlowValue, right: &FlowValue| match (left, right) {
+        (FlowValue::Origin(left), FlowValue::Origin(right)) => {
+            Arc::ptr_eq(left, right) || same_shape(left, right)
+        }
+        _ => false,
+    };
+    let mut kinds: Vec<(&FlowValue, MergeTree<FlowValue>)> = Vec::new();
+    let mut others = MergeTree::default();
+    for value in values.filter(|value| !matches!(value, FlowValue::Bottom)) {
+        let known = kinds.iter().position(|(first, _)| same(first, value));
+        let tree = match known {
+            Some(index) => &mut kinds[index].1,
+            None if kinds.len() < MAX_KINDS => {
+                kinds.push((value, MergeTree::default()));
+                &mut kinds.last_mut().expect("just added").1
+            }
+            None => &mut others,
+        };
+        tree.push(value.clone(), meet_value);
+    }
+    kinds
+        .into_iter()
+        .map(|(_, tree)| tree)
+        .chain([others])
+        .filter_map(|tree| tree.finish(meet_value))
+        .reduce(|left, right| meet_value(&left, &right))
+        .unwrap_or(FlowValue::Bottom)
 }
 
 fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
@@ -1181,6 +1221,7 @@ fn transfer(
         }
         "UNM" | "NOT" | "LEN" => transfer_unary(instruction, &before, state),
         "CONCAT" => transfer_concat(instruction, &before, state),
+        "TFORLOOP" => invalidate_table_values(state, instruction),
         "CALL" => {
             invalidate_table_values(state, instruction);
             transfer_call_results(instruction, state, frame_size);
@@ -1613,13 +1654,14 @@ fn distinct_options(candidates: Vec<OriginExpression>) -> Vec<OriginExpression> 
     distinct
 }
 
+fn is_table(expression: &OriginExpression) -> bool {
+    matches!(
+        expression.kind,
+        OriginExpressionKind::Table { .. } | OriginExpressionKind::TableLiteral { .. }
+    )
+}
+
 fn invalidate_table_values(state: &mut RegisterState, instruction: &SemanticInstruction) {
-    let is_table = |part: &OriginExpression| {
-        matches!(
-            part.kind,
-            OriginExpressionKind::Table { .. } | OriginExpressionKind::TableLiteral { .. }
-        )
-    };
     for value in state {
         if let FlowValue::Origin(origin) = value {
             if origin.has_table {
@@ -1752,10 +1794,7 @@ fn forget_nested_table(
     instruction: &SemanticInstruction,
 ) {
     if let Some(field) = fields.get_mut(key) {
-        field.value = unknown(
-            OriginUnknownReason::UnsupportedValue,
-            [instruction.id.clone()],
-        );
+        forget_tables(&mut field.value, &is_table, instruction);
     }
 }
 
@@ -1955,6 +1994,7 @@ fn reconstruct_table_literal(
                                     if fields.len() >= MAX_TABLE_FIELDS {
                                         incomplete = true;
                                     } else {
+                                        nested.retain(|(held, _)| *held != key);
                                         if contains_table(&val_expr) {
                                             nested.push((key.clone(), pc));
                                         }
@@ -1980,10 +2020,12 @@ fn reconstruct_table_literal(
                         _ => last_escape_pc = Some(pc),
                     }
                 }
-                if let Some(TypedOperand::Register { index }) = inst.operands.get(2) {
-                    if aliases.contains(index) {
+                // Another table now holds this one, as a key or as a value.
+                for (position, operand) in inst.operands.iter().enumerate().skip(1) {
+                    if matches!(operand, TypedOperand::Register { index } if aliases.contains(index))
+                    {
                         reachable_elsewhere = true;
-                        incomplete = true;
+                        incomplete |= position == 2;
                     }
                 }
             }
@@ -2040,6 +2082,15 @@ fn reconstruct_table_literal(
             }
         }
 
+        // `SELF` also copies the table, to the register after the method it loads.
+        let copied = match (register_operand(inst, 0), register_operand(inst, 1)) {
+            (Some(dest), Some(src)) if inst.mnemonic == "SELF" => dest.checked_add(1).map(|dest| {
+                let newer = newer_tables.get(&src).copied();
+                let possible = possible_aliases.contains(&src);
+                (dest, aliases.contains(&src), possible, newer)
+            }),
+            _ => None,
+        };
         if inst.mnemonic == "MOVE" {
             if let (Some(dest), Some(src)) = (register_operand(inst, 0), register_operand(inst, 1))
             {
@@ -2092,6 +2143,16 @@ fn reconstruct_table_literal(
                     _ => {}
                 }
             }
+        }
+
+        if let Some((dest, same, possible, newer)) = copied {
+            if same {
+                aliases.insert(dest);
+            }
+            if possible {
+                possible_aliases.insert(dest);
+            }
+            newer_tables.extend(newer.map(|created| (dest, created)));
         }
 
         // Reconstructed aliases obey the same lifetime boundary as dataflow.
@@ -2193,6 +2254,7 @@ fn collect_parameter_fields(
         if repeated && (incomplete || !has_hidden_base || lost.reads.is_empty()) {
             break;
         }
+        let known_before = lost.reads.len();
         for block in cfg.blocks.iter().filter(|block| block.is_reachable) {
             let mut state = in_states[block.index].clone();
             for &pc in &block.instruction_pcs {
@@ -2223,6 +2285,8 @@ fn collect_parameter_fields(
                 }
             }
         }
+        // More loops could bring back still more, and following them all is not worth it.
+        incomplete |= repeated && lost.reads.len() > known_before;
     }
     facts.sort_by_key(|fact| fact.pc);
     (facts, incomplete)
@@ -2265,7 +2329,7 @@ impl<'a> LostFields<'a> {
         let Some(FlowValue::Origin(base)) = origin(1) else {
             return false;
         };
-        if parameter_root_path(base, self.owner).is_none() {
+        if parameter_root_path(base, self.owner).is_none() && !self.may_be(base) {
             return false;
         }
         match origin(2) {

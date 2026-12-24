@@ -9,7 +9,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
   `xrefs`, `callers`, `query` and `export`) are faster. `export` takes 0.03 s on LuCI's
   `util.lua`, where 0.6.0 took 0.2 s, and 0.1 s on a 166 KB file that took 3.4 s. The gain
   grows with the number of functions: on a file of 4,000 small ones, `export` went from 24 s
-  to 0.3 s. `origins` on 250 loops in a row went from 17 s to 0.2 s.
+  to 0.3 s. `origins` on 250 loops in a row went from 17 s to 0.2 s, and on
+  12,800 `elseif` branches from 25 s to 0.3 s.
 - The same commands need far less memory on small hostile files. On a 400 KB file of 100,000
   tiny blocks, `origins` went from 2.6 GB to about 150 MB. On a 96 KB file that stores and
   calls one global name 8,000 times, `export` went from 2 GB to about 60 MB.
@@ -32,8 +33,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - When a function starts with a loop, `origins` now covers the values that later passes bring,
   not only those of the first.
 - Together, these changes to `origins` affect 731 of 87,320 arguments in 655 ordinary files. Of
-  these, 146 were unknown and now have at least part of a description, and 138 had one and are
-  now unknown, most of them because an inner function may have changed the value. The other 447
+  these, 146 were unknown and now have at least part of a description, and 144 had one and are
+  now unknown, most of them because an inner function may have changed the value. The other 441
   differ in detail, reason or evidence.
 - A chain of more than 24 field names, such as `p.a.b.c`, now gives `ANA-LIMIT-003` in `origins`
   and `export` when it starts at a parameter. The rest of the chain was left out silently.
