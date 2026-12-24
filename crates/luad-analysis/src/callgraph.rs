@@ -126,10 +126,11 @@ pub fn analyze_chunk_callees_and_relations(
     (callees, relations)
 }
 
-/// Most stores listed as evidence in one chunk, over all calls to names with several stores.
+/// Most evidence IDs that one chunk's calls may copy from the stores of the names they call.
 ///
-/// Every such call lists every store of its name, so the evidence can grow with the square of
-/// the file. Calls past the budget report `analysis-limit`.
+/// A call to a name stored once repeats that store's evidence, and a call to a name stored
+/// several times lists every store, so the total can grow with the square of the file. Calls
+/// past the budget report `analysis-limit`.
 const MAX_STORE_EVIDENCE: usize = 500_000;
 
 fn call_relations(callees: ChunkCalleeAnalysis, globals: GlobalFacts) -> ChunkCallRelationAnalysis {
@@ -222,11 +223,20 @@ fn resolve_global(
             lookup_evidence,
         );
     };
+    let copied = match &candidates[..] {
+        [GlobalStoreFact {
+            value:
+                GlobalStoreValue::Closure { evidence, .. } | GlobalStoreValue::NonClosure { evidence },
+            ..
+        }] => evidence.len(),
+        _ => candidates.len(),
+    };
+    let left = store_evidence.checked_sub(copied);
+    *store_evidence = left.unwrap_or(0);
+    if left.is_none() {
+        return unresolved(CallRelationUnresolvedReason::AnalysisLimit, lookup_evidence);
+    }
     if candidates.len() != 1 {
-        let Some(remaining) = store_evidence.checked_sub(candidates.len()) else {
-            return unresolved(CallRelationUnresolvedReason::AnalysisLimit, lookup_evidence);
-        };
-        *store_evidence = remaining;
         return unresolved(
             CallRelationUnresolvedReason::MultiplePrototypeStores,
             lookup_evidence.into_iter().chain(
