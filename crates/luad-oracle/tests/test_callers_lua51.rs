@@ -702,6 +702,7 @@ fn test_callers_classifier_degrades_starved_analysis_and_separates_conflicts() {
                         callee: relation_names.clone(),
                         basis: luad_analysis::CallRelationBasis::UniqueGlobalStore,
                         evidence: vec![StableId::Chunk],
+                        evidence_incomplete: false,
                     },
                 }],
             }],

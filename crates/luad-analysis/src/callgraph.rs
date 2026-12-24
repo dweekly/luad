@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use luad_core::diagnostic::{Diagnostic, DiagnosticCategory};
 use luad_core::{ProtoPath, StableId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -79,10 +80,16 @@ pub enum CallRelationResolution {
         callee: ProtoPath,
         basis: CallRelationBasis,
         evidence: Vec<StableId>,
+        /// True when a limit kept part of the evidence out of the list. The callee is certain.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        evidence_incomplete: bool,
     },
     Unresolved {
         reason: CallRelationUnresolvedReason,
         evidence: Vec<StableId>,
+        /// True when a limit kept part of the evidence out of the list. The reason is certain.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        evidence_incomplete: bool,
     },
 }
 
@@ -109,6 +116,57 @@ pub struct ChunkCallRelationAnalysis {
     pub prototypes: Vec<CallRelationAnalysis>,
 }
 
+impl ChunkCallRelationAnalysis {
+    /// Says that call targets are missing because of a limit, for output that lists only the
+    /// calls whose target is known and so has nowhere to give the reason.
+    #[must_use]
+    pub fn limit_diagnostic(&self) -> Option<Diagnostic> {
+        self.limit_diagnostic_where(|_| true)
+    }
+
+    /// [`Self::limit_diagnostic`] for the call at `call_id` alone.
+    #[must_use]
+    pub fn limit_diagnostic_for(&self, call_id: &StableId) -> Option<Diagnostic> {
+        self.limit_diagnostic_where(|call| &call.call_id == call_id)
+    }
+
+    fn limit_diagnostic_where(
+        &self,
+        selected: impl Fn(&CallRelationFact) -> bool,
+    ) -> Option<Diagnostic> {
+        missing_targets(
+            self.prototypes
+                .iter()
+                .flat_map(|prototype| &prototype.calls)
+                .filter(|call| selected(call))
+                .filter(|call| {
+                    matches!(
+                        call.resolution,
+                        CallRelationResolution::Unresolved {
+                            reason: CallRelationUnresolvedReason::AnalysisLimit,
+                            ..
+                        }
+                    )
+                })
+                .map(|call| &call.call_id),
+        )
+    }
+}
+
+/// The diagnostic for these calls, whose target is unknown because of a limit.
+pub(crate) fn missing_targets<'a>(
+    mut calls: impl Iterator<Item = &'a StableId>,
+) -> Option<Diagnostic> {
+    let first = calls.next()?;
+    let count = 1 + calls.count();
+    Some(Diagnostic::error(
+        "ANA-LIMIT-004",
+        DiagnosticCategory::Analysis,
+        first.clone(),
+        format!("Call targets are missing: {count} call(s) reached an analysis limit"),
+    ))
+}
+
 /// Analyze every physical Lua 5.1 call against exact closure and unique global-store facts.
 #[must_use]
 pub fn analyze_chunk_call_relations(chunk: &luad_core::model::Chunk) -> ChunkCallRelationAnalysis {
@@ -130,7 +188,8 @@ pub fn analyze_chunk_callees_and_relations(
 ///
 /// A call to a name stored once repeats that store's evidence, and a call to a name stored
 /// several times lists every store, so the total can grow with the square of the file. Calls
-/// past the budget report `analysis-limit`.
+/// past the budget keep their result, cite the store itself if there is only one, and are
+/// marked `evidence_incomplete`.
 const MAX_STORE_EVIDENCE: usize = 500_000;
 
 fn call_relations(callees: ChunkCalleeAnalysis, globals: GlobalFacts) -> ChunkCallRelationAnalysis {
@@ -233,32 +292,57 @@ fn resolve_global(
     };
     let left = store_evidence.checked_sub(copied);
     *store_evidence = left.unwrap_or(0);
-    if left.is_none() {
-        return unresolved(CallRelationUnresolvedReason::AnalysisLimit, lookup_evidence);
-    }
+    let evidence_incomplete = left.is_none();
     if candidates.len() != 1 {
-        return unresolved(
-            CallRelationUnresolvedReason::MultiplePrototypeStores,
-            lookup_evidence.into_iter().chain(
-                candidates
-                    .iter()
-                    .map(|candidate| candidate.store_id.clone()),
+        let listed = if evidence_incomplete {
+            &[]
+        } else {
+            &candidates[..]
+        };
+        return CallRelationResolution::Unresolved {
+            reason: CallRelationUnresolvedReason::MultiplePrototypeStores,
+            evidence: normalize_evidence(
+                lookup_evidence
+                    .into_iter()
+                    .chain(listed.iter().map(|store| store.store_id.clone())),
             ),
-        );
+            evidence_incomplete,
+        };
     }
+    let store_id = std::slice::from_ref(&candidates[0].store_id);
     match &candidates[0].value {
         GlobalStoreValue::Closure {
             prototype,
             evidence,
-        } => resolved(
-            prototype.clone(),
-            CallRelationBasis::UniqueGlobalStore,
-            lookup_evidence.iter().chain(evidence).cloned(),
-        ),
-        GlobalStoreValue::NonClosure { evidence } => unresolved(
-            CallRelationUnresolvedReason::NonClosureStore,
-            lookup_evidence.iter().chain(evidence).cloned(),
-        ),
+        } => CallRelationResolution::Resolved {
+            callee: prototype.clone(),
+            basis: CallRelationBasis::UniqueGlobalStore,
+            evidence: normalize_evidence(
+                lookup_evidence
+                    .iter()
+                    .chain(if evidence_incomplete {
+                        store_id
+                    } else {
+                        evidence
+                    })
+                    .cloned(),
+            ),
+            evidence_incomplete,
+        },
+        GlobalStoreValue::NonClosure { evidence } => CallRelationResolution::Unresolved {
+            reason: CallRelationUnresolvedReason::NonClosureStore,
+            evidence: normalize_evidence(
+                lookup_evidence
+                    .iter()
+                    .chain(if evidence_incomplete {
+                        store_id
+                    } else {
+                        evidence
+                    })
+                    .cloned(),
+            ),
+            evidence_incomplete,
+        },
         GlobalStoreValue::Unknown { reason } => unresolved(
             match reason {
                 CalleeUnresolvedReason::AnalysisLimit => {
@@ -282,6 +366,7 @@ fn resolved(
         callee,
         basis,
         evidence: normalize_evidence(evidence),
+        evidence_incomplete: false,
     }
 }
 
@@ -292,6 +377,7 @@ fn unresolved(
     CallRelationResolution::Unresolved {
         reason,
         evidence: normalize_evidence(evidence),
+        evidence_incomplete: false,
     }
 }
 

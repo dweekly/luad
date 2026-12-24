@@ -6,10 +6,11 @@ use std::process::{Command, Output};
 
 use serde_json::{json, Value};
 
-const PINNED_CODES: [&str; 173] = [
+const PINNED_CODES: [&str; 174] = [
     "ANA-LIMIT-001",
     "ANA-LIMIT-002",
     "ANA-LIMIT-003",
+    "ANA-LIMIT-004",
     "ANA-PRECOND-001",
     "CORE-LIMIT-001",
     "CORE-LIMIT-002",
@@ -182,7 +183,8 @@ const PINNED_CODES: [&str; 173] = [
     "PARSE-UNKNOWN-001",
 ];
 
-const CONTRIBUTOR_FILES: [&str; 23] = [
+const CONTRIBUTOR_FILES: [&str; 24] = [
+    "crates/luad-analysis/src/callgraph.rs",
     "crates/luad-analysis/src/lib.rs",
     "crates/luad-analysis/src/linking.rs",
     "crates/luad-analysis/src/origins.rs",
@@ -235,10 +237,11 @@ const CONTROL_FLOW_CODES: [&str; 7] = [
     "L55-JMP-001",
 ];
 
-const ANALYSIS_CODES: [&str; 5] = [
+const ANALYSIS_CODES: [&str; 6] = [
     "ANA-LIMIT-001",
     "ANA-LIMIT-002",
     "ANA-LIMIT-003",
+    "ANA-LIMIT-004",
     "ANA-PRECOND-001",
     "INTERNAL-IDENTITY-001",
 ];

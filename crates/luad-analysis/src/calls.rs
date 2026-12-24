@@ -577,6 +577,10 @@ impl Describer<'_> {
             // Origins gives up on the fixed arguments too when it cannot follow the call.
             arguments.resize(tail.fixed.max(arguments.len()), None);
         }
+        // A limit can leave out the arguments but keep how many there are.
+        if let Some(count) = call.window.argument_count() {
+            arguments.resize(count.max(arguments.len()), None);
+        }
         let is_method = call.is_method && matches!(arguments.first(), Some(Some(_)));
         match call.callee {
             CalleeResolution::ResolvedPath { segments, .. } => match &segments[..] {
