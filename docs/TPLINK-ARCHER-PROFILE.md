@@ -13,19 +13,20 @@ Some TP-Link Archer firmware compiles Lua with a modified Lua 5.1. The file layo
 OpenWrt's LNUM32 layout, header included, but 37 of the 38 opcodes have different numbers.
 Only `VARARG` keeps its standard number. Operand layouts and meanings are unchanged.
 
-Read these files with an explicit profile:
+`luad` reads these files without any option:
 
 ```console
-luad disasm FILE --dialect lua5.1-lnum32-tplink
+luad disasm FILE
 ```
 
-`luad` never selects this profile by itself, because the header can't tell the two apart.
-When a file is invalid as `lua5.1-lnum32` but valid under this profile, `luad` still fails
-and names the profile to try (`L51-PROFILE-001`).
+The header can't tell the two orders apart, so `luad` checks the instructions. A file that
+is invalid as `lua5.1-lnum32` but valid in this order is read as `lua5.1-lnum32-tplink`, and
+the output marks that choice as `inferred`. No file can be valid in both, because every
+function must end in RETURN and the two orders give RETURN different numbers. To choose
+yourself, use `--dialect lua5.1-lnum32-tplink` or `--dialect lua5.1-lnum32`.
 
-Not every TP-Link product needs it. A TP-Link file that validates without `--dialect` can't
-be using this order, because the two orders give RETURN different numbers and every function
-must end in RETURN.
+Inference shows that a file fits this order, not who compiled it. A small file with some
+third numbering can fit by chance.
 
 ## Published authority
 
@@ -87,8 +88,8 @@ C7 V5 and A7 V5 firmware images. All 757 validate. `luad` agrees with OpenWrt's 
 710,635 instructions and 180,738 constants. Because that `luac` can't read this order, it
 was given copies mapped back to standard numbers, so the comparison covers `luad`'s decoding
 and not the order itself. The order comes from TP-Link's source, and a wrong one would be
-expected to fail validation on many of the files. Without `--dialect`, all 757 fail and name
-this profile.
+expected to fail validation on many of the files. With `--dialect
+lua5.1-lnum32`, all 757 fail and name this profile.
 
 AX21 and AX1800 are confirmed from source only. Validation can't detect a file whose
 numbering differs only between opcodes that take the same operands, such as `ADD` and

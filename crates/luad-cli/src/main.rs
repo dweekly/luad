@@ -1,5 +1,6 @@
 //! `luad` command-line interface entry point.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
@@ -419,6 +420,30 @@ fn finish_with_validity(file_path: &str, chunk: &Chunk) -> ExitCode {
     code
 }
 
+/// Decode a chunk again when it is invalid under the profile its header suggests and valid
+/// under another known profile with the same header.
+fn decode_with_fitting_profile(chunk: &Chunk, reader: &mut SafeReader) -> Option<Chunk> {
+    chunk
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "L51-PROFILE-001")?;
+    let candidate = luad_dialect_lua51::Lua51Dialect {
+        profile: luad_dialect_lua51::Lua51Profile::Lnum32Tplink,
+    };
+    let mut fitting = candidate.decode_chunk(reader).ok()?;
+    if fitting.verdict != Verdict::ValidForParser {
+        return None;
+    }
+    if let Some(interpretation) = &mut fitting.interpretation {
+        interpretation.detection_evidence.push_str(&format!(
+            "; '{}' has the same header but fails validation with {} errors",
+            chunk.dialect,
+            error_diagnostic_count(&chunk.diagnostics)
+        ));
+    }
+    Some(fitting)
+}
+
 fn parse_chunk_detailed(
     file_path: &str,
     bytes: &[u8],
@@ -528,9 +553,24 @@ fn parse_chunk_detailed(
         return Err((ExitCode::UnsupportedFormat, None));
     };
 
-    let mut reader = SafeReader::with_options(bytes, script_line, limits, mode);
+    let mut reader = SafeReader::with_options(bytes, script_line, limits.clone(), mode);
     match selected_dialect.decode_chunk(&mut reader) {
         Ok(mut chunk) => {
+            let mut selection_mode = selection_mode;
+            if selection_mode == SelectionMode::Detected {
+                let mut reader = SafeReader::with_options(bytes, script_line, limits, mode);
+                if let Some(fitting) = decode_with_fitting_profile(&chunk, &mut reader) {
+                    if report_errors {
+                        eprintln!(
+                            "{}: {file_path}: read as '{}', the only known profile with this header that fits. Use --dialect to override",
+                            "note".cyan().bold(),
+                            fitting.dialect
+                        );
+                    }
+                    chunk = fitting;
+                    selection_mode = SelectionMode::Inferred;
+                }
+            }
             chunk.sha256.clone_from(&input_identity.sha256);
             chunk.byte_length = input_identity.byte_length;
             // The Lua 5.4 decoder reports only decoding errors. Fold in validation failures
@@ -2858,7 +2898,7 @@ fn count_available_facts_proto_tree(proto: &Prototype, selection: &ExportFactSel
 fn emit_export_proto_tree<W: io::Write>(
     proto: &Prototype,
     disasm: Option<&DisassembledPrototype>,
-    identities: &std::collections::BTreeMap<StableId, luad_analysis::PrototypeIdentityFact>,
+    identities: &BTreeMap<StableId, luad_analysis::PrototypeIdentityFact>,
     selection: &ExportFactSelection,
     emitter: &mut FactEmitter<'_, W>,
 ) -> io::Result<()> {
@@ -3026,6 +3066,8 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
     let mut skipped_count = 0;
     let mut failed_count = 0;
     let mut other_numbering: Option<(usize, String)> = None;
+    let mut inferred: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut lnum32_fit, mut lnum32_unfit) = (0_usize, 0_usize);
     let mut total_instructions = 0;
 
     writeln!(
@@ -3220,6 +3262,17 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
             .unwrap_or_default()
         )?;
 
+        if interp.selection_mode == SelectionMode::Inferred {
+            *inferred.entry(chunk.dialect.clone()).or_default() += 1;
+        }
+        if chunk.dialect.starts_with("lua5.1-lnum32") {
+            if failed_validation_exit(&chunk).is_some() {
+                lnum32_unfit += 1;
+            } else {
+                lnum32_fit += 1;
+            }
+        }
+
         let unavailable = fact_selection.unavailable_for(&chunk.dialect);
         if !unavailable.is_empty() {
             failed_count += 1;
@@ -3386,7 +3439,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     .iter()
                     .cloned()
                     .map(|fact| (fact.proto_id.clone(), fact))
-                    .collect::<std::collections::BTreeMap<_, _>>()
+                    .collect::<BTreeMap<_, _>>()
             })
             .unwrap_or_default();
         let xref_index = fact_selection
@@ -3582,6 +3635,19 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
     )?;
 
     eprintln!("{succeeded_count} exported, {skipped_count} skipped, {failed_count} failed");
+    for (profile, count) in inferred {
+        eprintln!(
+            "{}: {count} files read as '{profile}', the only known profile with their header that fits",
+            "note".cyan().bold()
+        );
+    }
+    if lnum32_fit > 0 && lnum32_unfit > lnum32_fit {
+        eprintln!(
+            "{}: only {lnum32_fit} of {} files with a Lua 5.1 LNUM32 header fit a known opcode numbering. If the others use an unknown numbering, those {lnum32_fit} may be misread",
+            "warning".yellow().bold(),
+            lnum32_fit + lnum32_unfit
+        );
+    }
     if let Some((count, action)) = other_numbering {
         eprintln!(
             "{}: {count} of the failed files are valid under another opcode numbering. {action}",

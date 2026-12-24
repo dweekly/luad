@@ -34,7 +34,7 @@ const LUA54_FIXTURES: [&str; 10] = [
 ];
 
 const PINNED_DISASM_SCHEMA_SHA256: &str =
-    "bdf6e7d74d14ddda6224bce2677cb1efd7ee5351dfa341d38e34a8164d22df48";
+    "8d8ff7488b06cc23278b69bff5ac7dd03042fed8825c8e18b94872816682dbf7";
 
 fn load_fixture(rel_path: &str) -> (Vec<u8>, Chunk, LuacDump) {
     let root = find_workspace_root();

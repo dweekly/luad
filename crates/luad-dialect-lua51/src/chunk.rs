@@ -123,8 +123,12 @@ pub fn decode_chunk_lua51_with_profile(
 
 /// Point to the TP-Link profile when a chunk that is invalid as LNUM32 is valid under it.
 ///
-/// The two share a header, so this is advice: the chunk keeps its LNUM32 reading and its
-/// failed verdict.
+/// This decoder was asked for LNUM32, so the chunk keeps that reading and its failed verdict.
+/// A caller that wasn't given a profile can decode again with the suggested one.
+///
+/// At most one profile can fit. Every function must end in RETURN, and the profiles that
+/// share this header give RETURN different numbers. A profile that reuses a RETURN number
+/// would need an ambiguous outcome here.
 fn suggest_renumbered_profile(chunk: &mut Chunk) {
     let candidate = Lua51Profile::Lnum32Tplink;
     let diagnostics = std::mem::take(&mut chunk.diagnostics);

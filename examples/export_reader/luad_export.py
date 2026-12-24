@@ -356,7 +356,7 @@ def _interpretation(value):
     )
     require(value["parse_mode"] in {"strict", "permissive"}, "unknown parse mode")
     require(
-        value["selection_mode"] in {"detected", "explicit"}, "unknown selection mode"
+        value["selection_mode"] in {"detected", "inferred", "explicit"}, "unknown selection mode"
     )
     require(
         isinstance(value.get("validated_layout"), str) and value["validated_layout"],

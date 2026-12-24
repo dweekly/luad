@@ -325,52 +325,173 @@ fn export_gives_the_same_facts_as_the_standard_control() {
     }
 }
 
-#[test]
-fn renumbered_chunk_is_never_read_under_the_profile_without_asking() {
-    let file = saved(&renumber(&fixture(FIXTURES[0]), archer_number));
-    let path = file.path().to_str().unwrap();
-    for args in [
-        &["inspect", path][..],
-        &["disasm", path],
-        &["callees", path],
-        &["callgraph", path],
-        &["origins", path],
-        &["xrefs", path],
-        &["query", path],
-        &["cfg", path],
-        &["callers", "--proto", "proto:0", path],
-        &["diff", path, path],
-        &["explain", path, "proto:0:pc:0"],
-        &["export", path],
-    ] {
-        let command = args[0];
-        let output = run(args);
-        assert_eq!(output.status.code(), Some(1), "{command}");
-        let message = stderr(&output);
-        assert_eq!(
-            message
-                .matches("Try --dialect lua5.1-lnum32-tplink")
-                .count(),
-            1,
-            "{command}: {message}"
-        );
+/// Every command that reads a chunk, with `path` as its input.
+fn reading_commands(path: &str) -> Vec<Vec<&str>> {
+    vec![
+        vec!["inspect", path],
+        vec!["disasm", path],
+        vec!["validate", path],
+        vec!["callees", path],
+        vec!["callgraph", path],
+        vec!["origins", path],
+        vec!["xrefs", path],
+        vec!["query", path],
+        vec!["cfg", path],
+        vec!["callers", "--proto", "proto:0", path],
+        vec!["diff", path, path],
+        vec!["explain", path, "proto:0:pc:0"],
+        vec!["export", path],
+    ]
+}
 
-        let output = run(&[args, &["--dialect", PROFILE]].concat());
-        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-        assert!(
-            !stderr(&output).contains("--dialect"),
-            "{}",
-            stderr(&output)
-        );
-    }
-    let output = run(&["validate", path, "--format", "json"]);
-    assert_eq!(output.status.code(), Some(1));
-    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(document.to_string().contains("L51-PROFILE-001"));
+fn with_dialect<'a>(args: &[&'a str], dialect: &'a str) -> Vec<&'a str> {
+    [args, &["--dialect", dialect]].concat()
 }
 
 #[test]
-fn hint_needs_a_chunk_that_is_valid_under_the_profile() {
+fn every_command_infers_the_only_profile_that_fits() {
+    let file = saved(&renumber(&fixture(FIXTURES[0]), archer_number));
+    for args in reading_commands(file.path().to_str().unwrap()) {
+        let inferred = run(&args);
+        let message = stderr(&inferred);
+        assert_eq!(inferred.status.code(), Some(0), "{args:?}: {message}");
+        assert!(
+            message.contains("read as 'lua5.1-lnum32-tplink'"),
+            "{args:?}: {message}"
+        );
+
+        let explicit = run(&with_dialect(&args, PROFILE));
+        assert_eq!(explicit.status.code(), Some(0), "{args:?}");
+        assert!(!stderr(&explicit).contains("read as"), "{args:?}");
+        if args[0] != "export" {
+            // `inspect` also says how the profile was chosen.
+            let facts = |output: &Output| {
+                let text = String::from_utf8(output.stdout.clone()).unwrap();
+                let lines = text
+                    .lines()
+                    .filter(|line| !line.starts_with("Selection Mode:"));
+                lines.map(str::to_string).collect::<Vec<_>>()
+            };
+            assert_eq!(facts(&inferred), facts(&explicit), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn output_records_how_the_profile_was_chosen() {
+    let standard = fixture(FIXTURES[0]);
+    let archer = saved(&renumber(&standard, archer_number));
+    let standard = saved(&standard);
+    let interpretation = |file: &NamedTempFile, extra: &[&str]| {
+        let path = file.path().to_str().unwrap();
+        let output = run(&[&["inspect", path, "--format", "json"], extra].concat());
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        document["interpretation"].clone()
+    };
+    let inferred = interpretation(&archer, &[]);
+    assert_eq!(inferred["profile"], PROFILE);
+    assert_eq!(inferred["selection_mode"], "inferred");
+    let evidence = inferred["detection_evidence"].as_str().unwrap();
+    assert!(
+        evidence.contains("'lua5.1-lnum32' has the same header but fails"),
+        "{evidence}"
+    );
+    assert_eq!(
+        interpretation(&archer, &["--dialect", PROFILE])["selection_mode"],
+        "explicit"
+    );
+    let detected = interpretation(&standard, &[]);
+    assert_eq!(detected["profile"], "lua5.1-lnum32");
+    assert_eq!(detected["selection_mode"], "detected");
+}
+
+#[test]
+fn an_explicit_dialect_is_never_replaced() {
+    let file = saved(&renumber(&fixture(FIXTURES[0]), archer_number));
+    for args in reading_commands(file.path().to_str().unwrap()) {
+        let output = run(&with_dialect(&args, "lua5.1-lnum32"));
+        let message = format!(
+            "{}{}",
+            stderr(&output),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            message.contains("Try --dialect lua5.1-lnum32-tplink"),
+            "{args:?}: {message}"
+        );
+    }
+}
+
+#[test]
+fn profiles_that_share_a_header_disagree_about_return() {
+    // Inference relies on this: a function can't end in RETURN under both numberings.
+    let standard = Opcode51::Return as u8;
+    assert_eq!(Lua51Profile::Lnum32.standard_opcode(standard), None);
+    assert_ne!(
+        Lua51Profile::Lnum32Tplink.standard_opcode(standard),
+        Some(standard)
+    );
+}
+
+#[test]
+fn damaged_chunk_is_not_inferred() {
+    let mut bytes = renumber(&fixture(FIXTURES[0]), archer_number);
+    let main = decode(&bytes, Lua51Profile::Lnum32Tplink).main_proto;
+    let last = main.instructions.last().unwrap().source.byte_offset;
+    bytes[last] = (bytes[last] & 0xc0) | archer_number(Opcode51::Close as u32) as u8;
+    let output = run(&[
+        "inspect",
+        saved(&bytes).path().to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["interpretation"]["profile"], "lua5.1-lnum32");
+    assert_eq!(document["interpretation"]["selection_mode"], "detected");
+}
+
+#[test]
+fn export_resolves_each_file_and_warns_when_few_fit() {
+    let standard = fixture(FIXTURES[0]);
+    let archer = saved(&renumber(&standard, archer_number));
+    let unknown = saved(&renumber(&standard, |opcode| (opcode + 7) % 38));
+    let standard = saved(&standard);
+    let path = |file: &NamedTempFile| file.path().to_str().unwrap().to_string();
+    let (archer, unknown, standard) = (path(&archer), path(&unknown), path(&standard));
+
+    let output = run(&["export", &archer, &standard, &unknown]);
+    let profiles: Vec<_> = String::from_utf8(output.stdout.clone())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["record_type"] == "file_start")
+        .map(|row| {
+            row["interpretation"]["profile"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(profiles, [PROFILE, "lua5.1-lnum32", "lua5.1-lnum32"]);
+    let message = stderr(&output);
+    assert!(
+        message.contains("2 exported, 0 skipped, 1 failed"),
+        "{message}"
+    );
+    assert!(
+        message.contains("1 files read as 'lua5.1-lnum32-tplink'"),
+        "{message}"
+    );
+    assert!(!message.contains("may be misread"), "{message}");
+
+    let message = stderr(&run(&["export", &archer, &unknown, &unknown]));
+    assert!(message.contains("only 1 of 3 files"), "{message}");
+}
+
+#[test]
+fn a_numbering_that_fits_no_profile_still_fails() {
     let standard = fixture(FIXTURES[0]);
     let rotated = saved(&renumber(&standard, |opcode| (opcode + 7) % 38));
     let output = run(&["inspect", rotated.path().to_str().unwrap()]);

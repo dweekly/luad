@@ -187,7 +187,7 @@ What the current code reads:
 
 | Dialect | Opcodes | Tier | State |
 |---|---:|---|---|
-| `lua5.1` | 38 | Experimental | Best tested. Reads the LNUM32 firmware profile and stock layouts, and [TP-Link Archer files](docs/TPLINK-ARCHER-PROFILE.md) with `--dialect lua5.1-lnum32-tplink`. |
+| `lua5.1` | 38 | Experimental | Best tested. Reads the LNUM32 firmware profile and stock layouts, and [TP-Link Archer files](docs/TPLINK-ARCHER-PROFILE.md). |
 | `lua5.2` | 40 | Experimental | File structure through inspect and export, plus an unchecked text listing. No structured disassembly, effects, explain or analysis. |
 | `lua5.3` | 47 | Experimental | File structure through inspect and export, plus an unchecked text listing. No EdgeTX profile, structured disassembly, effects or explain. |
 | `lua5.4` | 83 | Experimental | Reads well. Disassembly is checked against official Lua 5.4.8. |
