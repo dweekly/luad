@@ -391,13 +391,18 @@ fn error_diagnostic_count(diagnostics: &[Diagnostic]) -> usize {
         .count()
 }
 
-/// How many errors validation found, worded as a minimum if it stopped at its limit.
+/// Most diagnostics a chunk keeps. A full list may have dropped some.
+const DIAGNOSTIC_LIMIT: usize = 10_000;
+
+/// How many errors validation found, worded as a minimum if the list is full or was cut.
 fn error_count_text(diagnostics: &[Diagnostic]) -> String {
     let errors = diagnostics
         .iter()
         .filter(|d| d.severity == Severity::Error && d.code != "CORE-LIMIT-003")
         .count();
-    if diagnostics.iter().any(|d| d.code == "CORE-LIMIT-003") {
+    if diagnostics.len() >= DIAGNOSTIC_LIMIT
+        || diagnostics.iter().any(|d| d.code == "CORE-LIMIT-003")
+    {
         format!("at least {errors}")
     } else {
         errors.to_string()

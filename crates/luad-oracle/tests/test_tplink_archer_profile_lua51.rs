@@ -623,6 +623,14 @@ fn hint_stays_within_the_diagnostic_limit() {
     let chunk = decode(&bytes, Lua51Profile::Lnum32);
     assert_eq!(chunk.diagnostics.len(), 10_000);
     assert_eq!(chunk.diagnostics[0].code, "L51-PROFILE-001");
+    // The hint took one error's place, so the count must read as a minimum.
+    let file = saved(&bytes);
+    let output = run(&["inspect", file.path().to_str().unwrap(), "-f", "json"]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("fails validation with at least 9999 errors"),
+        "{text}"
+    );
 }
 
 #[test]
