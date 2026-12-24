@@ -20,7 +20,7 @@ use crate::key_loads::KeyLoads;
 use crate::later_writes::LaterWrites;
 use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
 use crate::ControlFlowGraph;
-use table_literals::BlockTables;
+use table_literals::{BlockTables, StoredField};
 
 const MAX_EXPRESSION_DEPTH: usize = 24;
 const MAX_EXPRESSION_NODES: usize = 512;
@@ -2051,12 +2051,19 @@ fn collect_calls(
                     budget,
                 ));
             }
-            let stored = match (instruction.mnemonic.as_str(), instruction.operands.get(2)) {
-                ("SETTABLE", Some(TypedOperand::Register { index })) => {
-                    Some(get_register(&state, *index))
+            let stored = (instruction.mnemonic == "SETTABLE").then(|| {
+                let held = |position| match instruction.operands.get(position) {
+                    Some(TypedOperand::Register { index }) => Some(get_register(&state, *index)),
+                    _ => None,
+                };
+                StoredField {
+                    key: held(1).and_then(|key| match origin_from_flow(key).kind {
+                        OriginExpressionKind::Literal { value, .. } => Some(value),
+                        _ => None,
+                    }),
+                    value: held(2),
                 }
-                _ => None,
-            };
+            });
             tables.pass(instruction, stored);
             transfer(
                 instruction,

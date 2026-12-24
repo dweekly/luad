@@ -4,6 +4,9 @@
 //! `GETTABLE` and `SELF` can't name a later one.
 
 use luad_analysis::callees::{CalleeResolution, CalleeUnresolvedReason, SymbolicPathBasis};
+use luad_analysis::origins::{
+    CallArgumentWindow, OriginExpression, OriginExpressionKind, OriginLiteral,
+};
 use luad_core::model::ConstantValue;
 
 fn main_calls(source: &str) -> Vec<CalleeResolution> {
@@ -135,4 +138,56 @@ fn a_long_name_is_not_copied_for_each_lookup() {
         &keys[0].raw_bytes,
         &keys[1].raw_bytes
     ));
+}
+
+fn first_argument_of_last_call(source: &str) -> OriginExpression {
+    let chunk = luad_oracle::compile_and_parse_lua51(source, true).expect("official compile");
+    let analysis = luad_analysis::analyze_chunk_origins(&chunk);
+    let call = analysis.prototypes[0].calls.last().expect("a call");
+    match &call.argument_window {
+        CallArgumentWindow::Fixed { arguments } => arguments[0].origin.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `SETTABLE` can't name a late constant either, so the field's name sits in a register too.
+#[test]
+fn a_function_with_many_constants_describes_its_table_arguments() {
+    let shape = |source: &str| match first_argument_of_last_call(source).kind {
+        OriginExpressionKind::TableLiteral { fields, incomplete } => {
+            let fields = fields.into_iter().map(|field| {
+                let OriginLiteral::String { value: key } = field.key else {
+                    panic!("{:?}", field.key)
+                };
+                let value = match field.value.kind {
+                    OriginExpressionKind::Literal { value, .. } => format!("{value:?}"),
+                    OriginExpressionKind::Global { name, .. } => name.display.to_string(),
+                    other => panic!("{other:?}"),
+                };
+                (key.display, value)
+            });
+            (fields.collect::<Vec<_>>(), incomplete)
+        }
+        other => panic!("{source}: {other:?}"),
+    };
+    let call = "f{name = 'eth0', up = true, on = g}";
+    let (many, incomplete) = shape(&(many_constants() + call));
+    assert_eq!((many.clone(), incomplete), shape(call));
+    assert_eq!((many.len(), incomplete), (3, false));
+}
+
+#[test]
+fn a_field_name_that_can_vary_leaves_the_table_unknown() {
+    let source = many_constants() + "f{name = 'eth0', [x] = 'eth1'}";
+    let kind = first_argument_of_last_call(&source).kind;
+    assert!(
+        !matches!(
+            kind,
+            OriginExpressionKind::TableLiteral {
+                incomplete: false,
+                ..
+            }
+        ),
+        "{kind:?}"
+    );
 }

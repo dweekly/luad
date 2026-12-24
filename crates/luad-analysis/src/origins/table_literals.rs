@@ -18,6 +18,14 @@ use crate::later_writes::IndexSet;
 const MAX_TABLE_SCAN_STEPS: usize = 64;
 const MAX_TABLE_FIELDS: usize = 64;
 
+/// What a `SETTABLE` takes from registers. Constants are in the instruction itself.
+#[derive(Default)]
+pub(super) struct StoredField {
+    /// The key, if it is known to be one literal.
+    pub(super) key: Option<OriginLiteral>,
+    pub(super) value: Option<FlowValue>,
+}
+
 /// The tables that one block created, followed from instruction to instruction.
 pub(super) struct BlockTables<'a> {
     pcs: &'a [usize],
@@ -27,8 +35,8 @@ pub(super) struct BlockTables<'a> {
     position: usize,
     /// For each register that holds a table of this block, the position of its `NEWTABLE`.
     created_at: BTreeMap<u8, usize>,
-    /// What each `SETTABLE` so far stored from a register.
-    stored_values: BTreeMap<usize, FlowValue>,
+    /// What each `SETTABLE` so far took from registers.
+    stored: BTreeMap<usize, StoredField>,
     /// The tables asked for so far, by the position of their `NEWTABLE`. Each goes on from
     /// where the last question about it stopped.
     scans: BTreeMap<usize, TableScan>,
@@ -46,15 +54,15 @@ impl<'a> BlockTables<'a> {
             closure_writes,
             position: 0,
             created_at: BTreeMap::new(),
-            stored_values: BTreeMap::new(),
+            stored: BTreeMap::new(),
             scans: BTreeMap::new(),
         }
     }
 
-    /// Go past the current instruction, which stores `stored` if it is a `SETTABLE` of a register.
-    pub(super) fn pass(&mut self, inst: &SemanticInstruction, stored: Option<FlowValue>) {
-        if let Some(value) = stored {
-            self.stored_values.insert(inst.pc, value);
+    /// Go past the current instruction, which stores `stored` if it is a `SETTABLE`.
+    pub(super) fn pass(&mut self, inst: &SemanticInstruction, stored: Option<StoredField>) {
+        if let Some(stored) = stored {
+            self.stored.insert(inst.pc, stored);
         }
         let destination = register_operand(inst, 0);
         let table = match inst.mnemonic.as_str() {
@@ -117,12 +125,7 @@ impl<'a> BlockTables<'a> {
                 .and_then(|&pc| self.instructions.get(pc))
             {
                 if !scan.lost {
-                    scan.pass(
-                        inst,
-                        self.instructions,
-                        &self.stored_values,
-                        self.closure_writes,
-                    );
+                    scan.pass(inst, self.instructions, &self.stored, self.closure_writes);
                 }
             }
             scan.next += 1;
@@ -186,7 +189,7 @@ impl TableScan {
         &mut self,
         inst: &SemanticInstruction,
         instructions: &[SemanticInstruction],
-        stored_values: &BTreeMap<usize, FlowValue>,
+        stored: &BTreeMap<usize, StoredField>,
         closure_writes: &ClosureWrites,
     ) {
         let pc = inst.pc;
@@ -242,12 +245,25 @@ impl TableScan {
             if let Some(dest) = register_operand(inst, 0) {
                 if self.aliases.contains(dest) {
                     self.seen_settable = true;
-                    match inst.operands.get(1) {
+                    let from_registers = stored.get(&pc);
+                    let key = match inst.operands.get(1) {
                         Some(TypedOperand::Constant { index, value }) => {
-                            let key_id =
-                                Some(StableId::constant(proto_from_instruction(&inst.id), *index));
-                            if let Some(key) = origin_literal(value) {
-                                let stored = match stored_values.get(&pc) {
+                            let proto = proto_from_instruction(&inst.id);
+                            Some((
+                                origin_literal(value),
+                                Some(StableId::constant(proto, *index)),
+                            ))
+                        }
+                        // The compiler loads a key into a register when the function has more
+                        // constants than an instruction can name.
+                        _ => from_registers
+                            .and_then(|field| field.key.clone())
+                            .map(|key| (Some(key), None)),
+                    };
+                    match key {
+                        Some((key, key_id)) => {
+                            if let Some(key) = key {
+                                let stored = match from_registers.and_then(|f| f.value.as_ref()) {
                                     Some(value) => Some(origin_from_flow(value.clone())),
                                     None => expression_operand(inst, 2, &[]),
                                 };
