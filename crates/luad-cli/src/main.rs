@@ -243,7 +243,6 @@ fn is_resource_limit_code(code: &str) -> bool {
             | "L51-CODE-001"
             | "L51-CONST-001"
             | "L51-PROTO-001"
-            | "L51-UPVAL-001"
             | "L51-STR-001"
             | "L52-CODE-001"
             | "L52-CONST-001"
@@ -349,6 +348,63 @@ fn parse_chunk_with_reporting(
         .map_err(|(code, _)| code)
 }
 
+/// Length of a leading script line (`#!/usr/bin/env lua`) that precedes a Lua signature.
+///
+/// The stock loader (`luaL_loadfilex`) skips a first line starting with `#`. Returns 0 when
+/// there is no such line or when something other than a compiled chunk follows it.
+fn script_line_length(bytes: &[u8]) -> usize {
+    if bytes.first() != Some(&b'#') {
+        return 0;
+    }
+    match bytes.iter().position(|&b| b == b'\n') {
+        Some(end) if bytes[end + 1..].starts_with(b"\x1bLua") => end + 1,
+        _ => 0,
+    }
+}
+
+/// Whether unreadable input looks like Lua source text rather than a compiled chunk.
+fn looks_like_lua_source(bytes: &[u8]) -> bool {
+    let bytes = &bytes[script_line_length(bytes)..];
+    !bytes.starts_with(b"\x1bLua")
+        && (bytes.starts_with(b"--") || bytes.iter().take(256).all(u8::is_ascii))
+}
+
+/// Exit code for a decoded chunk that did not pass validation, or `None` if it did.
+fn failed_validation_exit(chunk: &Chunk) -> Option<ExitCode> {
+    let limit_reached = chunk
+        .diagnostics
+        .iter()
+        .any(|d| classify_diagnostic(d) == ExitCode::LimitExceeded);
+    match chunk.verdict {
+        Verdict::Incomplete => Some(ExitCode::LimitExceeded),
+        Verdict::Invalid if limit_reached => Some(ExitCode::LimitExceeded),
+        Verdict::Invalid => Some(ExitCode::InvalidInput),
+        _ => None,
+    }
+}
+
+fn error_diagnostic_count(diagnostics: &[Diagnostic]) -> usize {
+    diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .count()
+}
+
+/// Exit status for a command that has printed its result, reporting a chunk that failed
+/// validation on stderr so that the printed decoding is not mistaken for a good one.
+fn finish_with_validity(file_path: &str, chunk: &Chunk) -> ExitCode {
+    let Some(code) = failed_validation_exit(chunk) else {
+        return ExitCode::Success;
+    };
+    eprintln!(
+        "{}: {file_path}: chunk failed validation as '{}' ({} errors); the output may be wrong. Run 'luad validate' for details",
+        "error".red().bold(),
+        chunk.dialect,
+        error_diagnostic_count(&chunk.diagnostics)
+    );
+    code
+}
+
 fn parse_chunk_detailed(
     file_path: &str,
     bytes: &[u8],
@@ -375,12 +431,13 @@ fn parse_chunk_detailed(
         return Err((ExitCode::LimitExceeded, None));
     }
 
-    let sha256 = hex::encode(Sha256::digest(bytes));
     let input_identity = InputIdentity {
         path: file_path.to_string(),
-        sha256,
+        sha256: hex::encode(Sha256::digest(bytes)),
         byte_length: bytes.len(),
     };
+    let script_line = script_line_length(bytes);
+    let bytes = &bytes[script_line..];
 
     let analysis_config = AnalysisConfiguration {
         mode,
@@ -453,11 +510,27 @@ fn parse_chunk_detailed(
         return Err((ExitCode::UnsupportedFormat, None));
     };
 
-    let mut reader = SafeReader::with_options(bytes, 0, limits, mode);
+    let mut reader = SafeReader::with_options(bytes, script_line, limits, mode);
     match selected_dialect.decode_chunk(&mut reader) {
         Ok(mut chunk) => {
+            chunk.sha256.clone_from(&input_identity.sha256);
+            chunk.byte_length = input_identity.byte_length;
+            // The Lua 5.4 decoder reports only decoding errors. Fold in validation failures
+            // so that every profile's verdict covers its instructions.
+            if chunk.dialect == "lua5.4" {
+                let (verdict, diagnostics) = luad_dialect_lua54::validate_chunk_lua54(&chunk);
+                if matches!(verdict, Verdict::Invalid | Verdict::Incomplete) {
+                    chunk.verdict = verdict;
+                    chunk.diagnostics = diagnostics;
+                }
+            }
             if let Some(interp) = &mut chunk.interpretation {
                 interp.selection_mode = selection_mode;
+                if script_line > 0 {
+                    interp.detection_evidence.push_str(&format!(
+                        "; skipped a {script_line}-byte leading script line"
+                    ));
+                }
             }
             let interpretation =
                 chunk
@@ -647,7 +720,7 @@ fn handle_inspect(args: InspectArgs, writer: &mut impl io::Write) -> io::Result<
         }
     }
 
-    Ok(ExitCode::Success)
+    Ok(finish_with_validity(&args.file, &chunk))
 }
 
 fn is_lua51_profile(dialect: &str) -> bool {
@@ -723,6 +796,18 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
     };
 
     if args.format == OutputFormat::Text
+        && failed_validation_exit(&chunk).is_some()
+        && (has_structured_disassembly(&chunk.dialect) || !args.effects)
+    {
+        writeln!(
+            writer,
+            "; WARNING: this chunk failed validation as '{}' ({} errors), so this listing may be wrong. Run 'luad validate' for details.",
+            chunk.dialect,
+            error_diagnostic_count(&chunk.diagnostics)
+        )?;
+    }
+
+    if args.format == OutputFormat::Text
         && !args.effects
         && has_unverified_text_disassembly(&chunk.dialect)
     {
@@ -735,12 +820,25 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
             false,
             writer,
         )?;
-        return Ok(ExitCode::Success);
+        return Ok(finish_with_validity(&args.file, &chunk));
     }
 
     let Some(disasm_proto) = get_disasm_proto(&chunk.dialect, target_proto) else {
         return Ok(report_unavailable_disassembly(&chunk));
     };
+
+    let mut diagnostics = disasm_proto.diagnostics.clone();
+    if failed_validation_exit(&chunk).is_some() {
+        let present: std::collections::HashSet<&Diagnostic> =
+            disasm_proto.diagnostics.iter().collect();
+        diagnostics.extend(
+            chunk
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| !present.contains(diagnostic))
+                .cloned(),
+        );
+    }
 
     match args.format {
         OutputFormat::Text => {
@@ -754,13 +852,7 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
             )?;
         }
         OutputFormat::Json => {
-            let doc = wrap_document(
-                identity,
-                interp,
-                config,
-                disasm_proto.clone(),
-                disasm_proto.diagnostics.clone(),
-            );
+            let doc = wrap_document(identity, interp, config, disasm_proto.clone(), diagnostics);
             render::print_json(&doc, writer)?;
         }
         OutputFormat::Jsonl => {
@@ -793,7 +885,7 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
             let summary = JsonlSummaryRecord {
                 record_type: "summary".to_string(),
                 total_records: disasm_proto.instructions.len(),
-                diagnostic_count: disasm_proto.diagnostics.len(),
+                diagnostic_count: diagnostics.len(),
                 is_truncated: false,
             };
             writeln!(
@@ -811,7 +903,17 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
         }
     }
 
-    Ok(ExitCode::Success)
+    let errors = error_diagnostic_count(&disasm_proto.diagnostics);
+    if failed_validation_exit(&chunk).is_none() && errors > 0 {
+        eprintln!(
+            "{}: {}: disassembly as '{}' found {errors} errors; the output may be wrong",
+            "error".red().bold(),
+            args.file,
+            chunk.dialect
+        );
+        return Ok(ExitCode::InvalidInput);
+    }
+    Ok(finish_with_validity(&args.file, &chunk))
 }
 
 fn find_proto_by_stable_id<'a>(
@@ -842,6 +944,11 @@ fn handle_validate(args: ValidateArgs, writer: &mut impl io::Write) -> io::Resul
         };
 
     let (verdict, diagnostics) = match chunk.dialect.as_str() {
+        // Parsing already validated this chunk. Repeating it would count each diagnostic
+        // twice against the diagnostic limit.
+        _ if matches!(chunk.verdict, Verdict::Invalid | Verdict::Incomplete) => {
+            (chunk.verdict, chunk.diagnostics.clone())
+        }
         "lua5.5" => luad_dialect_lua55::validate_chunk_lua55(&chunk),
         "lua5.4" => luad_dialect_lua54::validate_chunk_lua54(&chunk),
         "lua5.3" => luad_dialect_lua53::validate_chunk_lua53(&chunk),
@@ -1204,7 +1311,7 @@ fn handle_explain(args: ExplainArgs, writer: &mut impl io::Write) -> io::Result<
         }
     }
 
-    Ok(ExitCode::Success)
+    Ok(finish_with_validity(&args.file, &chunk))
 }
 
 fn handle_analysis_validation_failure(
@@ -2044,12 +2151,7 @@ fn handle_batch_query(
                     "{}",
                     serde_json::to_string(&start_rec).unwrap_or_default()
                 )?;
-                let is_source = !bytes.starts_with(b"\x1bLua")
-                    && (bytes.starts_with(b"--")
-                        || bytes
-                            .iter()
-                            .take(256)
-                            .all(|&b| b.is_ascii() || b.is_ascii_whitespace()));
+                let is_source = looks_like_lua_source(&bytes);
                 let (diag, msg) = if is_source {
                     let msg = format!("Plain Lua source text is unsupported for bytecode query; compile with luac first: '{path_str}'");
                     let diag = Diagnostic::error(
@@ -2513,6 +2615,19 @@ impl ExportFactSelection {
             .copied()
             .filter(|family| !export_family_available(dialect, *family))
             .collect()
+    }
+
+    /// Whether any selected family interprets instruction words. The remaining families
+    /// copy length-delimited fields, so a wrong opcode reading cannot affect them.
+    ///
+    /// Lua 5.1 stores no capture descriptors. Its upvalue facts come from the MOVE and
+    /// GETUPVAL words after each CLOSURE, so there they count as interpreted.
+    fn interprets_instructions(&self, dialect: &str) -> bool {
+        self.families.iter().any(|family| match family {
+            ExportFactFamily::Prototype | ExportFactFamily::Constant => false,
+            ExportFactFamily::Upvalue => is_lua51_profile(dialect),
+            _ => true,
+        })
     }
 
     fn includes(&self, family: ExportFactFamily) -> bool {
@@ -2990,12 +3105,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     "{}",
                     serde_json::to_string(&start_rec).unwrap_or_default()
                 )?;
-                let is_source = !bytes.starts_with(b"\x1bLua")
-                    && (bytes.starts_with(b"--")
-                        || bytes
-                            .iter()
-                            .take(256)
-                            .all(|&b| b.is_ascii() || b.is_ascii_whitespace()));
+                let is_source = looks_like_lua_source(&bytes);
                 let (diag, msg) = if is_source {
                     let msg = format!("Plain Lua source text is unsupported for bytecode export; compile with luac first: '{path_str}'");
                     let diag = Diagnostic::error(
@@ -3136,6 +3246,60 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     error: Some(message.clone()),
                     instruction_count: 0,
                     diagnostic_count: chunk.diagnostics.len() + 1,
+                    is_truncated: false,
+                    emitted_fact_count: 0,
+                    available_fact_count: 0,
+                })
+                .unwrap_or_default()
+            )?;
+            eprintln!("error: {}: {message}", identity.path);
+            continue;
+        }
+        if failed_validation_exit(&chunk).is_some()
+            && (link_convention.is_some() || fact_selection.interprets_instructions(&chunk.dialect))
+        {
+            failed_count += 1;
+            let message = format!(
+                "Chunk failed validation as '{}' ({} errors), so instruction-derived facts were not exported; run validate for details or export --facts {}{}",
+                chunk.dialect,
+                error_diagnostic_count(&chunk.diagnostics),
+                if is_lua51_profile(&chunk.dialect) {
+                    "prototype,constant"
+                } else {
+                    "prototype,constant,upvalue"
+                },
+                if link_convention.is_some() {
+                    " without --link-convention"
+                } else {
+                    ""
+                }
+            );
+            let context = JsonlRecordContext::successful(identity.clone(), interp);
+            for item in &chunk.diagnostics {
+                if classify_diagnostic(item) == ExitCode::LimitExceeded {
+                    any_limit_exceeded = true;
+                }
+                writeln!(
+                    writer,
+                    "{}",
+                    serde_json::to_string(&JsonlDataRecord {
+                        record_type: "diagnostic".to_string(),
+                        context: context.clone(),
+                        data: item,
+                    })
+                    .unwrap_or_default()
+                )?;
+            }
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string(&FileEndRecord {
+                    record_type: "file_end".to_string(),
+                    path: identity.path.clone(),
+                    status: "failed".to_string(),
+                    error: Some(message.clone()),
+                    instruction_count: 0,
+                    diagnostic_count: chunk.diagnostics.len(),
                     is_truncated: false,
                     emitted_fact_count: 0,
                     available_fact_count: 0,

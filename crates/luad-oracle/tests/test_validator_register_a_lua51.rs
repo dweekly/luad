@@ -719,10 +719,13 @@ fn test_public_disasm_types_register_a_against_the_authority_table() {
         "--format",
         "json",
     ]);
+    // The probes form an invalid chunk, so the document comes with exit 1 and one notice.
+    let notice = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{notice}");
+    assert_eq!(notice.lines().count(), 1, "{notice}");
     assert!(
-        output.stderr.is_empty(),
-        "machine stderr must be empty: {}",
-        String::from_utf8_lossy(&output.stderr)
+        notice.contains("chunk failed validation as 'lua5.1'"),
+        "{notice}"
     );
     let document: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
         panic!(
@@ -821,7 +824,10 @@ fn test_public_disasm_types_register_a_against_the_authority_table() {
         "--format",
         "json",
     ]);
-    assert!(descriptor_output.stderr.is_empty());
+    // The descriptor chunk is deliberately invalid, so it also reports the failure.
+    assert_eq!(descriptor_output.status.code(), Some(1));
+    let notice = String::from_utf8_lossy(&descriptor_output.stderr);
+    assert_eq!(notice.lines().count(), 1, "{notice}");
     let descriptor_document: Value =
         serde_json::from_slice(&descriptor_output.stdout).expect("descriptor disassembly JSON");
     assert_matches_published_schema("disasm", &descriptor_document);

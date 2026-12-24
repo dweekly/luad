@@ -155,8 +155,9 @@ fn zero_constant_chunk(word: u32, maxstacksize: u8) -> Vec<u8> {
     bytes.push(0);
     bytes.push(0);
     bytes.push(maxstacksize);
-    bytes.extend_from_slice(&1_u32.to_le_bytes());
+    bytes.extend_from_slice(&2_u32.to_le_bytes());
     bytes.extend_from_slice(&word.to_le_bytes());
+    bytes.extend_from_slice(&iabc(30, 0, 1, 0).to_le_bytes()); // RETURN R(0) 1
     bytes.extend_from_slice(&0_u32.to_le_bytes());
     bytes.extend_from_slice(&0_u32.to_le_bytes());
     bytes.extend_from_slice(&0_u32.to_le_bytes());

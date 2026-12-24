@@ -276,11 +276,22 @@ fn run_bytes(command: &str, bytes: &[u8], selection: Selection, mode: Mode) -> R
 /// Runs a public machine boundary over an in-memory chunk and returns its stdout.
 fn json_stdout(command: &str, bytes: &[u8]) -> Vec<u8> {
     let run = run_bytes(command, bytes, Selection::Explicit, Mode::Permissive);
-    assert!(
-        run.stderr.is_empty(),
-        "machine stderr must be empty ({command}): {}",
-        run.stderr
-    );
+    // An invalid chunk still prints its document, with one explanatory line on stderr.
+    if run.status == Some(0) || command != "disasm" {
+        assert!(
+            run.stderr.is_empty(),
+            "machine stderr must be empty ({command}): {}",
+            run.stderr
+        );
+    } else {
+        assert_eq!(run.status, Some(1), "{}", run.stderr);
+        assert_eq!(run.stderr.lines().count(), 1, "{}", run.stderr);
+        assert!(
+            run.stderr.contains("chunk failed validation as 'lua5.1'"),
+            "{}",
+            run.stderr
+        );
+    }
     run.stdout
 }
 
