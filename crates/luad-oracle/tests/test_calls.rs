@@ -44,6 +44,8 @@ fn arguments_are_described_in_lua_terms() {
         ("sink(1, ...)", "sink(1.0, ...)"),
         ("sink({x, 'b', f(1)})", r#"sink({x, "b", f(1.0)})"#),
         ("sink({f(1), g(2), ...})", "sink({f(1.0), g(2.0), ...})"),
+        ("sink({}, {'a'})", r#"sink({}, {"a"})"#),
+        ("sink({{'a'}, {'b'}})", r#"sink({{"a"}, {"b"}})"#),
         ("sink({cmd = x})", "sink({cmd = x})"),
         (
             "local s = require 'os'.execute sink(s)",
