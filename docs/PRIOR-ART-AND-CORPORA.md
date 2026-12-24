@@ -81,23 +81,40 @@ were not tried. [unluac](https://sourceforge.net/projects/unluac/)
 The same check on files as routers ship them: 757 Lua files from four TP-Link Archer images
 and 54 from two Netgear Orbi images. The files stay private.
 
-| unluac 1.3.0 (Java) | Archer | Orbi |
+| Files | unluac 1.3.0 (Java) | unluac-rs 2.0.0 |
 |---|---:|---:|
-| Produced source from the file as shipped | 0 of 757 | 0 of 54 |
-| Produced source after `luad convert` | 757 | 54 |
-| That source compiles as Lua 5.1 | 324 | 40 |
+| Source from the file as shipped | 0 of 811 | 2 of 811 |
+| Source after `luad convert` | 811 | 811 |
+| That source compiles as Lua 5.1 | 364 | 811 |
+| Compiled, it does the same operations on the same values | 238 | 590 |
 
-**The decompiled source can be wrong, so check what matters against the bytecode.** Every one
-of these files is stripped. Where the source compiled, we compared its operations with the
-original's: 109 of the 324 Archer files and 16 of the 40 Orbi files could not be shown to be
-the same, and six of the eight we read did something different. `convert` isn't the cause.
-`print("q: " .. (env.getenv("Q") or ""))`, compiled with ordinary `luac5.1 -s`, comes back as
-`print("q: " .. "")`. With variable names kept, 12 of the 13 LuCI files above came back as
-source that compiles to the same instructions.
+The last row comes from our own checker, which ignores register numbers and copies. A file it
+doesn't count isn't always wrong. For unluac-rs, the eleven such files we read were harmless
+differences, such as a changed order of lookups. For the Java tool, six of the eight we read
+did something different.
 
-Other tools aim at TP-Link's files too. We haven't compared them with luad:
-[tp-link-lua-decompile](https://github.com/boyatoid/tp-link-lua-decompile) says it converts
-them for unluac, and Rizin's disassembler has a `tp-link-5.1` option.
+**Check what matters against the bytecode.** Every one of these files is stripped, and both
+tools make mistakes on stripped files that ordinary `luac5.1 -s` writes:
+
+- unluac 1.3.0 turns `print("q: " .. (env.getenv("Q") or ""))` into `print("q: " .. "")`.
+- unluac-rs 2.0.0 leaves out functions that nothing uses, even one that calls `os.execute`,
+  and doesn't say so. `unluac-cli --list-protos` does list them. Its source has fewer
+  functions than the original in 104 of the 811 files. The checker above still counts such a
+  file as the same.
+
+With variable names kept, the Java tool's source for 12 of the 13 LuCI files above compiles to
+the same instructions.
+
+Other tools aim at TP-Link's files too:
+
+- [tp-link-lua-decompile](https://github.com/boyatoid/tp-link-lua-decompile) converts them for
+  unluac, as `luad convert` does. We ran version `091c800` with the opcode order it includes.
+  Both tools converted all 757 Archer files, and with `--size-t 4` luad's copies are the same
+  byte for byte. It left the 54 Orbi files unconverted, because each has an extra first line.
+  It takes a whole folder at once. It can also work out an opcode order it hasn't seen, by
+  comparing a library in the firmware with its public source, and luad can't. luad works out
+  the format of each file itself, and by default its copies load in an ordinary 64-bit Lua.
+- Rizin's disassembler has a `tp-link-5.1` option.
 
 People already do this conversion by hand. Published accounts, read on 2026-12-24 and not
 reproduced here:
