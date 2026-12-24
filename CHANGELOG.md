@@ -8,8 +8,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - Commands no longer report success for a file they could not read correctly. Some vendor
   firmware renumbers Lua opcodes behind an ordinary header. On 757 such files from four
   public TP-Link Archer images, 0.4.2 `disasm` and `inspect` exited 0 with wrong
-  instructions, and `export` marked every file `succeeded`. Earlier releases do the same.
-  For a chunk that fails validation:
+  instructions, and `export` marked every file `succeeded`, though it exited 5 on 751 of
+  them. Releases back to 0.1.0 misread such files too. For a chunk that fails validation:
   - `inspect`, `disasm` and `explain` still print their output, but exit 1 and say why on
     stderr. Text disassembly starts with a warning, and JSON disassembly includes the
     validation errors.
