@@ -592,6 +592,9 @@ closure construction. Dynamic keys, conflicts, open register windows, overwritte
 values, unreachable calls, ambiguity, and analysis bounds are reported rather than
 omitted.
 
+A call of what another call returned, such as `get_logger()("ready")`, is unresolved with the
+reason `call-result`.
+
 JSON uses the `callees` schema. JSONL emits self-identifying `callee` facts followed by
 a summary. Text is a human rendering of the same typed facts.
 

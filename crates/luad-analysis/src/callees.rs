@@ -765,7 +765,6 @@ fn transfer(
     }
 
     let before = state.clone();
-    invalidate_writes(inst, state, frame_size);
     if let Some(start) = crate::call_frame::invalidation_start(inst) {
         invalidate_from(
             state,
@@ -783,6 +782,7 @@ fn transfer(
             set_register(state, register, FlowValue::Unknown(reason));
         }
     }
+    invalidate_writes(inst, state, frame_size);
 
     match inst.mnemonic.as_str() {
         "LOADK" => {
@@ -1059,20 +1059,19 @@ fn invalidate_writes(inst: &SemanticInstruction, state: &mut RegisterState, fram
         );
         return;
     }
+    let reason = if inst.mnemonic == "CALL" {
+        CalleeUnresolvedReason::CallResult
+    } else {
+        CalleeUnresolvedReason::Overwritten
+    };
     for write in &inst.writes {
         match write {
-            EffectTarget::Register { index } => set_register(
-                state,
-                *index,
-                FlowValue::Unknown(CalleeUnresolvedReason::Overwritten),
-            ),
+            EffectTarget::Register { index } => {
+                set_register(state, *index, FlowValue::Unknown(reason))
+            }
             EffectTarget::RegisterRange { start, end } => {
                 for index in *start..=*end {
-                    set_register(
-                        state,
-                        index,
-                        FlowValue::Unknown(CalleeUnresolvedReason::Overwritten),
-                    );
+                    set_register(state, index, FlowValue::Unknown(reason));
                 }
             }
             EffectTarget::RegisterRangeToTop { start } => {
