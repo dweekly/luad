@@ -1882,18 +1882,27 @@ impl NestedTables {
     }
 }
 
+/// The block being walked, with what describing a table built in it needs to know.
+struct BlockSoFar<'a> {
+    block: &'a crate::BasicBlock,
+    /// What each earlier `SETTABLE` of the block stored from a register.
+    stored_values: BTreeMap<usize, FlowValue>,
+    captured_from: &'a BTreeMap<u8, usize>,
+}
+
 /// Describe the table in `arg_register` at `call_pc` by the fields its block stored in it.
-///
-/// `stored_values` holds what each earlier `SETTABLE` of the block stored from a register.
 fn reconstruct_table_literal(
-    block: &crate::BasicBlock,
+    walked: &BlockSoFar<'_>,
     instructions: &[SemanticInstruction],
     call_pc: usize,
     arg_register: u8,
-    stored_values: &BTreeMap<usize, FlowValue>,
-    captured_from: &BTreeMap<u8, usize>,
     budget: &ArgumentBudget,
 ) -> Option<OriginExpression> {
+    let BlockSoFar {
+        block,
+        stored_values,
+        captured_from,
+    } = walked;
     let limit = || {
         Some(unknown(
             OriginUnknownReason::AnalysisLimit,
@@ -2339,7 +2348,11 @@ fn collect_calls(
         .collect();
     for block in cfg.blocks.iter().filter(|block| block.is_reachable) {
         let mut state = in_states[block.index].clone();
-        let mut stored_values = BTreeMap::new();
+        let mut walked = BlockSoFar {
+            block,
+            stored_values: BTreeMap::new(),
+            captured_from: &captures.captured_from,
+        };
         for &pc in &block.instruction_pcs {
             let Some(instruction) = instructions.get(pc) else {
                 continue;
@@ -2350,14 +2363,16 @@ fn collect_calls(
                     instruction,
                     instructions,
                     &state,
-                    Ok((block, &stored_values, &captures.captured_from)),
+                    Ok(&walked),
                     budget,
                 ));
             }
             if let ("SETTABLE", Some(TypedOperand::Register { index })) =
                 (instruction.mnemonic.as_str(), instruction.operands.get(2))
             {
-                stored_values.insert(pc, get_register(&state, *index));
+                walked
+                    .stored_values
+                    .insert(pc, get_register(&state, *index));
             }
             transfer(
                 instruction,
@@ -2437,21 +2452,14 @@ fn determinable_prefix_length(
     }
 }
 
-/// The arguments of one call. `context` is the block being walked with what it stored in
-/// tables so far, or the reason no argument of this call can be known.
+/// The arguments of one call. `context` is the block being walked, or the reason no argument
+/// of this call can be known.
 fn call_fact(
     proto: &Prototype,
     instruction: &SemanticInstruction,
     instructions: &[SemanticInstruction],
     state: &[FlowValue],
-    context: Result<
-        (
-            &crate::BasicBlock,
-            &BTreeMap<usize, FlowValue>,
-            &BTreeMap<u8, usize>,
-        ),
-        OriginUnknownReason,
-    >,
+    context: Result<&BlockSoFar<'_>, OriginUnknownReason>,
     budget: &ArgumentBudget,
 ) -> CallOriginFact {
     let base = register_operand(instruction, 0).unwrap_or(0);
@@ -2463,16 +2471,10 @@ fn call_fact(
             .and_then(|first| first.checked_add(argument_index as u8))
             .unwrap_or(u8::MAX);
         let origin = match context {
-            Ok((block, stored_values, captured_from)) => reconstruct_table_literal(
-                block,
-                instructions,
-                instruction.pc,
-                register,
-                stored_values,
-                captured_from,
-                budget,
-            )
-            .unwrap_or_else(|| origin_from_flow(get_register(state, register))),
+            Ok(block) => {
+                reconstruct_table_literal(block, instructions, instruction.pc, register, budget)
+                    .unwrap_or_else(|| origin_from_flow(get_register(state, register)))
+            }
             Err(reason) => unknown(reason, [instruction.id.clone()]),
         };
         let origin = if budget.keep(&origin) {
