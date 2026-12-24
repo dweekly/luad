@@ -30,6 +30,7 @@
       <pre><code>luad query --input-list inputs.txt --where 'string == "%s at line %d col %d"'</code></pre>
       <p>Three files were queried, with zero skipped or failed. The only match was <code>proto:0/9:k:6</code> in json.lua. That tells you which function’s constant pool to examine. To find the instruction that reads slot 6, run <code>luad xrefs json.luac --to proto:0/9:k:6</code> on the same build.</p>
       <p>This query uses plain ASCII. If you use 0.3.0 to look for control characters, check the exported raw bytes. Older string queries could match the way a character was printed. <a href="../0.4.2/">Exact-byte lookup in 0.4.2</a>.</p>
+      <p><strong>Update, December 2026:</strong> this version can print wrong listings for TP-Link Archer firmware without an overall warning. <a href="../0.5.0/">Use 0.5.0 or later for those files</a>.</p>
       <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.3.0">Full release notes and downloads for 0.3.0</a></p>
     </article>
     <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>

@@ -31,6 +31,7 @@
   luci-build/*.luac --link-convention luci-module-trusted-init -f json</code></pre>
       <p>The strict lookup reports zero cross-file callers. With <code>trusted-init</code>, nine appear. Counting them means accepting that startup code leaves the relevant exported functions and module environment alone. Each of the nine carries that assumption in its evidence. Both reports say coverage is incomplete. A name assigned dynamically can still leave a gap.</p>
       <p>When you hand the result to someone else, include the file list and the assumption alongside the count. The release’s offline example reader declines bundles that rely on trusted initialization, so use the CLI to inspect these links. <a href="https://github.com/dweekly/luad/blob/v0.4.1/docs/examples/RECIPES.md">Build the LuCI subset and reproduce both counts</a>.</p>
+      <p><strong>Update, December 2026:</strong> this version can print wrong listings for TP-Link Archer firmware without an overall warning. <a href="../0.5.0/">Use 0.5.0 or later for those files</a>.</p>
       <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.4.1">Full release notes and downloads for 0.4.1</a></p>
     </article>
     <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>

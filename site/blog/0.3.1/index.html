@@ -31,6 +31,7 @@
 luad origins loop.luac -f json</code></pre>
       <p>In function <code>proto:0/1</code>, instruction 9 passes the total. Its origin is marked <code>control-flow-conflict</code>. At instruction 15, luad can still identify the string construction, including <code>/tmp/widen/</code> and the field <code>opcode</code> from the parameter. If you’re checking a decompiler’s rendering of that call, those are concrete pieces of the argument you can compare.</p>
       <p>Before this fix, tracking a changing value around a loop could consume the whole function’s analysis budget. Across a 260-file firmware collection, results marked <code>analysis-limit</code> fell from 144 to 17. Those figures count individual answers. A loop may still leave some of its values unresolved. <a href="https://github.com/dweekly/luad/blob/v0.3.1/tests/fixtures/origins_loop_widening.lua">Read the fixture source</a>.</p>
+      <p><strong>Update, December 2026:</strong> this version can print wrong listings for TP-Link Archer firmware without an overall warning. <a href="../0.5.0/">Use 0.5.0 or later for those files</a>.</p>
       <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.3.1">Full release notes and downloads for 0.3.1</a></p>
     </article>
     <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>

@@ -30,6 +30,7 @@
       <pre><code>luad export luaotfload-names.luc --facts constant</code></pre>
       <p>The export reported all 59 constants. The filename occupied slot 15 in the top-level function, with its encoded record starting at byte 622. The generated text database contained the same name. Rebuilding in a fresh directory with only <code>lmsans10-regular.otf</code> put that name in slot 15 at byte 620. Those offsets belong to these two builds.</p>
       <p>For a missing filename, check the final counts and whether the export was truncated before treating an empty search as evidence. Finding the name answers the cache question. To find out which font a document actually used, you still need the typesetter’s output. <a href="https://github.com/dweekly/luad/blob/v0.4.2/docs/PRIOR-ART-AND-CORPORA.md#cache-toolchain-and-release-artifact-trials-2026-11-22">Cache recipe and controls</a>.</p>
+      <p><strong>Update, December 2026:</strong> this version can print wrong listings for TP-Link Archer firmware without an overall warning. <a href="../0.5.0/">Use 0.5.0 or later for those files</a>.</p>
       <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.2.0">Full release notes and downloads for 0.2.0</a></p>
     </article>
     <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>

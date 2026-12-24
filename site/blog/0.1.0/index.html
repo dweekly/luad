@@ -30,6 +30,7 @@
       <pre><code>luad xrefs slot-reuse.luac --to proto:0/0/0:upvalue:0 -f json</code></pre>
       <p>Both results point to slot 3 in the parent. The first child reads the captured value. The second also writes it, at instruction 2 in its own body. That gives you two facts to check in the reconstructed code even if the decompiler invented perfectly reasonable names. The slot number by itself won’t tell you the variable’s lifetime. In this fixture the official Lua listing also shows where the compiler closes the capture before the loop repeats.</p>
       <p>For an unfamiliar file, run <code>luad inspect FILE</code> before choosing a lister. The first release recognized both stock Lua 5.1 and the 32-bit OpenWrt variant. Its layout reports on some Lua 5.2 and 5.3 inputs were unreliable. <a href="https://github.com/x3zvawq/unluac-rs/blob/76d1452359b207c2a6fdec3c7c894152c7a61374/tests/case_closures/identity_06_close_capture_post_slot_reuse.lua">Decompiler test source</a>.</p>
+      <p><strong>Update, December 2026:</strong> this version can print wrong listings for TP-Link Archer firmware without an overall warning. <a href="../0.5.0/">Use 0.5.0 or later for those files</a>.</p>
       <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.1.0">Full release notes and downloads for 0.1.0</a></p>
     </article>
     <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>

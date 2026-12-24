@@ -34,6 +34,7 @@
       <p>If your question is <em>which instruction reads this string?</em>, the Lua version matters. We took Pandoc 3.14’s Creole reader, compiled it with Pandoc’s own Lua 5.4.8, and stripped the debug names. Here the new exact-string lookup works directly:</p>
       <pre><code>luad xrefs reader.lua --to-string=----</code></pre>
       <p>It found a single read at <code>proto:0:pc:149</code>. The official Lua listing numbers instructions from one and shows instruction 150 loading constant 37. To check what that read meant to Pandoc, we changed the grammar marker to <code>++++</code> and rebuilt. The new marker appeared at the same instruction. Feeding both inputs to Pandoc confirmed which one became a horizontal rule. <a href="https://github.com/dweekly/luad/blob/v0.4.2/docs/PRIOR-ART-AND-CORPORA.md#pandoc-custom-reader-trial-2026-11-22">Reproduce the Pandoc test</a>.</p>
+      <p><strong>Update, December 2026:</strong> this version can print wrong listings for TP-Link Archer firmware without an overall warning. <a href="../0.5.0/">Use 0.5.0 or later for those files</a>.</p>
       <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.4.2">Full release notes and downloads for 0.4.2</a></p>
     </article>
     <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>
