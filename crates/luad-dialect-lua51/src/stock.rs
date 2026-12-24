@@ -66,7 +66,7 @@ pub fn write_stock_chunk_lua51(chunk: Chunk, size_t: u8) -> Result<Vec<u8>, Stoc
     };
     writer.function(&chunk.main_proto, None, &mut out)?;
     let mut original = Vec::new();
-    fingerprint(&chunk.main_proto, source_size_t, &mut original);
+    fingerprint(&chunk.main_proto, None, source_size_t, &mut original);
     drop(chunk);
     checked_copy(out, profile, &original)
 }
@@ -98,7 +98,7 @@ fn checked_copy(
     }
     let mut found = Vec::new();
     let size_t = usize::from(copy.header.sizeof_sizet);
-    fingerprint(&copy.main_proto, size_t, &mut found);
+    fingerprint(&copy.main_proto, None, size_t, &mut found);
     if found != original {
         let changed = found.iter().zip(original).position(|(a, b)| a != b);
         let changed = changed.unwrap_or(found.len().min(original.len()));
@@ -223,9 +223,20 @@ impl Writer {
 /// Adds one digest for each function, outermost first, of everything a copy must keep.
 ///
 /// Digests stand in for the original so that both decoded files are never in memory together.
-fn fingerprint(proto: &Prototype, size_t: usize, digests: &mut Vec<[u8; 32]>) {
+///
+/// `parent_source` is the enclosing function's source name. Many functions can inherit a long
+/// one, so it is only read again where it differs.
+fn fingerprint(
+    proto: &Prototype,
+    parent_source: Option<&LuaString>,
+    size_t: usize,
+    digests: &mut Vec<[u8; 32]>,
+) {
     let mut digest = Fields(Sha256::new());
-    digest.text(proto.source_name.as_ref());
+    let source = proto.source_name.as_ref();
+    let is_inherited = source == parent_source;
+    digest.0.update([u8::from(is_inherited)]);
+    digest.text(source.filter(|_| !is_inherited));
     digest.number(proto.line_defined);
     digest.number(proto.last_line_defined);
     digest.number(proto.upvalues.len());
@@ -279,7 +290,7 @@ fn fingerprint(proto: &Prototype, size_t: usize, digests: &mut Vec<[u8; 32]>) {
     digest.number(proto.protos.len());
     digests.push(digest.0.finalize().into());
     for child in &proto.protos {
-        fingerprint(child, size_t, digests);
+        fingerprint(child, source, size_t, digests);
     }
 }
 
@@ -320,7 +331,7 @@ mod tests {
     fn fingerprints(chunk: &Chunk) -> Vec<[u8; 32]> {
         let mut digests = Vec::new();
         let size_t = usize::from(chunk.header.sizeof_sizet);
-        fingerprint(&chunk.main_proto, size_t, &mut digests);
+        fingerprint(&chunk.main_proto, None, size_t, &mut digests);
         digests
     }
 
@@ -405,6 +416,31 @@ mod tests {
                 assert!(!accepts(copy[..at].to_vec()));
             }
             assert!(!accepts([&copy[..], &[0]].concat()));
+        }
+    }
+
+    /// These headers describe chunks luad reads, with the same function in them, but the Lua
+    /// that the copy is for would refuse each one.
+    #[test]
+    fn a_copy_with_another_valid_header_is_rejected() {
+        /// A main function that only returns.
+        fn minimal(size_t: u8, number_size: u8, integral: u8) -> Vec<u8> {
+            let mut bytes = b"\x1bLua\x51\x00\x01\x04".to_vec();
+            bytes.extend([size_t, 4, number_size, integral]);
+            bytes.extend(vec![0; usize::from(size_t) + 8]);
+            bytes.extend([0, 0, 2, 2]);
+            bytes.extend(1_u32.to_le_bytes());
+            bytes.extend((30_u32 | 1 << 23).to_le_bytes());
+            bytes.extend([0; 5 * 4]);
+            bytes
+        }
+        let expected = fingerprints(&decode(&minimal(8, 8, 0), Lua51Profile::Stock));
+        for (size_t, profile) in [(8, Lua51Profile::Stock), (4, Lua51Profile::Stock32)] {
+            let accepts = |bytes| checked_copy(bytes, profile, &expected).is_ok();
+            assert!(accepts(minimal(size_t, 8, 0)));
+            assert!(!accepts(minimal(12 - size_t, 8, 0)));
+            assert!(!accepts(minimal(size_t, 8, 1)));
+            assert!(!accepts(minimal(size_t, 4, 0)));
         }
     }
 
