@@ -2526,16 +2526,14 @@ fn a_value_passed_around_a_loop_is_still_known() {
 fn a_table_changed_through_a_copy_passed_around_a_loop_is_not_known() {
     for count in [2, 3, 4, 5, 20] {
         let source = format!(
-            "local t = {{'old'}} {} sink(t) v0[1] = 'new' sink(t)",
+            "local t = {{'old'}} {} v0[1] = 'new' sink(t)",
             rotation(count, "t")
         );
-        let chunk = luad_oracle::compile_and_parse_lua51(&source, false).expect("compile");
-        let analysis = analyze_chunk_origins(&chunk);
-        let kinds: Vec<_> = fixed_origins(&analysis)
-            .into_iter()
-            .map(root_kind)
-            .collect();
-        assert_eq!(kinds, ["table", "unknown"], "{count}");
+        assert_eq!(kinds_at_sinks(&source), ["unknown"], "{count}");
+        // A call makes the table unknown too, so only a program without the write shows that
+        // the write did.
+        let unchanged = source.replace("v0[1] = 'new'", "");
+        assert_eq!(kinds_at_sinks(&unchanged), ["table"], "{count}");
         // The same write through a table that holds one of the copies.
         let source = format!(
             "local t = {{'old'}} {} local box = {{v0}} box[1][1] = 'new' sink(t)",
@@ -2691,4 +2689,116 @@ fn a_table_that_nothing_else_can_change_keeps_its_fields() {
     let (fields, complete) = table_at_sink("local t = {x = 1} G = t change() t.y = 2");
     assert_eq!(fields, [("y".to_string(), "literal")]);
     assert!(!complete);
+}
+
+#[test]
+fn a_table_in_a_captured_variable_may_change_in_any_call() {
+    // Each function is made before the table is put in the variable it captured.
+    for source in [
+        "local c local function f() c.x = 'new' end
+            c = {} c.x = 'old' f() sink(c)",
+        "local c local function f() c.x = 'new' end
+            local t = {} t.x = 'old' c = t f() sink(t)",
+        "local c local function f() return c end
+            local t = {} t.x = 'old' c = t local u = f() u.x = 'new' sink(t)",
+        "local c, d = 1, 2 local function f() c, d = d, c end
+            c = {x = 'old'} d = 3 f() sink(c)",
+    ] {
+        let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+        let analysis = analyze_chunk_origins(&chunk);
+        let CallArgumentWindow::Fixed { arguments } =
+            &analysis.prototypes[0].calls[1].argument_window
+        else {
+            panic!("fixed window: {source}");
+        };
+        assert_eq!(root_kind(&arguments[0].origin), "unknown", "{source}");
+    }
+    // A variable that the function does not capture is out of its reach.
+    let source = "local c = {} local function f() c.x = 'new' end
+        local t = {} t.x = 'kept' f() sink(t)";
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    let CallArgumentWindow::Fixed { arguments } = &analysis.prototypes[0].calls[1].argument_window
+    else {
+        panic!("fixed window");
+    };
+    assert_eq!(root_kind(&arguments[0].origin), "table-literal");
+}
+
+/// Kinds of the first argument of every call to `sink`.
+fn kinds_at_sinks(source: &str) -> Vec<&'static str> {
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let callees = luad_analysis::callees::analyze_chunk_callees(&chunk);
+    let sinks: std::collections::BTreeSet<_> = callees
+        .prototypes
+        .iter()
+        .flat_map(|prototype| &prototype.calls)
+        .filter(|call| format!("{:?}", call.resolution).contains("\"sink\""))
+        .map(|call| call.call_id.clone())
+        .collect();
+    let analysis = analyze_chunk_origins(&chunk);
+    let calls = analysis.prototypes.iter().flat_map(|p| &p.calls);
+    calls
+        .filter(|call| sinks.contains(&call.call_id))
+        .map(|call| match &call.argument_window {
+            CallArgumentWindow::Fixed { arguments } => root_kind(&arguments[0].origin),
+            CallArgumentWindow::Open { .. } => panic!("fixed window: {source}"),
+        })
+        .collect()
+}
+
+#[test]
+fn an_iterator_a_method_or_a_holder_may_change_a_table() {
+    for source in [
+        // The loop calls `iter`, with the table spread over registers or in just one.
+        "local t = {'old'} local function iter() t[1] = 'new' end
+            for _ in iter do end sink(t)",
+        "local t = {'old'} local a, b, c = t, t, t
+            for j = 1, 2 do a, b, c = b, c, a end
+            local function iter() a[1] = 'new' end
+            for _ in iter do end sink(a)",
+        "local t = {x = 'old', change = function(self) self.x = 'new' end}
+            t:change() sink(t)",
+        "local t = {x = 'old'} change({[t] = 1}) sink(t)",
+    ] {
+        assert_eq!(kinds_at_sinks(source), ["unknown"], "{source}");
+    }
+}
+
+#[test]
+fn a_change_to_a_table_leaves_other_fields_of_its_holder() {
+    let fields = |source: &str| {
+        let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+        let analysis = analyze_chunk_origins(&chunk);
+        let OriginExpressionKind::TableLiteral { fields, .. } =
+            &fixed_origins(&analysis).last().expect("an argument").kind
+        else {
+            panic!("table literal: {source}");
+        };
+        let kinds = fields.iter().map(|field| root_kind(&field.value));
+        kinds.collect::<Vec<_>>()
+    };
+    let replaced = "local t = {'old'} local u = {} u.x = t u.x = 42 t[1] = 'new' sink(u)";
+    assert_eq!(fields(replaced), ["literal"]);
+    let computed = "local t = {'old'} local n = #t local u = {n = n, t = t} t[1] = 'new' sink(u)";
+    assert_eq!(fields(computed), ["unary", "unknown"]);
+}
+
+#[test]
+fn many_ways_into_a_block_join_like_a_few() {
+    // The branches set the same value, two values, or more than a set of alternatives holds.
+    for (values, expected) in [(1, "literal"), (2, "alternatives"), (20, "unknown")] {
+        for count in [6, 7, 8, 9, 40, 2_000] {
+            let branches: String = (1..count)
+                .map(|index| format!("elseif a == {index} then r = {} ", index % values))
+                .collect();
+            let source = format!("local r if a == 0 then r = 0 {branches} else r = 0 end sink(r)");
+            let expected = if values == 20 && count <= 8 {
+                "alternatives"
+            } else {
+                expected
+            };
+            assert_eq!(kinds_at_sinks(&source), [expected], "{values} {count}");
+        }
+    }
 }

@@ -36,6 +36,9 @@ impl<T> MergeTree<T> {
     }
 }
 
+/// Fewest ways into a block for which joining them through a tree is worth it.
+pub(crate) const MANY_PREDECESSORS: usize = 8;
+
 #[cfg(test)]
 mod tests {
     use super::*;
