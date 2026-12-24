@@ -686,8 +686,8 @@ luac5.1 -s -o rebuilt.luac decompiled.lua &&
   diff <(calls original.luac) <(calls rebuilt.luac) | grep '^<'
 ```
 
-If `luac5.1` reports an error, the source doesn't compile and nothing is compared. If `luad`
-reports one, ignore the result. Otherwise, each line is a call that the original makes in more
+If `luac5.1` reports an error, nothing is compared. If `luad` reports one, ignore the result.
+Otherwise, each line is a call that the original makes in more
 places than the decompiled source does, as far as `luad` can match them by name. We compiled
 this function with `luac5.1 -s`:
 
@@ -732,7 +732,8 @@ What to know about the result:
   Decompilers do add calls, by writing one call in both branches of an `if`. Leave out
   `| grep '^<'` to see those too.
 - A line such as `< proto:0/1` is a call to a function in the same file. `luad` numbers those
-  functions, so when the decompiler leaves one out, calls to later ones show up too.
+  functions, so when the decompiler leaves one out, calls to later ones can show
+  up too.
 - Other lines can be harmless. A lookup written another way, such as `a.b(a)` for `a:b()`, can
   count as a different call. On 13 LuCI files decompiled with unluac-rs, one of 1,017 calls was listed,
   and it was such a lookup.
