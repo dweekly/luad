@@ -263,12 +263,14 @@ interpreted correctly or that every vendor layout works. The
 something is exploitable, or keep notes between runs. Other tools do those jobs, and
 [the roadmap](ROADMAP.md) suggests which.
 
-Memory use isn't bounded by file size alone. Each instruction that uses a constant gets its
-own copy of it in structured output, so a hostile file that uses one large string many
-times can take far more memory than its size: a 1 MB file took about 2 GB in a test, and
-4 GB with `disasm --effects`. JSON from `inspect` also repeats the bytes of each nested
-function in every function around it: another 1 MB file produced about 800 MB. Run
-luad under a memory limit on files you don't trust.
+Memory use follows the size of the file, not how often the file refers to itself. In a
+test, a 1 MB file built to use one large string 4,000 times peaked at about 15 MB in every
+command, where 0.5.0 needed almost 8 GB. The multiple can still be large: a file that is
+nearly all code takes roughly 40 times its size, and analysis commands up to about 100
+times. Text and JSON output can be far larger than the input, because each
+instruction repeats the constant it uses, and a file built for the purpose can still make
+`origins` and `export` run for minutes. Run luad under time, memory and output limits on
+files you don't trust.
 
 "Valid" from `luad validate` means the file fits the selected format and passes the
 listed checks. It doesn't mean the chunk is safe to run, or tell you who made it.

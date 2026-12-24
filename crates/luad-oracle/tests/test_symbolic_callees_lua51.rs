@@ -438,7 +438,12 @@ fn test_lua51_skip_opcodes_are_cfg_edges_for_callee_analysis() {
     let instructions = luad_analysis::lift_proto_for_dialect(&chunk.dialect, &chunk.main_proto);
     let cfg = luad_analysis::ControlFlowGraph::build(&chunk.main_proto, &instructions);
 
-    for mnemonic in ["LOADBOOL", "TFORLOOP"] {
+    // `LOADBOOL` always skips once its C operand asks for it; `TFORLOOP` skips only when the
+    // iterator is finished.
+    for (mnemonic, expected_kind) in [
+        ("LOADBOOL", luad_analysis::CfgEdgeKind::UnconditionalJump),
+        ("TFORLOOP", luad_analysis::CfgEdgeKind::ConditionalSkip),
+    ] {
         let instruction = instructions
             .iter()
             .find(|instruction| {
@@ -462,7 +467,7 @@ fn test_lua51_skip_opcodes_are_cfg_edges_for_callee_analysis() {
             block.instruction_pcs.contains(&instruction.pc)
                 && block.successors.iter().any(|edge| {
                     cfg.blocks[edge.to_block].instruction_pcs.contains(&target)
-                        && edge.kind == luad_analysis::CfgEdgeKind::ConditionalSkip
+                        && edge.kind == expected_kind
                 })
         }));
     }

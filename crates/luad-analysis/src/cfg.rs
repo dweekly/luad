@@ -208,7 +208,7 @@ impl ControlFlowGraph {
                 if let Some(&dest_b_idx) = pc_to_block.get(&target_pc) {
                     let edge_kind = if target_pc <= blocks[b_idx].end_pc {
                         CfgEdgeKind::LoopBack
-                    } else if last_inst.mnemonic == "JMP" {
+                    } else if last_inst.mnemonic == "JMP" || last_inst.always_transfers {
                         CfgEdgeKind::UnconditionalJump
                     } else {
                         CfgEdgeKind::ConditionalTrue
@@ -229,14 +229,21 @@ impl ControlFlowGraph {
                         blocks[b_idx].successors.push(CfgEdge {
                             from_block: b_idx,
                             to_block: skip_b_idx,
-                            kind: CfgEdgeKind::ConditionalSkip,
+                            kind: if last_inst.always_transfers {
+                                CfgEdgeKind::UnconditionalJump
+                            } else {
+                                CfgEdgeKind::ConditionalSkip
+                            },
                         });
                     }
                 }
             }
 
-            // C. Fallthrough to next block (unless unconditional jump or return)
-            if !last_inst.mnemonic.starts_with("RETURN") && last_inst.mnemonic != "JMP" {
+            // C. Fallthrough to next block (unless control always goes elsewhere)
+            if !last_inst.mnemonic.starts_with("RETURN")
+                && last_inst.mnemonic != "JMP"
+                && !last_inst.always_transfers
+            {
                 let next_pc = blocks[b_idx].end_pc + 1;
                 if let Some(&next_b_idx) = pc_to_block.get(&next_pc) {
                     if next_b_idx != b_idx

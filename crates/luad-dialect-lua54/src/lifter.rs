@@ -62,6 +62,7 @@ fn lift_instruction_54(
             metamethod_fallbacks: vec![],
             jump_target: None,
             companion_pc: None,
+            always_transfers: false,
             confidence: Confidence::Unverified,
             source_citations: vec![],
 
@@ -77,6 +78,7 @@ fn lift_instruction_54(
     let mut implicit_effects = Vec::new();
     let mut metamethod_fallbacks = Vec::new();
     let mut jump_target = None;
+    let mut always_transfers = false;
     let mut companion_pc = None;
     let mut citations = Vec::new();
     let explanation;
@@ -166,6 +168,7 @@ fn lift_instruction_54(
             explanation = format!("Set R({}) to false", raw.a);
         }
         Opcode54::Lfalseskip => {
+            always_transfers = true;
             citations.push("lua-5.4.8:src/lvm.c:1139".to_string());
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Flag { value: false });
@@ -856,6 +859,7 @@ fn lift_instruction_54(
             );
         }
         Opcode54::Tforprep => {
+            always_transfers = true;
             citations.push("lua-5.4.8:src/lvm.c:1415".to_string());
             let jump_dest = pc + 1 + raw.bx as usize;
             operands.push(TypedOperand::Register { index: raw.a });
@@ -987,6 +991,7 @@ fn lift_instruction_54(
         metamethod_fallbacks,
         jump_target,
         companion_pc,
+        always_transfers,
         confidence: Confidence::Reviewed,
         source_citations: citations,
 

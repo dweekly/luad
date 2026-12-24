@@ -811,3 +811,47 @@ fn comparison_preserves_operand_and_companion_words_without_large_lift() {
     assert!(!diff.is_identical);
     assert!(diff.proto_diffs[0].constant_diffs[0].len() < 400);
 }
+
+/// Every instruction that always sends control elsewhere has exactly one successor, and the
+/// instruction after it is reached only by the branches that really lead there.
+#[test]
+fn test_cfg_has_no_edge_past_instructions_that_always_transfer() {
+    let source = "local t, a, b = ...\n\
+                  for k in pairs(t) do print(k) end\n\
+                  for i = 1, 3 do print(i) end\n\
+                  local x = a == b\n\
+                  print(x)\n";
+    let lua51 = luad_oracle::compile_and_parse_lua51(source, false).expect("Lua 5.1 chunk");
+    let lua54 = luad_oracle::compile_and_parse_lua54(source, false).expect("Lua 5.4 chunk");
+    for (chunk, always, sometimes) in [
+        (&lua51, ["FORPREP", "LOADBOOL"], ["FORLOOP", "TFORLOOP"]),
+        (&lua54, ["TFORPREP", "LFALSESKIP"], ["FORPREP", "TFORLOOP"]),
+    ] {
+        let lifted = luad_analysis::lift_proto_for_dialect(&chunk.dialect, &chunk.main_proto);
+        let cfg = ControlFlowGraph::build(&chunk.main_proto, &lifted);
+        let successors = |mnemonic: &str| {
+            let block = cfg
+                .blocks
+                .iter()
+                .find(|block| {
+                    let last = *block.instruction_pcs.last().expect("non-empty block");
+                    lifted[last].mnemonic == mnemonic
+                })
+                .unwrap_or_else(|| panic!("no block ends with {mnemonic}"));
+            (block, block.successors.clone())
+        };
+        for mnemonic in always {
+            let (block, edges) = successors(mnemonic);
+            assert_eq!(edges.len(), 1, "{} {mnemonic}: {edges:?}", chunk.dialect);
+            assert_eq!(edges[0].kind, luad_analysis::CfgEdgeKind::UnconditionalJump);
+            assert!(edges[0].to_block > block.index + 1);
+            assert!(!cfg.blocks[block.index + 1]
+                .predecessors
+                .contains(&block.index));
+        }
+        for mnemonic in sometimes {
+            let (_, edges) = successors(mnemonic);
+            assert_eq!(edges.len(), 2, "{} {mnemonic}: {edges:?}", chunk.dialect);
+        }
+    }
+}

@@ -82,11 +82,11 @@ impl Encoder {
     }
 
     fn u64(&mut self, value: u64) {
-        self.hasher.update(&value.to_be_bytes());
+        self.hasher.update(value.to_be_bytes());
     }
 
     fn i64(&mut self, value: i64) {
-        self.hasher.update(&value.to_be_bytes());
+        self.hasher.update(value.to_be_bytes());
     }
 
     fn bytes(&mut self, value: &[u8]) {

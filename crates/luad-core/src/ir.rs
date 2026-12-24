@@ -120,6 +120,14 @@ pub struct SemanticInstruction {
     /// Companion instruction PC if paired with another physical instruction.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub companion_pc: Option<usize>,
+    // Whether control never continues at the next instruction, for a branch that is neither
+    // a `JMP` nor a return. The same mnemonic can differ by Lua version: `FORPREP` always
+    // jumps up to Lua 5.3 and may enter the loop directly from 5.4 on. Internal to graph
+    // building, so not part of any published record.
+    #[serde(skip)]
+    #[schemars(skip)]
+    #[doc(hidden)]
+    pub always_transfers: bool,
     /// Confidence tier.
     pub confidence: Confidence,
     /// Official Lua reference VM source citations (e.g. `lvm.c:1134`).

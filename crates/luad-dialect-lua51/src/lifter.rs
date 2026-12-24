@@ -72,6 +72,7 @@ fn lift_instruction_51(
             }],
             jump_target: None,
             companion_pc: Some(owner_pc),
+            always_transfers: false,
             confidence: Confidence::Reviewed,
             source_citations: vec!["lua-5.1.5:src/lvm.c:1390".to_string()],
             source,
@@ -125,6 +126,7 @@ fn lift_instruction_51(
             }],
             jump_target: None,
             companion_pc: Some(owner_pc),
+            always_transfers: false,
             confidence: Confidence::Reviewed,
             source_citations: vec!["lua-5.1.5:src/lvm.c:1402".to_string()],
             source,
@@ -145,6 +147,7 @@ fn lift_instruction_51(
             metamethod_fallbacks: vec![],
             jump_target: None,
             companion_pc: None,
+            always_transfers: false,
             confidence: Confidence::Unverified,
             source_citations: vec![],
 
@@ -160,6 +163,7 @@ fn lift_instruction_51(
     let mut operands = Vec::new();
     let mut citations = Vec::new();
     let mut jump_target = None;
+    let mut always_transfers = false;
     let mut companion_pc = None;
     let explanation;
 
@@ -208,6 +212,7 @@ fn lift_instruction_51(
             citations.push("lua-5.1.5:src/lvm.c:1135".to_string());
         }
         Opcode51::LoadBool => {
+            always_transfers = raw.c != 0;
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Flag { value: raw.b != 0 });
             operands.push(TypedOperand::Flag { value: raw.c != 0 });
@@ -530,6 +535,7 @@ fn lift_instruction_51(
             citations.push("lua-5.1.5:src/lvm.c:1350".to_string());
         }
         Opcode51::ForPrep => {
+            always_transfers = true;
             let target = (pc as i32 + 1 + raw.sbx) as usize;
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Jump {
@@ -674,6 +680,7 @@ fn lift_instruction_51(
         implicit_effects,
         jump_target,
         companion_pc,
+        always_transfers,
         source_citations: citations,
         confidence: Confidence::Reviewed,
         source,

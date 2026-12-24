@@ -3,6 +3,24 @@
 All notable changes are documented here. `luad` is a 0.x experimental tool: no dialect
 is promoted to a supported tier and no interface carries a compatibility promise yet.
 
+## Unreleased
+
+- A small hostile file can no longer make luad use gigabytes of memory by using one constant
+  many times, nesting functions deeply, or splitting its code into many tiny blocks. A 1 MB
+  file that uses one large string 4,000 times peaked at 7.8 GB in 0.5.0 `disasm` and now
+  peaks at 11 MB. A 1 MB file of nested functions went from 2.8 GB to 50 MB in
+  `inspect -f json`. An 80 KB file of 20,000 blocks ran `cfg` out of memory at 4 GB and now
+  peaks at 38 MB. Apart from the control-flow fix below, output is unchanged.
+- `cfg` no longer shows a fallthrough edge after an instruction that always sends control
+  elsewhere: Lua 5.1 `FORPREP`, Lua 5.1 `LOADBOOL` with a nonzero C, and Lua 5.4 `TFORPREP`
+  and `LFALSESKIP`. Their one edge is now an `UnconditionalJump`, and dominators change
+  to match. `origins`, `callers` and `export` drop values that only the false edge allowed.
+- `disasm -f json` lists at most 10,000 instruction problems per file in the `diagnostics`
+  of its prototypes, then a `CORE-LIMIT-003` entry. Each instruction still carries its own.
+- Rust API: strings, byte strings and paths in the chunk model, disassembly and analysis
+  results are now shared (`Arc<str>`, `Arc<[u8]>`), `SourceLocation::raw_hex` is a `RawHex`,
+  and `PrototypeIdentityError::ChildCountMismatch` is gone.
+
 ## 0.5.0 — 2026-12-24
 
 - Commands no longer report success for a file they could not read correctly. Some vendor
