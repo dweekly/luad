@@ -433,6 +433,8 @@ enum FlowValue {
 struct HeldOrigin {
     expression: OriginExpression,
     has_table: bool,
+    /// Whether the entries of this list hold a table. False for any other value.
+    has_nested_table: bool,
 }
 
 impl std::ops::Deref for HeldOrigin {
@@ -446,9 +448,14 @@ impl std::ops::Deref for HeldOrigin {
 impl FlowValue {
     fn origin(expression: OriginExpression) -> Self {
         let has_table = contains_table(&expression);
+        let has_nested_table = match &expression.kind {
+            OriginExpressionKind::Table { entries } => entries.iter().any(contains_table),
+            _ => false,
+        };
         Self::Origin(Arc::new(HeldOrigin {
             expression,
             has_table,
+            has_nested_table,
         }))
     }
 }
@@ -1264,20 +1271,33 @@ fn transfer(
             }
         }
         "SETLIST" => transfer_setlist(instruction, &before, state, captures),
-        "SETTABLE" => invalidate_table_aliases(
-            state,
-            &before,
-            register_operand(instruction, 0),
-            instruction,
-            captures.private_tables,
-        ),
+        "SETTABLE" => {
+            let base = register_operand(instruction, 0);
+            if captures.private_tables.is_own_write(instruction.pc) {
+                if let Some(slot) = base.and_then(|base| state.get_mut(usize::from(base))) {
+                    *slot = FlowValue::origin(unknown(
+                        OriginUnknownReason::UnsupportedValue,
+                        [instruction.id.clone()],
+                    ));
+                }
+            } else {
+                invalidate_table_aliases(
+                    state,
+                    &before,
+                    base,
+                    instruction,
+                    captures.private_tables,
+                );
+            }
+        }
         "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "POW" => {
             transfer_binary(instruction, &before, state)
         }
         "UNM" | "NOT" | "LEN" => transfer_unary(instruction, &before, state),
         "CONCAT" => transfer_concat(instruction, &before, state),
         "TFORLOOP" => invalidate_table_values(state, instruction, captures.private_tables),
-        "CALL" => {
+        // A tail call to a C function goes on with the next instruction.
+        "CALL" | "TAILCALL" => {
             invalidate_table_values(state, instruction, captures.private_tables);
             transfer_call_results(instruction, state, frame_size);
         }
@@ -1526,16 +1546,16 @@ fn transfer_setlist(
     if variable {
         close_open_window(state, base, instruction);
     }
-    let table = origin_from_flow(get_register(before, base));
-    if !captures.private_tables.fills_private_list(instruction.pc) {
-        let private_tables = captures.private_tables;
-        if is_table(&table) {
-            invalidate_table_aliases(state, before, Some(base), instruction, private_tables);
-        } else {
-            // Compilers write a list only where they made it. Any other may be a copy.
-            invalidate_table_values(state, instruction, private_tables);
-        }
+    if !captures.private_tables.is_own_write(instruction.pc) {
+        invalidate_table_aliases(
+            state,
+            before,
+            Some(base),
+            instruction,
+            captures.private_tables,
+        );
     }
+    let table = origin_from_flow(get_register(before, base));
     let mut table_evidence = table.evidence.clone();
     let batch = counts.get(1).map_or(0, |(batch, _)| *batch);
     let mut entries = match table.kind {
@@ -1606,18 +1626,25 @@ fn transfer_setlist(
 
 /// Mark the registers a `SETLIST` took an open result list from.
 ///
-/// What is left there are single results, no longer the whole list. The second piece of
-/// evidence tells them apart from the entry that stands for the list.
+/// What is left there are single results, no longer the whole list. All share one value, so a
+/// file that repeats this does not collect evidence in every register.
 fn close_open_window(state: &mut RegisterState, base: u8, instruction: &SemanticInstruction) {
+    let single = FlowValue::origin(unknown(
+        OriginUnknownReason::Overwritten,
+        [instruction.id.clone()],
+    ));
     for value in state.iter_mut().skip(usize::from(base) + 1) {
-        let FlowValue::Origin(origin) = value else {
-            continue;
-        };
-        let reason = OriginUnknownReason::OpenResultWindow;
-        if origin.kind == (OriginExpressionKind::Unknown { reason }) {
-            let mut evidence = origin.evidence.clone();
-            evidence.push(instruction.id.clone());
-            *value = FlowValue::origin(unknown(reason, evidence));
+        let is_open = matches!(
+            value,
+            FlowValue::Origin(origin) if matches!(
+                origin.kind,
+                OriginExpressionKind::Unknown {
+                    reason: OriginUnknownReason::OpenResultWindow,
+                }
+            )
+        );
+        if is_open {
+            *value = single.clone();
         }
     }
 }
@@ -1649,6 +1676,8 @@ fn invalidate_table_aliases(
                     | OriginUnknownReason::DynamicKey
                     | OriginUnknownReason::MutableCapture
                     | OriginUnknownReason::AmbiguousCapture
+                    // A table given up here may have been put into a list before.
+                    | OriginUnknownReason::UnsupportedValue
             ) || reason.is_limit()
         }
         OriginExpressionKind::Field { .. }
@@ -1683,13 +1712,16 @@ fn forget_tables_in_registers(
         let FlowValue::Origin(origin) = value else {
             continue;
         };
-        if !origin.has_table {
+        let is_private = u8::try_from(register).is_ok_and(|index| unchanged.contains(index));
+        let is_private_list =
+            is_private && matches!(origin.kind, OriginExpressionKind::Table { .. });
+        // Checked before copying: a file can hold many long lists across many calls.
+        if !origin.has_table || (is_private_list && !origin.has_nested_table) {
             continue;
         }
-        let is_private = u8::try_from(register).is_ok_and(|index| unchanged.contains(index));
         let mut rewritten = origin.expression.clone();
         let forgotten = match &mut rewritten.kind {
-            OriginExpressionKind::Table { entries } if is_private => {
+            OriginExpressionKind::Table { entries } if is_private_list => {
                 let mut forgotten = false;
                 for entry in entries {
                     forgotten |= forget_tables(entry, may_change, instruction);
@@ -2021,6 +2053,8 @@ fn reconstruct_table_literal(
     let mut field_pcs: BTreeMap<OriginLiteral, usize> = BTreeMap::new();
     // Fields that hold a table, in the order of the writes.
     let mut nested: Vec<(OriginLiteral, usize)> = Vec::new();
+    // By value, the number that each numeric key was last written as.
+    let mut number_keys: BTreeMap<u64, OriginLiteral> = BTreeMap::new();
     let mut seen_settable = false;
 
     for &pc in span_pcs {
@@ -2086,14 +2120,13 @@ fn reconstruct_table_literal(
                             let key_id =
                                 Some(StableId::constant(proto_from_instruction(&inst.id), *index));
                             if let Some(key) = origin_literal(value) {
-                                let other_spelling = fields
-                                    .keys()
-                                    .find(|held| **held != key && is_same_key(held, &key))
-                                    .cloned();
-                                if let Some(held) = other_spelling {
-                                    fields.remove(&held);
-                                    nested.retain(|(key, _)| *key != held);
-                                    incomplete = true;
+                                if let Some(number) = number_key(&key) {
+                                    let held = number_keys.insert(number, key.clone());
+                                    if let Some(held) = held.filter(|held| *held != key) {
+                                        fields.remove(&held);
+                                        nested.retain(|(key, _)| *key != held);
+                                        incomplete = true;
+                                    }
                                 }
                                 let stored = match stored_values.get(&pc) {
                                     Some(value) => Some(origin_from_flow(value.clone())),
@@ -2108,6 +2141,12 @@ fn reconstruct_table_literal(
                                             OriginUnknownReason::UnsupportedValue,
                                             [inst.id.clone()],
                                         )
+                                    }
+                                    // Once another table holds this one, the value may hold it.
+                                    _ if reachable_elsewhere => {
+                                        let mut value = value;
+                                        forget_tables(&mut value, &is_table, inst);
+                                        value
                                     }
                                     _ => value,
                                 });
@@ -3110,17 +3149,18 @@ fn origin_literal(value: &ConstantValue) -> Option<OriginLiteral> {
     }
 }
 
-/// Whether Lua uses one table slot for both keys. Numbers compare by value, so `0` and `-0`
-/// are one key, and so is a whole number stored as an integer or as a float.
-fn is_same_key(left: &OriginLiteral, right: &OriginLiteral) -> bool {
-    let number = |key: &OriginLiteral| match key {
+/// The value of a numeric key. Numbers compare by value, so `0` and `-0` are one key, and so
+/// is a whole number stored as an integer or as a float.
+fn number_key(key: &OriginLiteral) -> Option<u64> {
+    let number = match key {
         // Integers too large for a float to hold can only look equal, never different.
         #[allow(clippy::cast_precision_loss)]
-        OriginLiteral::Integer { value, .. } => Some(*value as f64),
-        OriginLiteral::Float { raw_hex, .. } => float_from_raw_hex(raw_hex),
-        _ => None,
+        OriginLiteral::Integer { value, .. } => *value as f64,
+        OriginLiteral::Float { raw_hex, .. } => float_from_raw_hex(raw_hex)?,
+        _ => return None,
     };
-    left == right || number(left).is_some_and(|left| number(right) == Some(left))
+    // Adding zero turns `-0` into `0`.
+    Some((number + 0.0).to_bits())
 }
 
 fn string_literal(value: &ConstantValue) -> Option<LuaString> {

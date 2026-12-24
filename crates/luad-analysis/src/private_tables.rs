@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use luad_core::{EffectTarget, SemanticInstruction, TypedOperand};
 
+use crate::call_frame::invalidation_start;
 use crate::later_writes::IndexSet;
 use crate::ControlFlowGraph;
 
@@ -14,8 +15,8 @@ use crate::ControlFlowGraph;
 #[derive(Default)]
 pub(crate) struct PrivateTables {
     at: BTreeMap<usize, IndexSet>,
-    /// The `SETLIST`s that write to such a table.
-    lists: BTreeSet<usize>,
+    /// The writes to such a table.
+    own_writes: BTreeSet<usize>,
 }
 
 impl PrivateTables {
@@ -36,7 +37,7 @@ impl PrivateTables {
             }
         }
         let mut at = BTreeMap::new();
-        let mut lists = BTreeSet::new();
+        let mut own_writes = BTreeSet::new();
         for block in &cfg.blocks {
             let mut private = IndexSet::default();
             for instruction in block
@@ -56,13 +57,11 @@ impl PrivateTables {
                     matches!(operand, TypedOperand::Register { index } if Some(*index) == filled)
                 });
                 private = without_used(private, instruction);
-                if (mnemonic == "CALL" || fills && filled.is_none())
-                    && private != IndexSet::default()
-                {
+                if (mnemonic == "CALL" || fills) && private != IndexSet::default() {
                     at.insert(instruction.pc, private);
                 }
-                if mnemonic == "SETLIST" && filled.is_some() {
-                    lists.insert(instruction.pc);
+                if filled.is_some() {
+                    own_writes.insert(instruction.pc);
                 }
                 let kept = match mnemonic {
                     "NEWTABLE" => base.filter(|&base| !captured.contains(base)),
@@ -73,7 +72,7 @@ impl PrivateTables {
                 }
             }
         }
-        Self { at, lists }
+        Self { at, own_writes }
     }
 
     /// The registers whose table the call or write at `pc` can't change.
@@ -81,9 +80,9 @@ impl PrivateTables {
         self.at.get(&pc).copied().unwrap_or_default()
     }
 
-    /// Whether the `SETLIST` at `pc` writes to a table that only its own register refers to.
-    pub(crate) fn fills_private_list(&self, pc: usize) -> bool {
-        self.lists.contains(&pc)
+    /// Whether the instruction at `pc` writes to a table that only its own register refers to.
+    pub(crate) fn is_own_write(&self, pc: usize) -> bool {
+        self.own_writes.contains(&pc)
     }
 }
 
@@ -105,7 +104,10 @@ fn without_used(mut set: IndexSet, instruction: &SemanticInstruction) -> IndexSe
             _ => set,
         };
     }
-    // A list of values up to the stack top starts at or after the first operand.
+    // A called function may use every register from its own upwards.
+    if let Some(start) = invalidation_start(instruction) {
+        set = set.without(start, u8::MAX);
+    }
     let is_open = instruction.operands.iter().any(|operand| {
         matches!(
             operand,
@@ -115,6 +117,7 @@ fn without_used(mut set: IndexSet, instruction: &SemanticInstruction) -> IndexSe
             }
         )
     });
+    // A list of values up to the stack top starts at or after the first operand.
     match instruction.operands.first() {
         Some(TypedOperand::Register { index }) if is_open => set.without(*index, u8::MAX),
         _ => set,

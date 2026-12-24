@@ -651,10 +651,10 @@ A name matches whole parts from the end, so `exec` finds `luci.sys.exec` but not
 - `last-part`: only the last part is known, as in `x.execute(...)` where `x` is not resolved.
 - `argument`: a function read from that name is passed on, as in `pcall(os.execute, cmd)`, or
   is one of the values a branch can pass on.
-- `unnamed`: the function has no known name. Listed only with `--unnamed`. Without it, `unnamed`
-  in the file record counts these calls by what is known about the function instead, such as
-  `parameter`, `call-result` or `numbered-field` for `t[1](...)`. Each could be a call to
-  the name.
+- `unnamed`: the function has no known name. Listed only with `--unnamed`. Either
+  way, `unnamed` in the file record counts these calls by what is known about the function,
+  such as `parameter`, `call-result` or `numbered-field` for `t[1](...)`. Each could be a
+  call to the name.
 
 `expression` joins the callee with its `origins`, so results of other calls appear in
 place. It looks like Lua but is not source: `param[0]` is the first parameter of the

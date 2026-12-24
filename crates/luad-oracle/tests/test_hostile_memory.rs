@@ -176,6 +176,25 @@ fn calls_beside_a_writing_closure() -> Vec<u8> {
     ))
 }
 
+/// 4,000 writes that each end the same open list, in a function of 250 registers.
+fn one_open_list_written_many_times() -> Vec<u8> {
+    const OP_NEWTABLE: u32 = 10;
+    const OP_SETLIST: u32 = 34;
+    const OP_VARARG: u32 = 37;
+    const JUMP_TO_NEXT: u32 = 131_071;
+    let mut code = vec![i_abc(OP_NEWTABLE, 0, 0, 0), i_abc(OP_VARARG, 1, 0, 0)];
+    for _ in 0..4_000 {
+        code.extend([i_abc(OP_SETLIST, 0, 0, 1), i_abx(OP_JMP, 0, JUMP_TO_NEXT)]);
+    }
+    chunk(function_with_registers(
+        250,
+        true,
+        &with_return(code),
+        &[],
+        &[],
+    ))
+}
+
 fn run_limited(file: &Path, args: &[&str], limit_kib: u32) -> (Option<i32>, String) {
     let output = Command::new("sh")
         .arg("-c")
@@ -342,6 +361,18 @@ fn test_calls_beside_a_writing_closure_do_not_each_list_every_captured_local() {
         "writing-closure.luac",
         &calls_beside_a_writing_closure(),
         SMALL_KIB,
+        0,
+        &commands,
+    );
+}
+
+#[test]
+fn test_an_open_list_written_many_times_does_not_collect_every_write() {
+    let commands: [&[&str]; 2] = [&["calls"], &["origins", "-f", "json"]];
+    assert_commands(
+        "open-list.luac",
+        &one_open_list_written_many_times(),
+        BUDGET_KIB,
         0,
         &commands,
     );
