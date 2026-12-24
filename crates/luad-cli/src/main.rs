@@ -14,7 +14,9 @@ use sha2::{Digest, Sha256};
 mod args;
 mod callers;
 mod calls;
+mod convert;
 mod exit_codes;
+mod folder;
 mod listing;
 mod render;
 
@@ -2382,6 +2384,9 @@ fn handle_convert(args: &ConvertArgs, writer: &mut impl io::Write) -> io::Result
     if !matches!(args.size_t, 4 | 8) {
         eprintln!("{}: --size-t must be 4 or 8", "error".red());
         return Ok(ExitCode::UsageError);
+    }
+    if std::path::Path::new(&args.file).is_dir() {
+        return convert::convert_folder(args, writer);
     }
     let bytes = match read_input_bytes(&args.file) {
         Ok(bytes) => bytes,

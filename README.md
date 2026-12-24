@@ -121,6 +121,7 @@ luad explain chunk.luac 'proto:0:pc:3'      # explain one field or instruction
 luad export firmware/*.lua --format jsonl   # deterministic batch export
 luad calls rootfs/ --to os.execute          # every call to a function, with its arguments
 luad convert chunk.luac -o copy.luac        # a copy that decompilers can read
+luad convert rootfs/ -o copies/             # the same for every compiled file in a folder
 luad diagnostics L51-REG-SPAN-001           # look up a diagnostic code
 ```
 

@@ -396,3 +396,50 @@ fn a_long_source_name_is_not_read_again_for_every_function() {
     let elapsed = start.elapsed();
     assert!(elapsed.as_secs() < 20, "{elapsed:?}");
 }
+
+/// Every compiled file gets a copy in the same place, whatever happens to the others.
+#[test]
+fn a_folder_is_converted_file_by_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("rootfs");
+    // Inside the input, to check that copies are not converted again.
+    let to = from.join("standard");
+    std::fs::create_dir_all(from.join("usr/lib/lua")).unwrap();
+    let stock = compile_source_lua51("print('a')", true).unwrap();
+    let (vendor, _) = vendor_build(&stock, true);
+    let with_script_line = [b"#!/usr/bin/lua\n", &vendor[..]].concat();
+    std::fs::write(from.join("usr/lib/lua/a.lua"), &vendor).unwrap();
+    std::fs::write(from.join("script"), with_script_line).unwrap();
+    std::fs::write(from.join("source.lua"), "print('a')").unwrap();
+    let result = convert(&from, &to, &[]);
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert_eq!(result.status.code(), Some(0), "{text}");
+    assert!(text.contains("Converted 2 files"), "{text}");
+    assert!(text.contains("1 of them named .lua"), "{text}");
+    for copy in ["usr/lib/lua/a.lua", "script"] {
+        assert_eq!(std::fs::read(to.join(copy)).unwrap(), stock, "{copy}");
+    }
+    assert!(!to.join("source.lua").exists() && !to.join("standard").exists());
+
+    // One damaged file is named, and the rest are converted.
+    std::fs::write(from.join("damaged.lua"), &vendor[..vendor.len() / 2]).unwrap();
+    let again = dir.path().join("again");
+    let result = convert(&from.join("usr"), &again, &[]);
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    let second = dir.path().join("second");
+    let result = convert(&from, &second, &[]);
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("damaged.lua"));
+    assert!(second.join("script").exists() && !second.join("damaged.lua").exists());
+
+    // An existing folder is left alone.
+    let result = convert(&from, &again, &[]);
+    assert_eq!(result.status.code(), Some(3), "{result:?}");
+    assert!(!again.join("script").exists());
+
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let output = dir.path().join("nothing");
+    assert_eq!(convert(&empty, &output, &[]).status.code(), Some(1));
+    assert!(!output.exists());
+}
