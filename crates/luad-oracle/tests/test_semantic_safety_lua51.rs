@@ -1773,7 +1773,7 @@ fn test_companion_range_and_control_transfer_validation_matrix() {
             (
                 source.byte_offset,
                 source.byte_length,
-                source.raw_hex.as_str()
+                source.raw_hex.to_string().as_str()
             ),
             (
                 root_code_offset() + offending_pc * 4,

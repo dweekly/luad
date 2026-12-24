@@ -224,7 +224,7 @@ fn test_close_register_a_at_maxstacksize_has_exact_register_diagnostic() {
         diagnostic.message.as_str(),
         source.byte_offset,
         source.byte_length,
-        source.raw_hex.as_str(),
+        source.raw_hex.to_string(),
     );
     let expected_message = format!(
         "Register A ({observed_a}) exceeds maxstacksize ({}) at PC {}",
@@ -239,7 +239,7 @@ fn test_close_register_a_at_maxstacksize_has_exact_register_diagnostic() {
         expected_message.as_str(),
         proto.byte_offset,
         4_usize,
-        expected_raw_hex.as_str(),
+        expected_raw_hex,
     );
     assert_eq!(observed, expected, "{provenance}");
 }
@@ -926,7 +926,7 @@ fn test_register_a_boundary_is_exact_at_maxstacksize() {
                 diagnostic.message.clone(),
                 source.byte_offset,
                 source.byte_length,
-                source.raw_hex.clone(),
+                source.raw_hex.to_string(),
             )
         })
         .collect();

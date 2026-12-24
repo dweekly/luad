@@ -1,5 +1,7 @@
 //! Normalized semantic intermediate representation for instructions and operands.
 
+use std::sync::Arc;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -20,7 +22,7 @@ pub enum EffectTarget {
     /// Open register range from R(start) up to current stack top (multireturn / top-dependent).
     RegisterRangeToTop { start: u8 },
     /// Upvalue index Upvalue(index).
-    Upvalue { index: u8, name: Option<String> },
+    Upvalue { index: u8, name: Option<Arc<str>> },
     /// Constant table index K(index).
     Constant { index: usize },
     /// Nested child prototype index Proto(index).
@@ -38,7 +40,7 @@ pub enum TypedOperand {
     /// Resolved constant from prototype's constant table.
     Constant { index: usize, value: ConstantValue },
     /// Upvalue reference.
-    Upvalue { index: u8, name: Option<String> },
+    Upvalue { index: u8, name: Option<Arc<str>> },
     /// Child prototype reference.
     Prototype { index: usize, path: ProtoPath },
     /// Immediate integer literal (signed 64-bit).

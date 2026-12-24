@@ -677,7 +677,7 @@ fn comparison_debug_exclusion_and_provenance_invariance() {
         |c| c.main_proto.line_info[0] = 2,
         |c| c.main_proto.abs_line_info[0].line += 1,
         |c| c.main_proto.abs_line_info[0].pc += 1,
-        |c| c.main_proto.loc_vars[0].name.raw_bytes[0] ^= 1,
+        |c| std::sync::Arc::make_mut(&mut c.main_proto.loc_vars[0].name.raw_bytes)[0] ^= 1,
         |c| c.main_proto.loc_vars[0].startpc += 1,
         |c| c.main_proto.loc_vars[0].endpc += 1,
         |c| c.main_proto.protos[0].upvalues[0].name = Some(LuaString::from_bytes(b"other")),
@@ -692,7 +692,7 @@ fn comparison_debug_exclusion_and_provenance_invariance() {
         }
     }
     fn relocate(p: &mut Prototype) {
-        p.path = luad_core::id::ProtoPath(vec![9]);
+        p.path = luad_core::id::ProtoPath::from(vec![9]);
         p.id = StableId::Chunk;
         p.source.byte_offset += 900;
         if let Some(s) = &mut p.source_name {
@@ -805,7 +805,7 @@ fn comparison_preserves_operand_and_companion_words_without_large_lift() {
     assert!(diff_chunks(&large, &large, true, false).is_identical);
     let mut other = large.clone();
     if let ConstantValue::ShortString(s) = &mut other.main_proto.constants[0].value {
-        s.raw_bytes[1_999_999] = b'b';
+        std::sync::Arc::make_mut(&mut s.raw_bytes)[1_999_999] = b'b';
     }
     let diff = diff_chunks(&large, &other, true, false);
     assert!(!diff.is_identical);

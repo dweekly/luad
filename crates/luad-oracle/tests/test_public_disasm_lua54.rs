@@ -581,8 +581,8 @@ fn test_loadkx_extraarg_companion_and_constant_resolution() {
                 index: 1,
                 id: luad_core::id::StableId::constant(path, 1),
                 value: ConstantValue::ShortString(luad_core::model::LuaString {
-                    display: "extraarg_resolved".to_string(),
-                    raw_bytes: b"extraarg_resolved".to_vec(),
+                    display: "extraarg_resolved".into(),
+                    raw_bytes: b"extraarg_resolved".to_vec().into(),
                     is_utf8: true,
                 }),
                 source: SourceLocation::new(12, &[0]),

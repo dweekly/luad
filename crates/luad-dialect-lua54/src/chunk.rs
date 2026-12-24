@@ -418,7 +418,7 @@ pub fn write_string_lua54(buf: &mut Vec<u8>, s: Option<&[u8]>) {
 pub fn encode_proto_lua54(buf: &mut Vec<u8>, proto: &Prototype) {
     // 1. source_name (only root proto writes source name, sub-protos inherit unless distinct)
     let s_name = if proto.path.depth() == 0 {
-        proto.source_name.as_ref().map(|s| s.raw_bytes.as_slice())
+        proto.source_name.as_ref().map(|s| &*s.raw_bytes)
     } else {
         None
     };
@@ -503,7 +503,7 @@ pub fn encode_proto_lua54(buf: &mut Vec<u8>, proto: &Prototype) {
     // 11. upvalue_names
     write_varint_lua54(buf, proto.upvalue_names.len() as u64);
     for un in &proto.upvalue_names {
-        write_string_lua54(buf, un.as_ref().map(|s| s.raw_bytes.as_slice()));
+        write_string_lua54(buf, un.as_ref().map(|s| &*s.raw_bytes));
     }
 }
 

@@ -1,5 +1,7 @@
 //! Semantic instruction lifter for Lua 5.5 bytecode operations.
 
+use std::sync::Arc;
+
 use luad_core::id::StableId;
 use luad_core::ir::{EffectTarget, ImplicitEffect, SemanticInstruction, TypedOperand};
 use luad_core::model::{ConstantValue, Prototype};
@@ -87,7 +89,7 @@ fn lift_instruction_55(
             .unwrap_or(ConstantValue::Nil)
     };
 
-    let get_upval_name = |idx: u8| -> Option<String> {
+    let get_upval_name = |idx: u8| -> Option<Arc<str>> {
         proto
             .upvalues
             .get(idx as usize)

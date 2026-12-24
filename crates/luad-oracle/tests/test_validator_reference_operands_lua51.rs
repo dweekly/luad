@@ -385,7 +385,7 @@ fn compare_diagnostic(
         message: actual.message.clone(),
         byte_offset: source.byte_offset,
         byte_length: source.byte_length,
-        raw_hex: source.raw_hex.clone(),
+        raw_hex: source.raw_hex.to_string(),
     };
     compare_fact(&observed, expected)
 }

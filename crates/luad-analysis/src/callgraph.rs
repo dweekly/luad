@@ -1,6 +1,7 @@
 //! Evidence-linked Lua 5.1 caller-to-prototype relations.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use luad_core::{ProtoPath, StableId};
 use schemars::JsonSchema;
@@ -135,8 +136,8 @@ pub fn analyze_chunk_call_relations(chunk: &luad_core::model::Chunk) -> ChunkCal
     ChunkCallRelationAnalysis { prototypes }
 }
 
-fn index_global_stores(stores: Vec<GlobalStoreFact>) -> BTreeMap<Vec<u8>, Vec<GlobalStoreFact>> {
-    let mut index: BTreeMap<Vec<u8>, Vec<GlobalStoreFact>> = BTreeMap::new();
+fn index_global_stores(stores: Vec<GlobalStoreFact>) -> BTreeMap<Arc<[u8]>, Vec<GlobalStoreFact>> {
+    let mut index: BTreeMap<Arc<[u8]>, Vec<GlobalStoreFact>> = BTreeMap::new();
     for store in stores {
         index.entry(store.name_raw.clone()).or_default().push(store);
     }
@@ -145,8 +146,8 @@ fn index_global_stores(stores: Vec<GlobalStoreFact>) -> BTreeMap<Vec<u8>, Vec<Gl
 
 fn resolve_relation(
     callee: CalleeResolution,
-    stores: &BTreeMap<Vec<u8>, Vec<GlobalStoreFact>>,
-    lookups: &BTreeMap<StableId, Vec<u8>>,
+    stores: &BTreeMap<Arc<[u8]>, Vec<GlobalStoreFact>>,
+    lookups: &BTreeMap<StableId, Arc<[u8]>>,
 ) -> CallRelationResolution {
     match callee {
         CalleeResolution::LookupLabel { evidence, .. } => {
@@ -185,7 +186,7 @@ fn resolve_relation(
 fn resolve_global(
     name_raw: &[u8],
     lookup_evidence: Vec<StableId>,
-    stores: &BTreeMap<Vec<u8>, Vec<GlobalStoreFact>>,
+    stores: &BTreeMap<Arc<[u8]>, Vec<GlobalStoreFact>>,
 ) -> CallRelationResolution {
     let Some(candidates) = stores.get(name_raw) else {
         return unresolved(

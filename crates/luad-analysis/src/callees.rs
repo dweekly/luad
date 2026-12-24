@@ -1,6 +1,7 @@
 //! Bounded symbolic callee analysis over the normalized instruction and CFG facts.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use luad_core::{
     EffectTarget, ImplicitEffect, ProtoPath, SemanticInstruction, StableId, TypedOperand,
@@ -8,6 +9,7 @@ use luad_core::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::cfg::reverse_postorder;
 use crate::ControlFlowGraph;
 
 const MAX_PATH_SEGMENTS: usize = 32;
@@ -72,7 +74,7 @@ pub enum CalleeResolution {
     /// A symbolic label path proved by the listed bytecode instructions.
     ResolvedPath {
         basis: SymbolicPathBasis,
-        segments: Vec<String>,
+        segments: Vec<Arc<str>>,
         evidence: Vec<StableId>,
     },
     /// A directly constructed closure whose child prototype identity is proved.
@@ -119,11 +121,11 @@ pub enum CaptureValue {
     },
     SymbolicPath {
         basis: SymbolicPathBasis,
-        segments: Vec<String>,
+        segments: Vec<Arc<str>>,
         evidence: Vec<StableId>,
     },
     LiteralString {
-        value: String,
+        value: Arc<str>,
         evidence: Vec<StableId>,
     },
     Closure {
@@ -154,7 +156,7 @@ pub(crate) enum GlobalStoreValue {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GlobalStoreFact {
-    pub name_raw: Vec<u8>,
+    pub name_raw: Arc<[u8]>,
     pub store_id: StableId,
     pub value: GlobalStoreValue,
 }
@@ -167,9 +169,9 @@ enum ValueKind {
     },
     SymbolicPath {
         basis: SymbolicPathBasis,
-        segments: Vec<String>,
+        segments: Vec<Arc<str>>,
     },
-    LiteralString(String),
+    LiteralString(Arc<str>),
     Closure(ProtoPath),
     NonClosure,
 }
@@ -293,38 +295,6 @@ fn run_dataflow(
         in_states,
         exhausted,
     }
-}
-
-fn reverse_postorder(cfg: &ControlFlowGraph) -> Vec<usize> {
-    fn visit(
-        index: usize,
-        cfg: &ControlFlowGraph,
-        seen: &mut BTreeSet<usize>,
-        post: &mut Vec<usize>,
-    ) {
-        if !seen.insert(index) || !cfg.blocks[index].is_reachable {
-            return;
-        }
-        let mut successors: Vec<_> = cfg.blocks[index]
-            .successors
-            .iter()
-            .map(|edge| edge.to_block)
-            .collect();
-        successors.sort_unstable();
-        successors.dedup();
-        for successor in successors {
-            visit(successor, cfg, seen, post);
-        }
-        post.push(index);
-    }
-
-    let mut seen = BTreeSet::new();
-    let mut post = Vec::new();
-    if let Some(entry) = cfg.blocks.iter().position(|block| block.is_entry) {
-        visit(entry, cfg, &mut seen, &mut post);
-    }
-    post.reverse();
-    post
 }
 
 fn meet_predecessors(
@@ -724,7 +694,7 @@ fn transfer_require(
                 segments,
             },
             ..
-        }) if segments == vec!["require".to_string()]
+        }) if matches!(segments.as_slice(), [name] if &**name == "require")
     );
     let argument = get_register(before, base.saturating_add(1));
     if exact_shape && is_require {
@@ -736,7 +706,7 @@ fn transfer_require(
             let segments: Vec<_> = module
                 .split('.')
                 .filter(|segment| !segment.is_empty())
-                .map(ToString::to_string)
+                .map(Arc::from)
                 .collect();
             if segments.is_empty() || segments.len() > MAX_PATH_SEGMENTS {
                 set_register(
@@ -1036,7 +1006,7 @@ fn constant_operand(inst: &SemanticInstruction) -> Option<luad_core::model::Cons
     })
 }
 
-fn string_operand(inst: &SemanticInstruction) -> Option<String> {
+fn string_operand(inst: &SemanticInstruction) -> Option<Arc<str>> {
     lua_string_operand(inst).map(|value| value.display.clone())
 }
 
@@ -1142,7 +1112,7 @@ fn set_path(
     state: &mut RegisterState,
     index: u8,
     basis: SymbolicPathBasis,
-    segments: Vec<String>,
+    segments: Vec<Arc<str>>,
     evidence: impl IntoIterator<Item = StableId>,
 ) {
     if segments.len() > MAX_PATH_SEGMENTS {
@@ -1306,11 +1276,11 @@ pub(crate) fn analyze_chunk_global_stores(chunk: &luad_core::model::Chunk) -> Ve
 
 pub(crate) fn analyze_chunk_global_lookups(
     chunk: &luad_core::model::Chunk,
-) -> BTreeMap<StableId, Vec<u8>> {
+) -> BTreeMap<StableId, Arc<[u8]>> {
     fn collect(
         dialect: &str,
         proto: &luad_core::model::Prototype,
-        lookups: &mut BTreeMap<StableId, Vec<u8>>,
+        lookups: &mut BTreeMap<StableId, Arc<[u8]>>,
     ) {
         for instruction in crate::lift_proto_for_dialect(dialect, proto) {
             if instruction.mnemonic == "GETGLOBAL" {

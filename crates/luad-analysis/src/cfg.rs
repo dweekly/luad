@@ -450,91 +450,196 @@ impl ControlFlowGraph {
     }
 }
 
-/// Compute immediate dominators for all reachable blocks in place using iterative dataflow analysis.
+/// Compute immediate dominators for all reachable blocks in place.
+///
+/// This is Lengauer and Tarjan's algorithm with path compression ("A Fast Algorithm for Finding
+/// Dominators in a Flowgraph", 1979): memory grows with the number of blocks, and time with the
+/// number of edges times its logarithm. A hostile function can have a block for every
+/// instruction, so keeping each block's full set of dominators is not an option.
 fn compute_immediate_dominators(blocks: &mut [BasicBlock]) {
-    let reachable_blocks: Vec<usize> = blocks
-        .iter()
-        .filter(|b| b.is_reachable)
-        .map(|b| b.index)
-        .collect();
-
-    if reachable_blocks.is_empty() {
+    const NONE: usize = usize::MAX;
+    if blocks.first().is_none_or(|entry| !entry.is_reachable) {
         return;
     }
 
-    let all_reachable_set: BTreeSet<usize> = reachable_blocks.iter().copied().collect();
-    let mut doms: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-
-    // Entry block dominates only itself
-    let mut entry_dom = BTreeSet::new();
-    entry_dom.insert(0);
-    doms.insert(0, entry_dom);
-
-    // Initial state: every other reachable block is dominated by all reachable blocks
-    for &b_idx in &reachable_blocks {
-        if b_idx != 0 {
-            doms.insert(b_idx, all_reachable_set.clone());
-        }
-    }
-
-    // Iterative intersection
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b_idx in &reachable_blocks {
-            if b_idx == 0 {
-                continue;
-            }
-
-            let preds = &blocks[b_idx].predecessors;
-            let reachable_preds: Vec<usize> = preds
-                .iter()
-                .copied()
-                .filter(|p| doms.contains_key(p))
-                .collect();
-
-            if reachable_preds.is_empty() {
-                continue;
-            }
-
-            let mut new_dom = doms[&reachable_preds[0]].clone();
-            for &p in &reachable_preds[1..] {
-                new_dom = new_dom.intersection(&doms[&p]).copied().collect();
-            }
-            new_dom.insert(b_idx);
-
-            if doms.get(&b_idx) != Some(&new_dom) {
-                doms.insert(b_idx, new_dom);
-                changed = true;
-            }
-        }
-    }
-
-    // Compute immediate dominator:
-    // The immediate dominator idom(n) is the unique strict dominator d of n that is dominated by every other strict dominator of n.
-    // Equivalently, for all other strict dominators s of n, s dominates d (i.e. s in Dom(d)).
-    for &b_idx in &reachable_blocks {
-        if b_idx == 0 {
+    // Number the reachable blocks in depth-first order. From here on, vertices are these
+    // numbers, and the entry is 0.
+    let mut number = vec![NONE; blocks.len()];
+    let mut vertex = vec![0];
+    let mut parent = vec![0];
+    number[0] = 0;
+    let mut path = vec![(0, 0)];
+    while let Some((block, next)) = path.last_mut() {
+        let from = number[*block];
+        let Some(edge) = blocks[*block].successors.get(*next) else {
+            path.pop();
             continue;
+        };
+        *next += 1;
+        let to = edge.to_block;
+        if number[to] == NONE {
+            number[to] = vertex.len();
+            vertex.push(to);
+            parent.push(from);
+            path.push((to, 0));
         }
+    }
 
-        if let Some(block_doms) = doms.get(&b_idx) {
-            let strict_doms: Vec<usize> =
-                block_doms.iter().copied().filter(|&d| d != b_idx).collect();
+    let count = vertex.len();
+    let mut semi: Vec<usize> = (0..count).collect();
+    let mut best: Vec<usize> = (0..count).collect();
+    let mut ancestor = vec![NONE; count];
+    let mut idom = vec![0; count];
+    let mut bucket: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut trail = Vec::new();
+    for w in (1..count).rev() {
+        for &predecessor in &blocks[vertex[w]].predecessors {
+            let v = number[predecessor];
+            if v != NONE {
+                let u = lowest_semidominator(v, &mut ancestor, &mut best, &semi, &mut trail);
+                semi[w] = semi[w].min(semi[u]);
+            }
+        }
+        bucket[semi[w]].push(w);
+        ancestor[w] = parent[w];
+        for v in std::mem::take(&mut bucket[parent[w]]) {
+            let u = lowest_semidominator(v, &mut ancestor, &mut best, &semi, &mut trail);
+            idom[v] = if semi[u] < semi[v] { u } else { parent[w] };
+        }
+    }
+    for w in 1..count {
+        if idom[w] != semi[w] {
+            idom[w] = idom[idom[w]];
+        }
+        blocks[vertex[w]].immediate_dominator = Some(vertex[idom[w]]);
+    }
+}
 
-            let mut idom = None;
-            for &candidate in &strict_doms {
-                let candidate_doms = &doms[&candidate];
-                let is_idom = strict_doms
-                    .iter()
-                    .all(|&other| other == candidate || candidate_doms.contains(&other));
-                if is_idom {
-                    idom = Some(candidate);
-                    break;
+/// The vertex with the lowest semidominator on the path from `v` up to, but not including, the
+/// root of its tree in the forest `ancestor` describes. Shortens the path as it goes.
+fn lowest_semidominator(
+    v: usize,
+    ancestor: &mut [usize],
+    best: &mut [usize],
+    semi: &[usize],
+    trail: &mut Vec<usize>,
+) -> usize {
+    if ancestor[v] == usize::MAX {
+        return v;
+    }
+    let mut at = v;
+    while ancestor[ancestor[at]] != usize::MAX {
+        trail.push(at);
+        at = ancestor[at];
+    }
+    while let Some(below) = trail.pop() {
+        let above = ancestor[below];
+        if semi[best[above]] < semi[best[below]] {
+            best[below] = best[above];
+        }
+        ancestor[below] = ancestor[above];
+    }
+    best[v]
+}
+
+/// Blocks reachable from the entry, each before the blocks it leads to except along back edges.
+///
+/// Keeps its own stack: a hostile function can chain enough blocks to overflow the call stack.
+pub(crate) fn reverse_postorder(cfg: &ControlFlowGraph) -> Vec<usize> {
+    let sorted_successors = |block: usize| {
+        let mut successors: Vec<_> = cfg.blocks[block]
+            .successors
+            .iter()
+            .map(|edge| edge.to_block)
+            .collect();
+        successors.sort_unstable();
+        successors.dedup();
+        successors.into_iter()
+    };
+    let mut order = Vec::new();
+    let mut seen = vec![false; cfg.blocks.len()];
+    let mut path = Vec::new();
+    if let Some(entry) = cfg.blocks.iter().position(|block| block.is_entry) {
+        seen[entry] = true;
+        path.push((entry, sorted_successors(entry)));
+    }
+    while let Some((block, successors)) = path.last_mut() {
+        match successors.next() {
+            Some(next) => {
+                if !std::mem::replace(&mut seen[next], true) {
+                    path.push((next, sorted_successors(next)));
                 }
             }
-
-            blocks[b_idx].immediate_dominator = idom;
+            None => {
+                order.push(*block);
+                path.pop();
+            }
         }
+    }
+    order.reverse();
+    order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dominators straight from the definition: `d` dominates `b` when removing `d` makes `b`
+    /// unreachable. The immediate dominator is the strict dominator that all others dominate.
+    fn dominators_by_removal(count: usize, edges: &[(usize, usize)]) -> Vec<Option<usize>> {
+        let reach = |removed: Option<usize>| {
+            let mut seen = vec![false; count];
+            let mut pending = vec![0];
+            while let Some(at) = pending.pop() {
+                if Some(at) != removed && !std::mem::replace(&mut seen[at], true) {
+                    pending.extend(edges.iter().filter(|e| e.0 == at).map(|e| e.1));
+                }
+            }
+            seen
+        };
+        let reachable = reach(None);
+        let without: Vec<_> = (0..count).map(|d| reach(Some(d))).collect();
+        let dominates = |d: usize, b: usize| reachable[b] && !without[d][b];
+        (0..count)
+            .map(|b| {
+                let strict: Vec<_> = (0..count).filter(|&d| d != b && dominates(d, b)).collect();
+                strict
+                    .iter()
+                    .copied()
+                    .find(|&d| strict.iter().all(|&other| dominates(other, d)))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dominators_match_their_definition_on_random_graphs() {
+        let mut state = 0x243f_6a88_85a3_08d3_u64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let mut nontrivial = 0;
+        for _ in 0..3000 {
+            let count = 1 + next(12);
+            let edges: Vec<_> = (0..next(count * 3))
+                .map(|_| (next(count), next(count)))
+                .collect();
+            let cfg = ControlFlowGraph::from_adjacency_list(count, &edges);
+            let found: Vec<_> = cfg.blocks.iter().map(|b| b.immediate_dominator).collect();
+            assert_eq!(found, dominators_by_removal(count, &edges), "{edges:?}");
+            nontrivial += usize::from(found.iter().flatten().any(|&d| d != 0));
+        }
+        assert!(nontrivial > 1000, "too few graphs had inner dominators");
+    }
+
+    #[test]
+    fn a_long_chain_of_blocks_needs_neither_deep_recursion_nor_quadratic_memory() {
+        let count = 200_000;
+        let edges: Vec<_> = (1..count).flat_map(|b| [(b - 1, b), (b, b / 2)]).collect();
+        let cfg = ControlFlowGraph::from_adjacency_list(count, &edges);
+        assert_eq!(cfg.blocks[count - 1].immediate_dominator, Some(count - 2));
+        assert_eq!(reverse_postorder(&cfg), (0..count).collect::<Vec<_>>());
     }
 }

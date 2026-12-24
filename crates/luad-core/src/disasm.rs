@@ -6,6 +6,8 @@
 //! resolved constant/upvalue/prototype references with StableIds, source lines,
 //! jump targets, provenance, and structured diagnostics.
 
+use std::sync::Arc;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -60,13 +62,13 @@ pub enum ResolvedFact {
     Upvalue {
         index: u8,
         id: StableId,
-        name: Option<String>,
+        name: Option<Arc<str>>,
     },
     /// Resolved local variable debug info.
     Local {
         index: usize,
         id: StableId,
-        name: String,
+        name: Arc<str>,
     },
     /// Resolved child prototype.
     Prototype { index: usize, id: StableId },
@@ -142,7 +144,7 @@ pub struct DisassembledPrototype {
     pub id: StableId,
     /// Source filename / path if debug info is present.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_name: Option<String>,
+    pub source_name: Option<Arc<str>>,
     /// 1-based defined line number.
     pub line_defined: usize,
     /// 1-based last defined line number.

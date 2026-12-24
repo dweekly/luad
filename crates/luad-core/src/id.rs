@@ -5,24 +5,25 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 /// Prototype structural path, representing nesting hierarchy (e.g. "0/2/1").
+///
+/// Clones share the indices, because every instruction and constant ID carries its path.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ProtoPath(pub Vec<usize>);
+pub struct ProtoPath(pub Arc<[usize]>);
 
 impl ProtoPath {
     /// Root prototype path "0".
     #[must_use]
     pub fn root() -> Self {
-        Self(vec![0])
+        Self(Arc::from([0]))
     }
 
     /// Create child path by appending child index.
     #[must_use]
     pub fn child(&self, index: usize) -> Self {
-        let mut path = self.0.clone();
-        path.push(index);
-        Self(path)
+        self.0.iter().copied().chain([index]).collect()
     }
 
     /// Depth of prototype nesting (root = 0).
@@ -32,13 +33,30 @@ impl ProtoPath {
     }
 }
 
+impl From<Vec<usize>> for ProtoPath {
+    fn from(indices: Vec<usize>) -> Self {
+        Self(indices.into())
+    }
+}
+
+impl FromIterator<usize> for ProtoPath {
+    fn from_iter<I: IntoIterator<Item = usize>>(indices: I) -> Self {
+        Self(indices.into_iter().collect())
+    }
+}
+
 impl fmt::Display for ProtoPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.0.is_empty() {
             write!(f, "0")
         } else {
-            let parts: Vec<String> = self.0.iter().map(|n| n.to_string()).collect();
-            write!(f, "{}", parts.join("/"))
+            for (depth, index) in self.0.iter().enumerate() {
+                if depth > 0 {
+                    f.write_str("/")?;
+                }
+                write!(f, "{index}")?;
+            }
+            Ok(())
         }
     }
 }
@@ -48,7 +66,7 @@ impl Serialize for ProtoPath {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&self.to_string())
+        serializer.collect_str(self)
     }
 }
 
@@ -71,7 +89,7 @@ impl FromStr for ProtoPath {
         }
         let parts: Result<Vec<usize>, _> = s.split('/').map(|p| p.parse::<usize>()).collect();
         match parts {
-            Ok(vec) if !vec.is_empty() => Ok(Self(vec)),
+            Ok(vec) if !vec.is_empty() => Ok(vec.into()),
             Ok(_) => Err("Invalid empty prototype path".to_string()),
             Err(e) => Err(format!("Invalid prototype index in path '{s}': {e}")),
         }
@@ -236,7 +254,7 @@ impl Serialize for StableId {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&self.to_string())
+        serializer.collect_str(self)
     }
 }
 

@@ -1,5 +1,7 @@
 //! Semantic instruction lifting for Lua 5.4 bytecode operations.
 
+use std::sync::Arc;
+
 use luad_core::id::StableId;
 use luad_core::ir::{EffectTarget, ImplicitEffect, SemanticInstruction, TypedOperand};
 use luad_core::model::{ConstantValue, Prototype};
@@ -9,28 +11,28 @@ use crate::opcodes::{Opcode54, RawInstruction54};
 
 /// Lift all physical instructions of a Lua 5.4 prototype into normalized semantic IR.
 pub fn lift_proto_lua54(proto: &Prototype) -> Vec<SemanticInstruction> {
-    let mut lifted = Vec::with_capacity(proto.instructions.len());
+    (0..proto.instructions.len())
+        .filter_map(|pc| lift_instruction_lua54(proto, pc))
+        .collect()
+}
 
-    for (pc, inst) in proto.instructions.iter().enumerate() {
-        let raw = RawInstruction54::decode(inst.raw_word);
-        let next_word = proto
+/// Lift one instruction within its owning prototype.
+#[must_use]
+pub fn lift_instruction_lua54(proto: &Prototype, pc: usize) -> Option<SemanticInstruction> {
+    let raw_at = |pc: usize| {
+        proto
             .instructions
-            .get(pc + 1)
-            .map(|i| RawInstruction54::decode(i.raw_word));
-        let prev_word = if pc > 0 {
-            proto
-                .instructions
-                .get(pc - 1)
-                .map(|i| RawInstruction54::decode(i.raw_word))
-        } else {
-            None
-        };
-
-        let semantic = lift_instruction_54(proto, pc, inst, raw, next_word, prev_word);
-        lifted.push(semantic);
-    }
-
-    lifted
+            .get(pc)
+            .map(|inst| RawInstruction54::decode(inst.raw_word))
+    };
+    Some(lift_instruction_54(
+        proto,
+        pc,
+        proto.instructions.get(pc)?,
+        raw_at(pc)?,
+        raw_at(pc + 1),
+        pc.checked_sub(1).and_then(raw_at),
+    ))
 }
 
 fn lift_instruction_54(
@@ -88,7 +90,7 @@ fn lift_instruction_54(
             .unwrap_or(ConstantValue::Nil)
     };
 
-    let get_upval_name = |idx: u8| -> Option<String> {
+    let get_upval_name = |idx: u8| -> Option<Arc<str>> {
         proto
             .upvalues
             .get(idx as usize)

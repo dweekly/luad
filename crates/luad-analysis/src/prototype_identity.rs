@@ -1,10 +1,10 @@
 //! Versioned subtree-content identities for fully decoded Lua 5.1 prototypes.
 
-use luad_core::disasm::{
-    DisassembledInstruction, DisassembledPrototype, OperandKind, ResolvedFact,
-};
+use luad_core::disasm::{DisassembledInstruction, OperandKind, ResolvedFact};
 use luad_core::model::{Chunk, ConstantValue, Prototype};
 use luad_core::StableId;
+use luad_dialect_lua51::disasm::disassemble_instruction_lua51;
+use luad_dialect_lua51::Lua51RoleMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -58,8 +58,6 @@ pub struct ChunkPrototypeIdentityAnalysis {
 pub enum PrototypeIdentityError {
     #[error("prototype identity is defined only for Lua 5.1 chunks, not '{0}'")]
     UnsupportedDialect(String),
-    #[error("prototype and disassembly child counts differ at {proto_id}")]
-    ChildCountMismatch { proto_id: StableId },
     #[error("constant {constant_index} in {proto_id} has invalid raw hex: {message}")]
     InvalidConstantEncoding {
         proto_id: StableId,
@@ -68,35 +66,36 @@ pub enum PrototypeIdentityError {
     },
 }
 
+/// Hashes the canonical preimage as it is produced, so its size costs no memory.
 #[derive(Default)]
 struct Encoder {
-    bytes: Vec<u8>,
+    hasher: Sha256,
 }
 
 impl Encoder {
     fn tagged(&mut self, tag: u8) {
-        self.bytes.push(tag);
+        self.hasher.update([tag]);
     }
 
     fn u8(&mut self, value: u8) {
-        self.bytes.push(value);
+        self.hasher.update([value]);
     }
 
     fn u64(&mut self, value: u64) {
-        self.bytes.extend_from_slice(&value.to_be_bytes());
+        self.hasher.update(&value.to_be_bytes());
     }
 
     fn i64(&mut self, value: i64) {
-        self.bytes.extend_from_slice(&value.to_be_bytes());
+        self.hasher.update(&value.to_be_bytes());
     }
 
     fn bytes(&mut self, value: &[u8]) {
         self.u64(value.len() as u64);
-        self.bytes.extend_from_slice(value);
+        self.hasher.update(value);
     }
 
     fn raw_digest(&mut self, value: &[u8; 32]) {
-        self.bytes.extend_from_slice(value);
+        self.hasher.update(value);
     }
 }
 
@@ -115,10 +114,9 @@ pub fn analyze_chunk_prototype_identities_v1(
         ));
     }
 
-    let disassembly = luad_dialect_lua51::disassemble_proto_lua51_v1(&chunk.main_proto);
     let tree = encode_tree(
         &chunk.main_proto,
-        &disassembly,
+        luad_dialect_lua51::disasm::binding_roles_lua51_v1,
         PROTOTYPE_IDENTITY_SCHEME_V1,
         DOMAIN_V1,
     )?;
@@ -137,10 +135,9 @@ pub fn analyze_chunk_prototype_identities(
         ));
     }
 
-    let disassembly = luad_dialect_lua51::disassemble_proto_lua51(&chunk.main_proto);
     let tree = encode_tree(
         &chunk.main_proto,
-        &disassembly,
+        luad_dialect_lua51::discover_roles_lua51,
         PROTOTYPE_IDENTITY_SCHEME_V2,
         DOMAIN_V2,
     )?;
@@ -151,34 +148,31 @@ pub fn analyze_chunk_prototype_identities(
 
 fn encode_tree(
     proto: &Prototype,
-    disassembly: &DisassembledPrototype,
+    discover_roles: fn(&Prototype) -> Lua51RoleMap,
     scheme: &str,
     domain: &[u8],
 ) -> Result<TreeIdentity, PrototypeIdentityError> {
-    if proto.protos.len() != disassembly.child_protos.len() {
-        return Err(PrototypeIdentityError::ChildCountMismatch {
-            proto_id: proto.id.clone(),
-        });
-    }
-
     let children = proto
         .protos
         .iter()
-        .zip(&disassembly.child_protos)
-        .map(|(child, child_disassembly)| encode_tree(child, child_disassembly, scheme, domain))
+        .map(|child| encode_tree(child, discover_roles, scheme, domain))
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut encoder = Encoder::default();
-    encoder.bytes.extend_from_slice(domain);
+    encoder.hasher.update(domain);
     encoder.tagged(TAG_RECORD_PROTOTYPE);
     encoder.bytes(b"lua5.1");
     encoder.u8(proto.numparams);
     encoder.u8(proto.is_vararg);
     encoder.u8(proto.maxstacksize);
 
-    encoder.u64(disassembly.instructions.len() as u64);
-    for instruction in &disassembly.instructions {
-        encode_instruction(&mut encoder, instruction);
+    let roles = discover_roles(proto);
+    encoder.u64(proto.instructions.len() as u64);
+    for (pc, word) in proto.instructions.iter().enumerate() {
+        encode_instruction(
+            &mut encoder,
+            &disassemble_instruction_lua51(proto, pc, word.raw_word, roles.get(pc)),
+        );
     }
 
     encoder.u64(proto.constants.len() as u64);
@@ -193,7 +187,7 @@ fn encode_tree(
         encoder.raw_digest(&child.raw_digest);
     }
 
-    let raw_digest: [u8; 32] = Sha256::digest(&encoder.bytes).into();
+    let raw_digest: [u8; 32] = encoder.hasher.finalize().into();
     let fact = PrototypeIdentityFact {
         proto_id: proto.id.clone(),
         scheme: scheme.to_string(),
@@ -349,18 +343,6 @@ mod tests {
             upvalue_names: vec![],
             source: SourceLocation::new(0, &[]),
         };
-        let disassembly = luad_core::DisassembledPrototype {
-            id: prototype.id.clone(),
-            source_name: None,
-            line_defined: 0,
-            last_line_defined: 0,
-            numparams: 0,
-            is_vararg: false,
-            maxstacksize: 2,
-            instructions: vec![],
-            diagnostics: vec![],
-            child_protos: vec![],
-        };
         let normative_preimage = hex::decode(concat!(
             "6c7561642d70726f746f747970652d763100",
             "01",
@@ -381,7 +363,7 @@ mod tests {
 
         let identity = encode_tree(
             &prototype,
-            &disassembly,
+            luad_dialect_lua51::disasm::binding_roles_lua51_v1,
             PROTOTYPE_IDENTITY_SCHEME_V1,
             DOMAIN_V1,
         )
@@ -414,18 +396,6 @@ mod tests {
             upvalue_names: vec![],
             source: SourceLocation::new(0, &[]),
         };
-        let disassembly = luad_core::DisassembledPrototype {
-            id: prototype.id.clone(),
-            source_name: None,
-            line_defined: 0,
-            last_line_defined: 0,
-            numparams: 0,
-            is_vararg: false,
-            maxstacksize: 2,
-            instructions: vec![],
-            diagnostics: vec![],
-            child_protos: vec![],
-        };
         let normative_preimage = hex::decode(concat!(
             "6c7561642d70726f746f747970652d763200",
             "01",
@@ -446,7 +416,7 @@ mod tests {
 
         let identity = encode_tree(
             &prototype,
-            &disassembly,
+            luad_dialect_lua51::discover_roles_lua51,
             PROTOTYPE_IDENTITY_SCHEME_V2,
             DOMAIN_V2,
         )

@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::id::StableId;
+use crate::raw_hex::RawHex;
 
 /// Confidence level of an analysis fact or artifact.
 #[derive(
@@ -32,7 +33,7 @@ pub struct SourceLocation {
     /// Encoded length in bytes.
     pub byte_length: usize,
     /// Lowercase hex encoding of the raw bytes.
-    pub raw_hex: String,
+    pub raw_hex: RawHex,
 }
 
 impl SourceLocation {
@@ -42,7 +43,7 @@ impl SourceLocation {
         Self {
             byte_offset,
             byte_length: bytes.len(),
-            raw_hex: hex::encode(bytes),
+            raw_hex: RawHex::new(bytes),
         }
     }
 }

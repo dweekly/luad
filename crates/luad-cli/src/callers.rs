@@ -635,11 +635,7 @@ fn render(
 }
 
 fn line<T: Serialize>(writer: &mut impl io::Write, value: &T) -> io::Result<()> {
-    writeln!(
-        writer,
-        "{}",
-        serde_json::to_string(value).unwrap_or_default()
-    )
+    crate::render::print_json_line(value, writer)
 }
 
 fn render_text(answer: &CallersAnswer, writer: &mut impl io::Write) -> io::Result<()> {

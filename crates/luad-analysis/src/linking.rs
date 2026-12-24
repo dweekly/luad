@@ -5,6 +5,7 @@
 //! `--link-convention luci-module-setglobal`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -109,7 +110,7 @@ pub struct CrossChunkLinkFact {
     /// Physical instruction PC within the calling prototype.
     pub call_pc: usize,
     /// Symbolic path segments (e.g. `["luci", "sys", "exec"]`).
-    pub label_segments: Vec<String>,
+    pub label_segments: Vec<Arc<str>>,
     /// Outcome status of the link.
     pub status: LinkStatus,
     /// Defining artifact identity when resolved.
@@ -130,7 +131,7 @@ pub struct CrossChunkLinkFact {
 pub struct ExportDefinition {
     pub defining_artifact: InputIdentity,
     pub defining_proto: ProtoPath,
-    pub label_segments: Vec<String>,
+    pub label_segments: Vec<Arc<str>>,
     pub evidence: Vec<StableId>,
 }
 
@@ -138,7 +139,7 @@ pub struct ExportDefinition {
 #[derive(Debug, Clone, Default)]
 pub struct ModuleExportIndex {
     /// Map from full symbol segments (e.g. `["luci", "sys", "exec"]`) to definitions.
-    pub exports: BTreeMap<Vec<String>, Vec<ExportDefinition>>,
+    pub exports: BTreeMap<Vec<Arc<str>>, Vec<ExportDefinition>>,
     /// Artifacts with unadmitted initialization or incomplete provider input.
     pub dynamic_artifacts: BTreeSet<String>,
     /// Evidence for initialization or provider uncertainty in the corpus.
@@ -148,7 +149,7 @@ pub struct ModuleExportIndex {
     /// Diagnostics accumulated during indexing.
     pub diagnostics: Vec<Diagnostic>,
     /// Label prefixes whose definitions a `trusted-init` root visibly made uncertain.
-    pub dynamic_labels: BTreeMap<Vec<String>, Vec<StableId>>,
+    pub dynamic_labels: BTreeMap<Vec<Arc<str>>, Vec<StableId>>,
     /// Artifacts admitted only under the `trusted-init` assumption.
     pub assumed_artifacts: BTreeSet<String>,
 }
@@ -156,7 +157,7 @@ pub struct ModuleExportIndex {
 impl ModuleExportIndex {
     /// Evidence for the dynamic prefixes covering `segments`, if any covers it.
     #[must_use]
-    pub fn dynamic_label_evidence(&self, segments: &[String]) -> Option<Vec<StableId>> {
+    pub fn dynamic_label_evidence(&self, segments: &[Arc<str>]) -> Option<Vec<StableId>> {
         let mut evidence = Vec::new();
         for end in 1..=segments.len() {
             if let Some(found) = self.dynamic_labels.get(&segments[..end]) {
@@ -181,7 +182,7 @@ pub const MAX_MODULE_INDEX_LABEL_BYTES: usize = 32 * 1024 * 1024;
 
 enum ModuleDeclaration {
     Literal {
-        segments: Vec<String>,
+        segments: Vec<Arc<str>>,
         evidence: Vec<StableId>,
     },
     Dynamic {
@@ -204,10 +205,16 @@ pub(crate) fn admitted_selector(bytes: &[u8]) -> bool {
             .all(|b| (0x20..=0x7e).contains(b) && !matches!(b, b'\\' | b'"'))
 }
 
-fn as_str_constant(value: &ConstantValue) -> Option<String> {
-    string_bytes(value)
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .map(str::to_owned)
+fn as_str_constant(value: &ConstantValue) -> Option<Arc<str>> {
+    let (ConstantValue::ShortString(s) | ConstantValue::LongString(s)) = value else {
+        return None;
+    };
+    let name = std::str::from_utf8(&s.raw_bytes).ok()?;
+    // The escaped form of a printable name is the name itself, so share it.
+    if name == &*s.display {
+        return Some(Arc::clone(&s.display));
+    }
+    Some(Arc::from(name))
 }
 
 fn has_module_lookup(chunk: &Chunk) -> bool {
@@ -379,7 +386,7 @@ fn detect_module_declaration(chunk: &Chunk) -> Option<ModuleDeclaration> {
                     return Some(refused());
                 }
                 declaration = Some(ModuleDeclaration::Literal {
-                    segments: parts.into_iter().map(str::to_owned).collect(),
+                    segments: parts.into_iter().map(Arc::from).collect(),
                     evidence: vec![
                         p.instructions[module_load_pc].id.clone(),
                         p.instructions[*load_pc].id.clone(),
@@ -517,7 +524,8 @@ pub fn index_chunk_module_exports_bounded(
                 {
                     // Admission validated UTF-8; preserve raw bytes until this
                     // explicit boundary, never merge distinct lossy spellings.
-                    let Ok(export_name) = String::from_utf8(store.name_raw) else {
+                    let Ok(export_name) = std::str::from_utf8(&store.name_raw).map(Arc::from)
+                    else {
                         unreachable!("admitted export name")
                     };
                     let mut combined_evidence = mod_evidence.clone();
@@ -581,13 +589,13 @@ struct ExportBudget {
 }
 
 impl ExportBudget {
-    fn new(index: &ModuleExportIndex, module_segments: &[String]) -> Self {
+    fn new(index: &ModuleExportIndex, module_segments: &[Arc<str>]) -> Self {
         let count =
             index.exports.values().map(Vec::len).sum::<usize>() + index.dynamic_labels.len();
-        let label_bytes = |segments: &[String]| {
+        let label_bytes = |segments: &[Arc<str>]| {
             segments
                 .iter()
-                .map(String::len)
+                .map(|segment| segment.len())
                 .sum::<usize>()
                 .saturating_mul(2)
         };
@@ -601,7 +609,7 @@ impl ExportBudget {
         Self {
             count,
             retained_label_bytes,
-            namespace_bytes: module_segments.iter().map(String::len).sum(),
+            namespace_bytes: module_segments.iter().map(|segment| segment.len()).sum(),
         }
     }
 
@@ -629,8 +637,8 @@ impl ExportBudget {
         &mut self,
         index: &mut ModuleExportIndex,
         identity: &InputIdentity,
-        module_segments: &[String],
-        export_name: String,
+        module_segments: &[Arc<str>],
+        export_name: Arc<str>,
         prototype: ProtoPath,
         mut evidence: Vec<StableId>,
         max_exports: usize,
@@ -671,7 +679,7 @@ fn index_trusted_module(
             entry.dedup();
             continue;
         }
-        let extra = label.iter().map(String::len).sum::<usize>();
+        let extra = label.iter().map(|segment| segment.len()).sum::<usize>();
         // Marks are charged with no namespace prefix of their own.
         let namespace = std::mem::take(&mut budget.namespace_bytes);
         let charged = budget.charge(index, extra, max_exports);
@@ -819,7 +827,7 @@ pub fn resolve_chunk_links_bounded(
                     let marked = index.dynamic_label_evidence(segments);
                     // Check if this path targets the module namespace. Escaped
                     // paths cannot be compared to admitted raw selectors.
-                    if segments.first().is_some_and(|s| s == "luci")
+                    if segments.first().is_some_and(|s| &**s == "luci")
                         || index.exports.contains_key(segments)
                         || escaped_selector
                         || marked.is_some()

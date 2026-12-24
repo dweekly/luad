@@ -135,7 +135,7 @@ fn test_callee_resolution_proves_paths_joins_and_multihop_captures() {
                     basis: SymbolicPathBasis::GlobalLabel,
                     segments,
                     ..
-                } if segments == &["print"]
+                } if segments.iter().map(|s| &**s).eq(["print"])
             ) && fact.proto_path.to_string() != "0"
         })
         .expect("forward(...) print callee must resolve");
@@ -148,7 +148,7 @@ fn test_callee_resolution_proves_paths_joins_and_multihop_captures() {
     else {
         unreachable!()
     };
-    assert_eq!(segments, &["print"]);
+    assert!(segments.iter().map(|s| &**s).eq(["print"]));
     assert!(
         !evidence.is_empty(),
         "forwarded callee must retain instruction evidence"
@@ -328,7 +328,9 @@ fn test_export_emits_self_identifying_callee_facts() {
                 basis: SymbolicPathBasis::GlobalLabel,
                 segments,
                 ..
-            } if segments == &["print"] && fact.proto_path.to_string() != "0" => {
+            } if segments.iter().map(|s| &**s).eq(["print"])
+                && fact.proto_path.to_string() != "0" =>
+            {
                 Some(fact.call_id.to_string())
             }
             _ => None,
@@ -489,7 +491,7 @@ fn test_call_frame_tails_drop_stale_paths_and_preserve_live_and_fresh_values() {
             assert_eq!(calls.len(), 3);
             if fresh {
                 assert!(
-                    matches!(&calls[1].resolution, CalleeResolution::ResolvedPath { segments, .. } if segments == &["luci", "sys", "exec"])
+                    matches!(&calls[1].resolution, CalleeResolution::ResolvedPath { segments, .. } if segments.iter().map(|s| &**s).eq(["luci", "sys", "exec"]))
                 );
             } else {
                 assert!(
@@ -499,7 +501,7 @@ fn test_call_frame_tails_drop_stale_paths_and_preserve_live_and_fresh_values() {
                 );
             }
             assert!(
-                matches!(&calls[2].resolution, CalleeResolution::ResolvedPath { segments, .. } if segments == &["luci", "sys", "exec"]),
+                matches!(&calls[2].resolution, CalleeResolution::ResolvedPath { segments, .. } if segments.iter().map(|s| &**s).eq(["luci", "sys", "exec"])),
                 "below-base local survives"
             );
         }
@@ -521,7 +523,7 @@ fn test_call_frame_captures_refuse_overlapping_calls_and_preserve_live_locals() 
                     );
                 } else {
                     assert!(
-                        matches!(&fact.resolution, CalleeResolution::ResolvedPath { segments, .. } if segments == &["luci", "sys", "exec"])
+                        matches!(&fact.resolution, CalleeResolution::ResolvedPath { segments, .. } if segments.iter().map(|s| &**s).eq(["luci", "sys", "exec"]))
                     );
                 }
             }
@@ -557,7 +559,7 @@ fn test_call_frame_iterator_tail_and_control_do_not_retain_old_paths() {
         let res = &a.prototypes[0].calls[0].resolution;
         if saved == 1 {
             assert!(
-                matches!(res, CalleeResolution::ResolvedPath { segments, .. } if segments == &["luci", "sys", "exec"])
+                matches!(res, CalleeResolution::ResolvedPath { segments, .. } if segments.iter().map(|s| &**s).eq(["luci", "sys", "exec"]))
             );
         } else {
             assert!(
@@ -575,7 +577,7 @@ fn test_call_frame_capture_iterator_and_nonexecuting_controls() {
         let res = &a.prototypes[1].calls.last().unwrap().resolution;
         if saved == 1 {
             assert!(
-                matches!(res, CalleeResolution::ResolvedPath { segments, .. } if segments == &["luci", "sys", "exec"])
+                matches!(res, CalleeResolution::ResolvedPath { segments, .. } if segments.iter().map(|s| &**s).eq(["luci", "sys", "exec"]))
             );
         } else {
             assert!(
@@ -590,7 +592,7 @@ fn test_call_frame_capture_iterator_and_nonexecuting_controls() {
     ] {
         let a = analyze_chunk_callees(&chunk);
         assert!(
-            matches!(&a.prototypes[1].calls.last().unwrap().resolution, CalleeResolution::ResolvedPath { segments, .. } if segments == &["luci", "sys", "exec"]),
+            matches!(&a.prototypes[1].calls.last().unwrap().resolution, CalleeResolution::ResolvedPath { segments, .. } if segments.iter().map(|s| &**s).eq(["luci", "sys", "exec"])),
             "data/unreachable CALL words cannot clobber a capture"
         );
     }
@@ -613,7 +615,7 @@ fn test_call_frame_ordinary_require_result_and_live_capture_remain_exact() {
     for p in &a.prototypes {
         let fact = p.calls.last().unwrap();
         assert!(
-            matches!(&fact.resolution, CalleeResolution::ResolvedPath { basis: SymbolicPathBasis::ModuleLabel, segments, .. } if segments == &["luci", "sys", "exec"]),
+            matches!(&fact.resolution, CalleeResolution::ResolvedPath { basis: SymbolicPathBasis::ModuleLabel, segments, .. } if segments.iter().map(|s| &**s).eq(["luci", "sys", "exec"])),
             "explicit require result/live capture: {fact:?}"
         );
     }
