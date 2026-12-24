@@ -7,7 +7,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
 
 - `query --where 'effect.read.register == 4'` and its `write` counterpart now find
   instructions that use the register as part of a range, such as a call's arguments. They
-  were left out without a word, and `!=` listed them by mistake.
+  were left out without a word, and `!=` listed them by mistake. Lua 5.1
+  still misses ranges that run up to the stack top.
 
 ## 0.6.0 — 2026-12-24
 

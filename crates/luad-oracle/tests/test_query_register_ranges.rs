@@ -6,9 +6,11 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const FILES: [&str; 4] = [
+const FILES: [&str; 6] = [
+    "lua51/closures.luac",
     "lua51/control_flow.luac",
     "lua51/tables.luac",
+    "lua54/closures.luac",
     "lua54/control_flow.luac",
     "lua54/tables.luac",
 ];
@@ -49,7 +51,7 @@ fn instruction_ids(value: &Value, found: &mut Vec<String>) {
 #[test]
 fn register_filters_agree_with_the_reported_effects() {
     let root = luad_oracle::find_workspace_root().join("tests/fixtures/precompiled");
-    let mut found_in_range = 0;
+    let mut kinds = BTreeSet::new();
     for file in FILES {
         let path = root.join(file);
         let path = path.to_str().expect("UTF-8 path");
@@ -90,13 +92,18 @@ fn register_filters_agree_with_the_reported_effects() {
                         .collect();
                     assert_eq!(actual, expected, "{file}: {filter}");
                 }
-                found_in_range += instructions
-                    .iter()
-                    .flat_map(|(_, targets)| targets)
-                    .filter(|t| t["kind"] != "register" && covers(t, register))
-                    .count();
+                kinds.extend(
+                    instructions
+                        .iter()
+                        .flat_map(|(_, targets)| targets)
+                        .filter(|t| covers(t, register))
+                        .map(|t| t["kind"].as_str().expect("effect kind").to_string()),
+                );
             }
         }
     }
-    assert!(found_in_range > 0, "the files must use register ranges");
+    assert!(
+        kinds.contains("register-range") && kinds.contains("register-range-to-top"),
+        "the files must use both kinds of range, not only {kinds:?}"
+    );
 }
