@@ -345,7 +345,7 @@ fn an_argument_is_hidden_only_when_the_method_lookup_supplied_it() {
                 let method = abc(Op::SelfOp, 0, 0, 256 + k("a b") as u16);
                 vec![object, method, call, ret]
             },
-            r#"<missing-definition>["a b"](<missing-definition>)"#,
+            r#"nil["a b"](nil)"#,
         ),
         (
             &|k| {
@@ -359,7 +359,7 @@ fn an_argument_is_hidden_only_when_the_method_lookup_supplied_it() {
                 ];
                 [&[object, method][..], &copied].concat()
             },
-            r#"<missing-definition>.execute("id")"#,
+            r#"nil.execute("id")"#,
         ),
     ];
     for (code, expected) in cases {
