@@ -98,6 +98,13 @@ pub(crate) fn convert_folder(args: &ConvertArgs, writer: &mut impl Write) -> io:
     }
 }
 
+fn file_count(files: usize) -> String {
+    match files {
+        1 => "1 file".to_string(),
+        _ => format!("{files} files"),
+    }
+}
+
 struct Summary {
     /// Files converted, by the profile they were read as.
     converted: BTreeMap<String, usize>,
@@ -111,7 +118,8 @@ impl Summary {
         for (dialect, files) in &self.converted {
             writeln!(
                 writer,
-                "Converted {files} files from {dialect} to lua5.1, {}-byte size_t.",
+                "Converted {} from {dialect} to lua5.1, {}-byte size_t.",
+                file_count(*files),
                 args.size_t
             )?;
         }
@@ -125,18 +133,23 @@ impl Summary {
         if self.with_trailing_bytes > 0 {
             writeln!(
                 writer,
-                "Left out the bytes after the end of the chunk in {} files.",
-                self.with_trailing_bytes
+                "Left out the bytes after the end of the chunk in {}.",
+                file_count(self.with_trailing_bytes)
             )?;
         }
         if self.failed > 0 {
-            writeln!(writer, "{} files could not be converted.", self.failed)?;
+            writeln!(
+                writer,
+                "{} could not be converted.",
+                file_count(self.failed)
+            )?;
         }
         if self.others.count > 0 {
             writeln!(
                 writer,
-                "Skipped {} files that aren't compiled Lua, {} of them named .lua.",
-                self.others.count, self.others.named_lua
+                "Skipped {} without compiled Lua in them, {} named .lua.",
+                file_count(self.others.count),
+                self.others.named_lua
             )?;
         }
         writer.flush()

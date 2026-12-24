@@ -264,7 +264,7 @@ global store. It does not claim the global cannot be replaced by code outside th
 `luad callers` answers this in one command across a corpus, without joining exports:
 
 ```bash
-luad callers firmware/luci/sys.luac --proto 0/3 firmware/**/*.luac \
+luad callers firmware/luci/sys.luac --proto 0/3 $(find firmware -name '*.luac') \
   --link-convention luci-module-setglobal --format json | jq -c '
   .data.callers[] |
   {caller: .caller.path, call: .call_id,
@@ -274,7 +274,7 @@ luad callers firmware/luci/sys.luac --proto 0/3 firmware/**/*.luac \
 Read the answer beside its coverage before treating an empty list as meaningful:
 
 ```bash
-luad callers firmware/luci/sys.luac --proto 0/3 firmware/**/*.luac \
+luad callers firmware/luci/sys.luac --proto 0/3 $(find firmware -name '*.luac') \
   --link-convention luci-module-setglobal --format json | jq '
   .data.summary, (.data.files[] | {path, status, counts})'
 ```
@@ -484,7 +484,7 @@ they are not authentication tokens. Treat emitted cursors as opaque.
 ```bash
 # Fetch first page of 5 items
 PAGE1=$(luad query sample.luac --limit 5 --format json)
-echo "$PAGE1" | jq '.data.matches[] | {pc: .pc, mnemonic: .mnemonic}'
+echo "$PAGE1" | jq '.data.matches[] | {id, summary}'
 
 # Extract continuation cursor
 CURSOR=$(echo "$PAGE1" | jq -r '.data.next_cursor')
@@ -499,32 +499,31 @@ fi
 
 ## 12. Validating Live Output Against Schemas
 
-Validate live output against canonical JSON Schemas using standard validation tooling:
+luad prints the JSON Schema of each output format. This checks real output with
+[check-jsonschema](https://github.com/python-jsonschema/check-jsonschema):
 
 ```bash
 luad schema chunk > chunk.schema.json
-luad inspect sample.luac --format json | jsonschema -i - chunk.schema.json
+luad inspect sample.luac --format json | check-jsonschema --schemafile chunk.schema.json -
 
 luad schema callees > callees.schema.json
-luad callees sample.luac --format json | jsonschema -i - callees.schema.json
+luad callees sample.luac --format json | check-jsonschema --schemafile callees.schema.json -
 
 luad schema callgraph > callgraph.schema.json
-luad callgraph sample.luac --format json | jsonschema -i - callgraph.schema.json
+luad callgraph sample.luac --format json | check-jsonschema --schemafile callgraph.schema.json -
 
 luad schema origins > origins.schema.json
-luad origins sample.luac --format json | jsonschema -i - origins.schema.json
+luad origins sample.luac --format json | check-jsonschema --schemafile origins.schema.json -
 
 luad schema export > export.schema.json
-luad export sample.luac --format jsonl | while read -r record; do
-  printf '%s\n' "$record" | jsonschema -i - export.schema.json
-done
+mkdir records links
+luad export sample.luac --format jsonl | split -a 4 -l 1 - records/
+check-jsonschema --schemafile export.schema.json records/*
 
 luad schema link > link.schema.json
-luad export sample.luac --format jsonl --link-convention luci-module-setglobal | while read -r record; do
-  if printf '%s\n' "$record" | grep -q '"record_type":"cross_chunk_link"'; then
-    printf '%s\n' "$record" | jsonschema -i - link.schema.json
-  fi
-done
+luad export sample.luac --format jsonl --link-convention luci-module-setglobal | \
+  jq -c 'select(.record_type == "cross_chunk_link")' | split -a 4 -l 1 - links/
+check-jsonschema --schemafile link.schema.json links/*
 ```
 
 ---

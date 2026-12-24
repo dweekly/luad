@@ -381,8 +381,26 @@ fn script_line_length(bytes: &[u8]) -> usize {
 /// Whether unreadable input looks like Lua source text rather than a compiled chunk.
 fn looks_like_lua_source(bytes: &[u8]) -> bool {
     let bytes = &bytes[script_line_length(bytes)..];
-    !bytes.starts_with(b"\x1bLua")
-        && (bytes.starts_with(b"--") || bytes.iter().take(256).all(u8::is_ascii))
+    let start = &bytes[..bytes.len().min(256)];
+    // The cut at 256 bytes may split a character, which leaves the error without a length.
+    let is_text = match std::str::from_utf8(start) {
+        Ok(_) => true,
+        Err(error) => error.error_len().is_none(),
+    };
+    !start.starts_with(b"\x1b") && (start.starts_with(b"--") || is_text && !start.contains(&0))
+}
+
+/// What a file with no known Lua header most likely is, to follow an error about its format.
+fn unknown_format_hint(bytes: &[u8]) -> &'static str {
+    if bytes.is_empty() {
+        ": the file is empty"
+    } else if bytes.starts_with(b"\x1bLJ") {
+        ": this is LuaJIT bytecode, which luad doesn't read"
+    } else if looks_like_lua_source(bytes) {
+        ": this looks like plain text, such as Lua source, not compiled Lua"
+    } else {
+        " (header did not match known dialects)"
+    }
 }
 
 /// Exit code for a decoded chunk that did not pass validation, or `None` if it did.
@@ -577,8 +595,9 @@ fn parse_chunk_detailed(
     } else {
         if report_errors {
             eprintln!(
-                "{}: Unknown or unsupported bytecode format (header did not match known dialects)",
-                "error".red().bold()
+                "{}: Unknown or unsupported bytecode format{}",
+                "error".red().bold(),
+                unknown_format_hint(bytes)
             );
         }
         return Err((ExitCode::UnsupportedFormat, None));

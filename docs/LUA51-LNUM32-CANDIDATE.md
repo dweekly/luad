@@ -177,7 +177,7 @@ Inspect prototype references and closure upvalue bindings:
 Export comprehensive factual analysis records across all bytecode files in the unpacked firmware tree:
 
 ```console
-"$LUAD_BIN" export /path/to/unpacked_rootfs/usr/lib/lua/**/*.lua \
+"$LUAD_BIN" export $(find /path/to/unpacked_rootfs/usr/lib/lua -name '*.lua') \
   --format jsonl \
   --max-facts-per-file 50000 \
   --out /tmp/firmware_facts.jsonl
