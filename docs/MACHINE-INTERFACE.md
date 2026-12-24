@@ -490,6 +490,24 @@ site-specific parent register or upvalue, including when one child prototype is
 instantiated more than once. A convenience `upvalues` rendering can be added, but it
 must be a view of the same capture facts rather than a second analysis implementation.
 
+### `convert`
+
+`luad convert FILE -o OUT [--size-t 4|8]` writes a Lua 5.1 chunk in the layout an unmodified
+little-endian `luac` uses: 8-byte floating-point numbers, standard opcode numbers and, by
+default, an 8-byte `size_t`. `--size-t 4` suits a 32-bit `luac`. The input can be any Lua 5.1
+profile luad reads.
+
+Function order, instructions, registers, constants and debug data are kept, so every
+`proto:…:pc:…` ID means the same thing in both files. Byte offsets and hashes differ. A
+script line before the chunk and bytes after it are left out. Before writing, luad decodes
+the copy and compares it with the original.
+
+Whole numbers that OpenWrt's compiler stored as integers become floating-point numbers of
+the same value. A file has no faithful copy, and `convert` exits 4, when it holds an integer
+beyond 2^53, uses numbers that aren't 8 bytes wide, or was built for integer-only
+arithmetic. An existing output file is never overwritten: that exits 3. An invalid chunk
+exits 1. Nothing is written in any of these cases. There is no JSON output.
+
 ### `callees`
 
 Emits exactly one fact for every physical Lua 5.1 `CALL` and `TAILCALL`, across the

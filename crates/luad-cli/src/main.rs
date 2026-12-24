@@ -17,8 +17,8 @@ mod render;
 
 use args::{
     CalleesArgs, CallgraphArgs, CapabilitiesArgs, CfgArgs, Cli, Commands, CompletionsArgs,
-    DiagnosticsArgs, DiffArgs, DisasmArgs, ExplainArgs, ExportArgs, InspectArgs, OriginsArgs,
-    OutputFormat, QueryArgs, SchemaArgs, ValidateArgs, XrefsArgs,
+    ConvertArgs, DiagnosticsArgs, DiffArgs, DisasmArgs, ExplainArgs, ExportArgs, InspectArgs,
+    OriginsArgs, OutputFormat, QueryArgs, SchemaArgs, ValidateArgs, XrefsArgs,
 };
 use exit_codes::ExitCode;
 use luad_analysis::{
@@ -709,6 +709,7 @@ fn main() {
         Commands::Diagnostics(args) => handle_diagnostics(args, &mut writer),
         Commands::Schema(args) => handle_schema(args, &mut writer),
         Commands::Completions(args) => handle_completions(args, &mut writer),
+        Commands::Convert(args) => handle_convert(&args, &mut writer),
         Commands::Cfg(args) => handle_cfg(args, &mut writer),
         Commands::Callees(args) => handle_callees(args, &mut writer),
         Commands::Callgraph(args) => handle_callgraph(args, &mut writer),
@@ -2494,6 +2495,53 @@ fn handle_batch_query(
     } else {
         Ok(ExitCode::Success)
     }
+}
+
+fn handle_convert(args: &ConvertArgs, writer: &mut impl io::Write) -> io::Result<ExitCode> {
+    if !matches!(args.size_t, 4 | 8) {
+        eprintln!("{}: --size-t must be 4 or 8", "error".red());
+        return Ok(ExitCode::UsageError);
+    }
+    let bytes = match read_input_bytes(&args.file) {
+        Ok(bytes) => bytes,
+        Err(code) => return Ok(code),
+    };
+    let (chunk, ..) = match parse_chunk(&args.file, &bytes, false, args.dialect.as_deref()) {
+        Ok(parsed) => parsed,
+        Err(code) => return Ok(code),
+    };
+    if let Err(diagnostics) = validate_for_analysis(&chunk) {
+        return Ok(handle_analysis_validation_failure("chunk", &diagnostics));
+    }
+    let copy = match luad_dialect_lua51::write_stock_chunk_lua51(&chunk, args.size_t) {
+        Ok(copy) => copy,
+        Err(error) => {
+            eprintln!("{}: {error}", "error".red());
+            return Ok(ExitCode::UnsupportedFormat);
+        }
+    };
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&args.output)
+        .and_then(|mut file| file.write_all(&copy));
+    if let Err(error) = written {
+        eprintln!(
+            "{}: could not write '{}': {error}",
+            "error".red(),
+            args.output
+        );
+        return Ok(ExitCode::IoError);
+    }
+    writeln!(
+        writer,
+        "Wrote {} ({} to lua5.1, {}-byte size_t). Instructions, constants and debug data match the original.",
+        args.output, chunk.dialect, args.size_t
+    )?;
+    if chunk.trailing_bytes.is_some() {
+        writeln!(writer, "Left out the bytes after the end of the chunk.")?;
+    }
+    Ok(ExitCode::Success)
 }
 
 fn handle_diff(args: DiffArgs, writer: &mut impl io::Write) -> io::Result<ExitCode> {

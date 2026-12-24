@@ -32,10 +32,10 @@ Which command answers which question:
   What are the branches and blocks?              luad cfg
   What does this instruction do?                 luad explain
   Facts for a whole firmware tree, as JSONL?     luad export
+  How do I decompile this router's Lua?          luad convert FILE -o COPY, then unluac COPY
 
-`luad` has no decompiler and reconstructs no source. For readable Lua, compose with unluac
-after confirming the exact profile with `luad inspect`; see the comparison table in
-ROADMAP.md. Worked fact-consumption chains are in docs/examples/RECIPES.md.";
+`luad` has no decompiler and reconstructs no source. `luad convert` writes a copy of a vendor
+Lua 5.1 chunk that decompilers such as unluac can read. Worked fact-consumption chains are in docs/examples/RECIPES.md.";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -87,6 +87,9 @@ pub enum Commands {
 
     /// Compare two chunks structurally and semantically.
     Diff(DiffArgs),
+
+    /// Write a standard Lua 5.1 copy of a firmware chunk, for decompilers and stock luac.
+    Convert(ConvertArgs),
 
     /// Deterministic batch export of firmware artifacts in streaming JSONL format.
     Export(ExportArgs),
@@ -448,4 +451,22 @@ pub struct SchemaArgs {
 pub struct CompletionsArgs {
     /// Target shell to generate completions for.
     pub shell: clap_complete::Shell,
+}
+
+#[derive(Args, Debug)]
+pub struct ConvertArgs {
+    /// Path to the Lua 5.1 bytecode file.
+    pub file: String,
+
+    /// File to write. It must not exist yet.
+    #[arg(short, long)]
+    pub output: String,
+
+    /// Pointer width of the copy, in bytes. A 64-bit luac needs 8.
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u8).range(4..=8))]
+    pub size_t: u8,
+
+    /// Explicit Lua 5.1 dialect/profile override.
+    #[arg(short, long)]
+    pub dialect: Option<String>,
 }

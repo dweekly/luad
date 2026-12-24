@@ -62,6 +62,22 @@ matches for the other marker. Pandoc parsed the matching marker as a
 The application check establishes the marker's meaning. This was an internal
 trial with a locally compiled reader. [Pandoc custom readers](https://pandoc.org/custom-readers.html)
 
+### Decompiling OpenWrt Lua, 2026-12-24
+
+Inputs are the 13 vendored LuCI 23.05 sources, compiled and stripped with OpenWrt's LNUM32
+compiler. The table counts files for which the tool produced source. This was an internal
+run, and it doesn't measure how good the source is.
+
+| Tool | Files as built | After `luad convert` |
+|---|---:|---:|
+| unluac 1.3.0 (Java) | 0 of 13: `invalid code for lua number integrality: 4` | 13 of 13 |
+| unluac 2.0.0 (crates.io) | 1 of 13: `invalid constant tag 9` on the rest | 13 of 13 |
+
+Each converted file was byte for byte what official `luac` 5.1.5 writes from the same
+source. Neither tool's output is always valid Lua 5.1: for 10 of the 13 files, the Java tool
+printed `goto` labels, which Lua 5.1 doesn't have. unluac's `--opmap` and `--typemap` options
+were not tried. [unluac](https://sourceforge.net/projects/unluac/)
+
 ### Cache, toolchain and release-artifact trials, 2026-11-22
 
 The trials used the published macOS ARM64 0.4.1 binary. The local CLI at

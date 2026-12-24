@@ -634,6 +634,25 @@ luad origins tests/fixtures/firmware_tree/dispatcher.lua --format json | jq '.da
   `int=4,sizet=4,inst=4,num=8,endian=1,integral_flag=4`. Selecting stock `lua5.1`
   explicitly for this input is rejected by luad.
 
+Many decompilers refuse the second layout. `luad convert` writes a copy in the first one:
+
+```bash
+luad convert tests/fixtures/firmware_tree/dispatcher.lua -o dispatcher-standard.luac
+```
+
+To convert every compiled Lua 5.1 file in an extracted firmware tree, keeping the layout of
+its folders:
+
+```bash
+cd rootfs
+find . -type f \( -name '*.lua' -o -name '*.luac' \) | while IFS= read -r file; do
+  mkdir -p "../standard/$(dirname "$file")"
+  luad convert "$file" -o "../standard/$file" || echo "not converted: $file" >&2
+done
+```
+
+Plain Lua source is reported as not converted, because it needs no conversion.
+
 These declarations describe serialized fields, not host pointers or CPU architecture.
 They do not prove that a particular decompiler accepts the input or recovers correct
 source. The required walkthrough tests only luad's facts and refusal behavior.
@@ -652,5 +671,5 @@ does not install one. Record the actual tool version or revision, binary hash, i
 hash, command, and output when reporting an interoperability result. A zero exit status
 alone does not prove correct decompilation; validate recovered source against the
 fixture's source and behavior before making that claim. No external decompiler
-compatibility result is asserted by this walkthrough. For LNUM32, check the selected
-tool's explicit profile support; luad's disassembly remains available independently.
+compatibility result is asserted by this walkthrough. luad's disassembly remains available
+independently.

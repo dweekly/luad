@@ -3,6 +3,13 @@
 All notable changes are documented here. `luad` is a 0.x experimental tool: no dialect
 is promoted to a supported tier and no interface carries a compatibility promise yet.
 
+## Unreleased
+
+- `convert FILE -o COPY` writes a standard Lua 5.1 copy of a vendor chunk, so that
+  decompilers and ordinary `luac -l` can read it. It works on every Lua 5.1 profile luad
+  reads, including TP-Link Archer files with renumbered opcodes. Instructions, constants and
+  debug data are compared with the original before anything is written.
+
 ## 0.5.0 — 2026-12-24
 
 - Commands no longer report success for a file they could not read correctly. Some vendor
