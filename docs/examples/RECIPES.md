@@ -429,7 +429,19 @@ expected to produce equal digests.
 `tl_meta` thread-local metatable and its two closures were removed, `threadlocal` was
 simplified, and one line left the coroutine wrapper. Deleting two closures shifts every
 later prototype index, so a positional `luad diff` reports a cascade of shifted
-constants. Join by content instead:
+constants. Match functions first instead:
+
+```bash
+luac5.1 -s -o util-22.03.luac tests/corpus/luci-22.03/libs/luci-lib-base/luasrc/util.lua
+luac5.1 -s -o util-23.05.luac tests/corpus/luci-23.05/libs/luci-lib-base/luasrc/util.lua
+luad diff --align util-22.03.luac util-23.05.luac
+luad diff --align util-22.03.luac util-23.05.luac -f json |
+  jq -r '.data.functions[] | [.status, .old.stored_as, .new.stored_as] | @tsv'
+```
+
+It reports three changed functions (the main one, `threadlocal` and `coxpcall`) and two
+removed ones (`.__index` and `.__newindex`), with the instructions that differ. To compare
+many files at once, join by content digest:
 
 ```bash
 luac5.1 -s -o util-22.03.luac tests/corpus/luci-22.03/libs/luci-lib-base/luasrc/util.lua

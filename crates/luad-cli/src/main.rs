@@ -1244,6 +1244,14 @@ fn handle_schema(args: SchemaArgs, writer: &mut impl io::Write) -> io::Result<Ex
                 serde_json::to_string_pretty(&schema).unwrap_or_default()
             )?;
         }
+        "diff-align" => {
+            let schema = schema_for!(MachineDocument<luad_analysis::AlignedDiff>);
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string_pretty(&schema).unwrap_or_default()
+            )?;
+        }
         "capabilities" | "manifest" => {
             let schema = schema_for!(luad_core::CapabilityManifest);
             writeln!(
@@ -1286,7 +1294,7 @@ fn handle_schema(args: SchemaArgs, writer: &mut impl io::Write) -> io::Result<Ex
         }
         other => {
             eprintln!(
-                "{}: Unknown schema '{other}'. Supported: chunk, disasm, validate, diagnostic, diagnostics, instruction, cfg, callees, callgraph, callers, origins, xrefs, query, analysis, diff, capabilities, manifest, export, link",
+                "{}: Unknown schema '{other}'. Supported: chunk, disasm, validate, diagnostic, diagnostics, instruction, cfg, callees, callgraph, callers, origins, xrefs, query, analysis, diff, diff-align, capabilities, manifest, export, link",
                 "error".red()
             );
             return Ok(ExitCode::UsageError);
@@ -2496,6 +2504,36 @@ fn handle_batch_query(
     }
 }
 
+fn handle_aligned_diff(
+    format: OutputFormat,
+    old: &Chunk,
+    new: &Chunk,
+    (identity, config, interp): (InputIdentity, AnalysisConfiguration, ResolvedInterpretation),
+    writer: &mut impl io::Write,
+) -> io::Result<ExitCode> {
+    let diff = match luad_analysis::align_chunks(old, new) {
+        Ok(diff) => diff,
+        Err(error) => {
+            eprintln!("{}: {error}", "error".red());
+            return Ok(ExitCode::UnsupportedFormat);
+        }
+    };
+    match format {
+        OutputFormat::Text => render::render_aligned_diff(&diff, writer)?,
+        OutputFormat::Json => {
+            render::print_json(
+                &wrap_document(identity, interp, config, diff, vec![]),
+                writer,
+            )?;
+        }
+        OutputFormat::Jsonl | OutputFormat::Dot => {
+            eprintln!("{}: --align supports text and json output", "error".red());
+            return Ok(ExitCode::UsageError);
+        }
+    }
+    Ok(ExitCode::Success)
+}
+
 fn handle_diff(args: DiffArgs, writer: &mut impl io::Write) -> io::Result<ExitCode> {
     if let Some(selector) = args.ignore.as_deref() {
         if selector != "debug" {
@@ -2529,6 +2567,16 @@ fn handle_diff(args: DiffArgs, writer: &mut impl io::Write) -> io::Result<ExitCo
 
     if let Err(diags) = validate_for_analysis(&new_chunk) {
         return Ok(handle_analysis_validation_failure("new chunk", &diags));
+    }
+
+    if args.align {
+        return handle_aligned_diff(
+            args.format,
+            &old_chunk,
+            &new_chunk,
+            (identity, config, interp),
+            writer,
+        );
     }
 
     if old_chunk.dialect != new_chunk.dialect && !args.semantic {

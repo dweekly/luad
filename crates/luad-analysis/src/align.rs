@@ -1,0 +1,1168 @@
+//! Function-aligned comparison of two Lua 5.1 chunks, never behavioral equivalence.
+//!
+//! Positional comparison reports one deleted function as a change to everything after
+//! it. Here functions are paired first, then instructions within each pair are aligned.
+//! Operands are compared by meaning: constants by value and jumps by destination.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+use luad_core::model::{Chunk, ConstantValue, Prototype};
+use luad_core::scalar::{render_byte_string, render_constant};
+use luad_core::StableId;
+use luad_dialect_lua51::opcodes::{Opcode51, RawInstruction51};
+use luad_dialect_lua51::roles::{discover_roles_lua51, Lua51PhysicalRole};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Smallest shared share of instructions that pairs two functions by similarity.
+pub const MIN_SIMILARITY: f64 = 0.5;
+/// Largest number of added plus removed instructions aligned within one pair.
+const MAX_EDITS: usize = 2_000;
+/// Total comparison steps across one chunk pair.
+const WORK_BUDGET: usize = 200_000_000;
+
+/// Why two functions were treated as versions of each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum MatchBasis {
+    /// Both are the main function of their chunk.
+    Root,
+    /// All compared content is equal, including nested functions.
+    Content,
+    /// Both are stored under the same global or field name, which is unique on each side.
+    Name,
+    /// Best remaining candidate by shared instructions; see `similarity`.
+    Similarity,
+}
+
+/// Outcome for one function or pair of functions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum FunctionStatus {
+    /// Compared content differs.
+    Changed,
+    /// Only register numbers or the declared stack size differ.
+    RegistersOnly,
+    /// Equal content stored under a different name.
+    Renamed,
+    /// Equal content under a different parent function.
+    Moved,
+    /// Present only in the new chunk.
+    Added,
+    /// Present only in the old chunk.
+    Removed,
+}
+
+/// One function on one side of the comparison.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FunctionRef {
+    /// Function ID within its own chunk.
+    pub id: StableId,
+    /// Global name, or `.field` name, that the parent stores the new closure under.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stored_as: Option<String>,
+    /// Declared first line. Zero when absent.
+    pub line_defined: usize,
+    /// Number of physical instruction words.
+    pub instruction_count: usize,
+}
+
+/// One instruction present on only one side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InstructionRef {
+    /// Physical program counter within the function.
+    pub pc: usize,
+    /// Absolute byte offset in the input file.
+    pub byte_offset: usize,
+    /// Bounded description of the instruction.
+    pub text: String,
+}
+
+/// A run of instructions replaced by another run. Either side may be empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InstructionHunk {
+    pub removed: Vec<InstructionRef>,
+    pub added: Vec<InstructionRef>,
+}
+
+/// An aligned jump that now lands on a different instruction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct JumpChange {
+    pub old_pc: usize,
+    pub new_pc: usize,
+    pub old_target: usize,
+    pub new_target: usize,
+}
+
+/// Comparison of one function, or a function present on one side only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FunctionDiff {
+    pub status: FunctionStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_by: Option<MatchBasis>,
+    /// Shared share of instructions, from 0 to 1, when paired by similarity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub similarity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old: Option<FunctionRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new: Option<FunctionRef>,
+    /// Changed declarations, such as parameter count.
+    pub header_changes: Vec<String>,
+    /// Bounded previews of constant-pool values only in the old function.
+    pub constants_removed: Vec<String>,
+    /// Bounded previews of constant-pool values only in the new function.
+    pub constants_added: Vec<String>,
+    pub instruction_hunks: Vec<InstructionHunk>,
+    pub jump_changes: Vec<JumpChange>,
+    /// Aligned instructions that differ only in register numbers.
+    pub register_only_changes: usize,
+    /// False when a limit stopped instruction alignment, so the hunk is one coarse block.
+    pub alignment_complete: bool,
+}
+
+impl FunctionDiff {
+    fn empty(status: FunctionStatus) -> Self {
+        Self {
+            status,
+            matched_by: None,
+            similarity: None,
+            old: None,
+            new: None,
+            header_changes: Vec::new(),
+            constants_removed: Vec::new(),
+            constants_added: Vec::new(),
+            instruction_hunks: Vec::new(),
+            jump_changes: Vec::new(),
+            register_only_changes: 0,
+            alignment_complete: true,
+        }
+    }
+}
+
+/// Function counts for the whole comparison.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AlignmentSummary {
+    pub old_functions: usize,
+    pub new_functions: usize,
+    pub unchanged: usize,
+    pub changed: usize,
+    pub registers_only: usize,
+    pub renamed: usize,
+    pub moved: usize,
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// Function-aligned comparison report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AlignedDiff {
+    pub old_sha256: String,
+    pub new_sha256: String,
+    pub old_profile: String,
+    pub new_profile: String,
+    /// Changed chunk-level fields.
+    pub header_changes: Vec<String>,
+    pub summary: AlignmentSummary,
+    /// Functions with a difference, parents before children.
+    pub functions: Vec<FunctionDiff>,
+    /// No difference in compared content. Never a claim of equal behavior.
+    pub is_identical: bool,
+    /// False when a limit stopped matching or alignment.
+    pub is_complete: bool,
+    /// Content this comparison never looks at.
+    pub not_compared: Vec<String>,
+}
+
+/// Failure to run an aligned comparison.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AlignError {
+    #[error("function alignment is defined only for Lua 5.1 chunks, not '{0}'")]
+    UnsupportedDialect(String),
+}
+
+#[derive(Clone, Copy)]
+enum Field {
+    Register(u16),
+    Constant(usize),
+    Upvalue(u16),
+    Child(usize),
+    Immediate(i64),
+    Jump(usize),
+}
+
+struct Decoded {
+    name: &'static str,
+    code: i64,
+    fields: Vec<Field>,
+}
+
+fn rk(value: u16) -> Field {
+    if value & 0x100 == 0 {
+        Field::Register(value)
+    } else {
+        Field::Constant(usize::from(value & 0xff))
+    }
+}
+
+fn decode(proto: &Prototype, pc: usize, role: Lua51PhysicalRole) -> Decoded {
+    use Field::{Child, Constant, Immediate, Jump, Register, Upvalue};
+    let word = &proto.instructions[pc];
+    let raw = RawInstruction51::from_word(word);
+    let (a, b) = (Register(u16::from(raw.a)), Register(raw.b));
+    let imm = |value: u16| Immediate(i64::from(value));
+    match role {
+        Lua51PhysicalRole::ClosureBinding { .. } => {
+            let (name, field) = if raw.opcode == Some(Opcode51::Move) {
+                ("capture-register", b)
+            } else {
+                ("capture-upvalue", Upvalue(raw.b))
+            };
+            return Decoded {
+                name,
+                code: 100,
+                fields: vec![field],
+            };
+        }
+        Lua51PhysicalRole::SetlistExtra { .. } => {
+            return Decoded {
+                name: "setlist-extra",
+                code: 101,
+                fields: vec![Immediate(i64::from(word.raw_word))],
+            };
+        }
+        Lua51PhysicalRole::Instruction => {}
+    }
+    let Some(op) = raw.opcode else {
+        return Decoded {
+            name: "UNKNOWN",
+            code: 102,
+            fields: vec![Immediate(i64::from(word.raw_word))],
+        };
+    };
+    let jump = Jump(usize::try_from(pc as i64 + 1 + i64::from(raw.sbx)).unwrap_or(usize::MAX));
+    let fields = match op {
+        Opcode51::Move | Opcode51::Unm | Opcode51::Not | Opcode51::Len => vec![a, b],
+        Opcode51::LoadK | Opcode51::GetGlobal | Opcode51::SetGlobal => {
+            vec![a, Constant(raw.bx as usize)]
+        }
+        Opcode51::LoadBool => vec![a, imm(raw.b), imm(raw.c)],
+        // The register range length is content; where it starts is allocation.
+        Opcode51::LoadNil => {
+            vec![a, Immediate(i64::from(raw.b) - i64::from(raw.a))]
+        }
+        Opcode51::GetUpval | Opcode51::SetUpval => vec![a, Upvalue(raw.b)],
+        Opcode51::GetTable | Opcode51::SelfOp => vec![a, b, rk(raw.c)],
+        Opcode51::SetTable
+        | Opcode51::Add
+        | Opcode51::Sub
+        | Opcode51::Mul
+        | Opcode51::Div
+        | Opcode51::Mod
+        | Opcode51::Pow => vec![a, rk(raw.b), rk(raw.c)],
+        Opcode51::NewTable | Opcode51::Call | Opcode51::TailCall | Opcode51::SetList => {
+            vec![a, imm(raw.b), imm(raw.c)]
+        }
+        Opcode51::Concat => {
+            vec![a, b, Immediate(i64::from(raw.c) - i64::from(raw.b))]
+        }
+        Opcode51::Jmp => vec![jump],
+        Opcode51::Eq | Opcode51::Lt | Opcode51::Le => {
+            vec![Immediate(i64::from(raw.a)), rk(raw.b), rk(raw.c)]
+        }
+        Opcode51::Test => vec![a, imm(raw.c)],
+        Opcode51::TestSet => vec![a, b, imm(raw.c)],
+        Opcode51::Return | Opcode51::VarArg => vec![a, imm(raw.b)],
+        Opcode51::ForLoop | Opcode51::ForPrep => vec![a, jump],
+        Opcode51::TForLoop => vec![a, imm(raw.c)],
+        Opcode51::Close => vec![a],
+        Opcode51::Closure => vec![a, Child(raw.bx as usize)],
+    };
+    Decoded {
+        name: op.name(),
+        code: op as i64,
+        fields,
+    }
+}
+
+/// Assigns equal small numbers to equal content across both chunks.
+#[derive(Default)]
+struct Interner {
+    constants: HashMap<Vec<u8>, u32>,
+    tokens: HashMap<Vec<i64>, u32>,
+}
+
+impl Interner {
+    fn token(&mut self, key: Vec<i64>) -> u32 {
+        let next = self.tokens.len() as u32;
+        *self.tokens.entry(key).or_insert(next)
+    }
+
+    fn constant(&mut self, value: &ConstantValue, unify_numbers: bool) -> u32 {
+        let number = |tag: u8, bits: u64| {
+            let mut key = vec![tag];
+            key.extend_from_slice(&bits.to_be_bytes());
+            key
+        };
+        let key = match value {
+            ConstantValue::Nil => vec![0],
+            ConstantValue::Boolean(v) => vec![1, u8::from(*v)],
+            // Profiles that store whole numbers differently still mean the same number.
+            ConstantValue::Integer { val, .. }
+                if unify_numbers && val.unsigned_abs() <= 1 << 53 =>
+            {
+                number(3, (*val as f64).to_bits())
+            }
+            ConstantValue::Integer { val, .. } => number(2, *val as u64),
+            ConstantValue::Float { val, .. } => number(3, val.to_bits()),
+            ConstantValue::ShortString(s) | ConstantValue::LongString(s) => {
+                let mut key = vec![4];
+                key.extend_from_slice(&s.raw_bytes);
+                key
+            }
+        };
+        let next = self.constants.len() as u32;
+        *self.constants.entry(key).or_insert(next)
+    }
+}
+
+struct Function<'a> {
+    proto: &'a Prototype,
+    children: Vec<usize>,
+    stored_as: Option<String>,
+    constants: Vec<u32>,
+    /// Instruction content without register numbers, jump distances or child identity.
+    shape: Vec<u32>,
+    /// `shape` with register numbers.
+    placed: Vec<u32>,
+    /// Child index for CLOSURE instructions.
+    child_at: BTreeMap<usize, usize>,
+    jump_at: BTreeMap<usize, usize>,
+    /// Content of this function and everything nested in it.
+    digest: u32,
+}
+
+fn stored_name(proto: &Prototype, roles: &[Lua51PhysicalRole], pc: usize) -> Option<String> {
+    let register = RawInstruction51::from_word(&proto.instructions[pc]).a;
+    let store_pc = (pc + 1..roles.len()).find(|&next| roles[next].is_executable())?;
+    let raw = RawInstruction51::from_word(&proto.instructions[store_pc]);
+    let text = |index: usize| match &proto.constants.get(index)?.value {
+        ConstantValue::ShortString(s) | ConstantValue::LongString(s) => {
+            let plain = s.raw_bytes.len() <= 64
+                && s.raw_bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+            Some(if plain {
+                String::from_utf8_lossy(&s.raw_bytes).into_owned()
+            } else {
+                render_byte_string(&s.raw_bytes)
+            })
+        }
+        _ => None,
+    };
+    match raw.opcode? {
+        Opcode51::SetGlobal if raw.a == register => text(raw.bx as usize),
+        Opcode51::SetTable if raw.c == u16::from(register) && raw.b & 0x100 != 0 => {
+            text(usize::from(raw.b & 0xff)).map(|name| format!(".{name}"))
+        }
+        _ => None,
+    }
+}
+
+fn index<'a>(
+    proto: &'a Prototype,
+    stored_as: Option<String>,
+    unify_numbers: bool,
+    interner: &mut Interner,
+    out: &mut Vec<Function<'a>>,
+) -> usize {
+    let slot = out.len();
+    out.push(Function {
+        proto,
+        children: Vec::new(),
+        stored_as,
+        constants: Vec::new(),
+        shape: Vec::new(),
+        placed: Vec::new(),
+        child_at: BTreeMap::new(),
+        jump_at: BTreeMap::new(),
+        digest: 0,
+    });
+    let roles = discover_roles_lua51(proto).roles;
+    let constants: Vec<u32> = proto
+        .constants
+        .iter()
+        .map(|k| interner.constant(&k.value, unify_numbers))
+        .collect();
+    let (mut shape, mut placed) = (Vec::new(), Vec::new());
+    let (mut child_at, mut jump_at) = (BTreeMap::new(), BTreeMap::new());
+    let mut names: Vec<Option<String>> = vec![None; proto.protos.len()];
+    for (pc, role) in roles.iter().enumerate() {
+        let decoded = decode(proto, pc, *role);
+        let mut key = vec![decoded.code];
+        let mut placed_key = vec![-1];
+        for field in &decoded.fields {
+            let (tag, value) = match *field {
+                Field::Register(r) => {
+                    placed_key.push(i64::from(r));
+                    (0, 0)
+                }
+                Field::Constant(k) => match constants.get(k) {
+                    Some(id) => (1, i64::from(*id)),
+                    None => (2, k as i64),
+                },
+                Field::Upvalue(u) => (3, i64::from(u)),
+                Field::Immediate(v) => (4, v),
+                Field::Child(child) => {
+                    child_at.insert(pc, child);
+                    if let Some(name @ None) = names.get_mut(child) {
+                        *name = stored_name(proto, &roles, pc);
+                    }
+                    (5, 0)
+                }
+                Field::Jump(target) => {
+                    jump_at.insert(pc, target);
+                    (6, 0)
+                }
+            };
+            key.extend([tag, value]);
+        }
+        let token = interner.token(key);
+        placed_key.push(i64::from(token));
+        shape.push(token);
+        placed.push(interner.token(placed_key));
+    }
+    let children: Vec<usize> = proto
+        .protos
+        .iter()
+        .zip(names)
+        .map(|(child, name)| index(child, name, unify_numbers, interner, out))
+        .collect();
+
+    let mut pool = constants.clone();
+    pool.sort_unstable();
+    let mut key = vec![
+        -2,
+        i64::from(proto.numparams),
+        i64::from(proto.is_vararg),
+        i64::from(proto.maxstacksize),
+        proto.upvalues.len() as i64,
+        pool.len() as i64,
+    ];
+    key.extend(pool.iter().map(|&k| i64::from(k)));
+    for (pc, token) in placed.iter().enumerate() {
+        key.push(i64::from(*token));
+        if let Some(target) = jump_at.get(&pc) {
+            key.push(*target as i64 - pc as i64);
+        }
+        if let Some(child) = child_at.get(&pc).and_then(|&c| children.get(c)) {
+            key.push(i64::from(out[*child].digest));
+        }
+    }
+    // Children no CLOSURE reaches still belong to the content.
+    key.push(-3);
+    key.extend(children.iter().map(|&c| i64::from(out[c].digest)));
+    let digest = interner.token(key);
+    let function = &mut out[slot];
+    function.children = children;
+    function.constants = constants;
+    function.shape = shape;
+    function.placed = placed;
+    function.child_at = child_at;
+    function.jump_at = jump_at;
+    function.digest = digest;
+    slot
+}
+
+struct Pairing {
+    old: usize,
+    new: usize,
+    basis: MatchBasis,
+    similarity: Option<f64>,
+}
+
+struct Matcher<'a, 'b> {
+    old: &'b [Function<'a>],
+    new: &'b [Function<'a>],
+    work: usize,
+    complete: bool,
+}
+
+impl Matcher<'_, '_> {
+    fn spend(&mut self, steps: usize) -> bool {
+        if self.work < steps {
+            self.complete = false;
+            return false;
+        }
+        self.work -= steps;
+        true
+    }
+
+    /// Pair the children of two paired functions. Unpaired children stay unpaired.
+    fn pair_children(&mut self, old_parent: usize, new_parent: usize) -> Vec<Pairing> {
+        let mut old_left = self.old[old_parent].children.clone();
+        let mut new_left = self.new[new_parent].children.clone();
+        let mut pairs = Vec::new();
+        let (olds, news) = (self.old, self.new);
+
+        // Equal content under the same name first, then equal content alone. Equal
+        // functions are interchangeable, so order decides among duplicates.
+        for by_name in [true, false] {
+            let key =
+                |f: &Function<'_>| (f.digest, if by_name { f.stored_as.clone() } else { None });
+            let mut waiting: HashMap<_, VecDeque<usize>> = HashMap::new();
+            for &n in &new_left {
+                waiting.entry(key(&news[n])).or_default().push_back(n);
+            }
+            let mut taken = HashSet::new();
+            old_left.retain(|&o| {
+                let Some(n) = waiting.get_mut(&key(&olds[o])).and_then(|q| q.pop_front()) else {
+                    return true;
+                };
+                taken.insert(n);
+                pairs.push(Pairing {
+                    old: o,
+                    new: n,
+                    basis: MatchBasis::Content,
+                    similarity: None,
+                });
+                false
+            });
+            new_left.retain(|n| !taken.contains(n));
+        }
+
+        let unique = |functions: &[Function<'_>], left: &[usize]| {
+            let mut names: HashMap<String, Option<usize>> = HashMap::new();
+            for &f in left {
+                if let Some(name) = &functions[f].stored_as {
+                    names
+                        .entry(name.clone())
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some(f));
+                }
+            }
+            names
+        };
+        let new_names = unique(news, &new_left);
+        let old_names = unique(olds, &old_left);
+        let mut taken = HashSet::new();
+        old_left.retain(|&o| {
+            let Some(name) = &olds[o].stored_as else {
+                return true;
+            };
+            match (old_names.get(name), new_names.get(name)) {
+                (Some(Some(_)), Some(Some(n))) => {
+                    taken.insert(*n);
+                    pairs.push(Pairing {
+                        old: o,
+                        new: *n,
+                        basis: MatchBasis::Name,
+                        similarity: None,
+                    });
+                    false
+                }
+                _ => true,
+            }
+        });
+        new_left.retain(|n| !taken.contains(n));
+
+        let mut candidates = Vec::new();
+        let sorted = |f: &Function<'_>| {
+            let mut tokens = f.shape.clone();
+            tokens.sort_unstable();
+            tokens
+        };
+        let cost: usize = old_left
+            .iter()
+            .map(|&o| olds[o].shape.len().saturating_mul(new_left.len()))
+            .chain(
+                new_left
+                    .iter()
+                    .map(|&n| news[n].shape.len().saturating_mul(old_left.len())),
+            )
+            .fold(0, usize::saturating_add);
+        if !old_left.is_empty() && !new_left.is_empty() && self.spend(cost) {
+            let old_tokens: Vec<_> = old_left.iter().map(|&o| sorted(&olds[o])).collect();
+            let new_tokens: Vec<_> = new_left.iter().map(|&n| sorted(&news[n])).collect();
+            for (i, a) in old_tokens.iter().enumerate() {
+                for (j, b) in new_tokens.iter().enumerate() {
+                    let score = shared_share(a, b);
+                    if score >= MIN_SIMILARITY {
+                        candidates.push((score, i, j));
+                    }
+                }
+            }
+        }
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+        let (mut used_old, mut used_new) =
+            (vec![false; old_left.len()], vec![false; new_left.len()]);
+        for (score, i, j) in candidates {
+            if used_old[i] || used_new[j] {
+                continue;
+            }
+            (used_old[i], used_new[j]) = (true, true);
+            pairs.push(Pairing {
+                old: old_left[i],
+                new: new_left[j],
+                basis: MatchBasis::Similarity,
+                similarity: Some((score * 1000.0).round() / 1000.0),
+            });
+        }
+        pairs
+    }
+}
+
+/// Twice the shared token count over the total token count, for sorted inputs.
+fn shared_share(a: &[u32], b: &[u32]) -> f64 {
+    let (mut i, mut j, mut shared) = (0, 0, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    2.0 * shared as f64 / (a.len() + b.len()).max(1) as f64
+}
+
+/// Shortest edit alignment: pairs of equal positions in increasing order.
+/// `None` when the edit or step limit is reached.
+fn align(a: &[u64], b: &[u64], work: &mut usize) -> Option<Vec<(usize, usize)>> {
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (am, bm) = (&a[prefix..a.len() - suffix], &b[prefix..b.len() - suffix]);
+    let (n, m) = (am.len(), bm.len());
+    let mut matches: Vec<(usize, usize)> = (0..prefix).map(|i| (i, i)).collect();
+
+    // Myers' greedy algorithm. Row d holds the furthest old position on each diagonal.
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut found = None;
+    'search: for d in 0..=(n + m).min(MAX_EDITS) {
+        let mut row = vec![0usize; 2 * d + 1];
+        for step in 0..=d {
+            let k = 2 * step; // diagonal k - d
+            let mut x = match rows.last() {
+                None => 0,
+                Some(previous) => {
+                    // Previous row covers diagonals -(d-1)..=(d-1).
+                    let down = previous.get(k).copied();
+                    let right = k
+                        .checked_sub(2)
+                        .and_then(|i| previous.get(i))
+                        .map(|x| x + 1);
+                    match (down, right) {
+                        (Some(down), Some(right)) => down.max(right),
+                        (Some(down), None) => down,
+                        (None, Some(right)) => right,
+                        (None, None) => 0,
+                    }
+                }
+            };
+            // y = x - diagonal; an x past either end cannot extend.
+            let y_of = |x: usize| (x + d).checked_sub(k);
+            let start = x;
+            while let Some(y) = y_of(x) {
+                if x < n && y < m && am[x] == bm[y] {
+                    x += 1;
+                } else {
+                    break;
+                }
+            }
+            *work = work.checked_sub(x.saturating_sub(start) + 1)?;
+            row[k] = x;
+            if x == n && y_of(x) == Some(m) {
+                rows.push(row);
+                found = Some((d, k));
+                break 'search;
+            }
+        }
+        rows.push(row);
+    }
+    let (mut d, mut k) = found?;
+    let mut middle = Vec::new();
+    let mut x = rows[d][k];
+    loop {
+        let entry = if d == 0 {
+            0
+        } else {
+            let previous = &rows[d - 1];
+            let down = previous.get(k).copied();
+            let right = k
+                .checked_sub(2)
+                .and_then(|i| previous.get(i))
+                .map(|x| x + 1);
+            down.max(right).unwrap_or(0)
+        };
+        while x > entry {
+            x -= 1;
+            middle.push((prefix + x, prefix + x + d - k));
+        }
+        if d == 0 {
+            break;
+        }
+        let previous = &rows[d - 1];
+        let down = previous.get(k).copied();
+        let right = k
+            .checked_sub(2)
+            .and_then(|i| previous.get(i))
+            .map(|x| x + 1);
+        if right.is_some() && right >= down {
+            k -= 2;
+            x = entry - 1;
+        } else {
+            x = entry;
+        }
+        d -= 1;
+    }
+    middle.reverse();
+    matches.extend(middle);
+    matches.extend((0..suffix).map(|i| (a.len() - suffix + i, b.len() - suffix + i)));
+    Some(matches)
+}
+
+fn describe(proto: &Prototype, roles: &[Lua51PhysicalRole], pc: usize) -> InstructionRef {
+    let decoded = decode(proto, pc, roles[pc]);
+    let mut text = decoded.name.to_string();
+    for field in decoded.fields {
+        text.push(' ');
+        text.push_str(&match field {
+            Field::Register(r) => format!("R{r}"),
+            Field::Constant(k) => proto
+                .constants
+                .get(k)
+                .map_or_else(|| format!("K{k}?"), |c| render_constant(&c.value)),
+            Field::Upvalue(u) => format!("U{u}"),
+            Field::Child(c) => format!("{}", proto.path.child(c)),
+            Field::Immediate(v) => v.to_string(),
+            Field::Jump(target) => format!("->{target}"),
+        });
+    }
+    InstructionRef {
+        pc,
+        byte_offset: proto.instructions[pc].source.byte_offset,
+        text,
+    }
+}
+
+fn function_ref(function: &Function<'_>) -> FunctionRef {
+    FunctionRef {
+        id: function.proto.id.clone(),
+        stored_as: function.stored_as.clone(),
+        line_defined: function.proto.line_defined,
+        instruction_count: function.proto.instructions.len(),
+    }
+}
+
+/// Constant values with more copies in `a` than in `b`, in pool order.
+fn only_in(a: &Function<'_>, b: &Function<'_>) -> Vec<String> {
+    let mut other: HashMap<u32, usize> = HashMap::new();
+    for id in &b.constants {
+        *other.entry(*id).or_default() += 1;
+    }
+    let mut out = Vec::new();
+    for (id, constant) in a.constants.iter().zip(&a.proto.constants) {
+        match other.get_mut(id) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => out.push(render_constant(&constant.value)),
+        }
+    }
+    out
+}
+
+fn one_sided(function: &Function<'_>, status: FunctionStatus) -> FunctionDiff {
+    let constants = function
+        .proto
+        .constants
+        .iter()
+        .map(|k| render_constant(&k.value))
+        .collect();
+    let mut diff = FunctionDiff::empty(status);
+    if status == FunctionStatus::Added {
+        diff.new = Some(function_ref(function));
+        diff.constants_added = constants;
+    } else {
+        diff.old = Some(function_ref(function));
+        diff.constants_removed = constants;
+    }
+    diff
+}
+
+/// Compare one pair. `None` means no difference beyond nested functions.
+fn compare_pair(
+    a: &Function<'_>,
+    b: &Function<'_>,
+    pair: &Pairing,
+    child_ids: (&HashMap<usize, u64>, &HashMap<usize, u64>),
+    work: &mut usize,
+) -> Option<FunctionDiff> {
+    let tokens = |f: &Function<'_>, ids: &HashMap<usize, u64>, side: u64| -> Vec<u64> {
+        let mut tokens: Vec<u64> = f.shape.iter().map(|&t| u64::from(t)).collect();
+        for (&pc, &child) in &f.child_at {
+            tokens[pc] = f.children.get(child).map_or(side << 61, |slot| {
+                ids.get(slot).copied().unwrap_or(side << 61 | *slot as u64)
+            });
+        }
+        tokens
+    };
+    let a_tokens = tokens(a, child_ids.0, 1);
+    let b_tokens = tokens(b, child_ids.1, 2);
+    let aligned = align(&a_tokens, &b_tokens, work);
+    let alignment_complete = aligned.is_some();
+    let matches = aligned.unwrap_or_default();
+
+    let mut header_changes = Vec::new();
+    let mut header = |name: &str, old: usize, new: usize| {
+        if old != new {
+            header_changes.push(format!("{name}: {old} -> {new}"));
+        }
+    };
+    header(
+        "parameters",
+        a.proto.numparams.into(),
+        b.proto.numparams.into(),
+    );
+    header(
+        "vararg flags",
+        a.proto.is_vararg.into(),
+        b.proto.is_vararg.into(),
+    );
+    header(
+        "captured variables",
+        a.proto.upvalues.len(),
+        b.proto.upvalues.len(),
+    );
+    let content_header_changes = !header_changes.is_empty();
+    let stack = (a.proto.maxstacksize, b.proto.maxstacksize);
+    if stack.0 != stack.1 {
+        header_changes.push(format!("stack size: {} -> {}", stack.0, stack.1));
+    }
+
+    let mut instruction_hunks = Vec::new();
+    let mut register_only_changes = 0;
+    let mut jump_changes = Vec::new();
+    let a_roles = discover_roles_lua51(a.proto).roles;
+    let b_roles = discover_roles_lua51(b.proto).roles;
+    let (mut i, mut j) = (0, 0);
+    let end = (a_tokens.len(), b_tokens.len());
+    for &(next_i, next_j) in matches.iter().chain(std::iter::once(&end)) {
+        if i < next_i || j < next_j {
+            instruction_hunks.push(InstructionHunk {
+                removed: (i..next_i)
+                    .map(|pc| describe(a.proto, &a_roles, pc))
+                    .collect(),
+                added: (j..next_j)
+                    .map(|pc| describe(b.proto, &b_roles, pc))
+                    .collect(),
+            });
+        }
+        (i, j) = (next_i + 1, next_j + 1);
+    }
+    // A jump is unchanged when the first aligned instruction at or after its old
+    // target is the partner of the one at or after its new target.
+    let old_landing = |target: usize| matches.partition_point(|m| m.0 < target);
+    let new_landing = |target: usize| matches.partition_point(|m| m.1 < target);
+    for &(x, y) in &matches {
+        if a.placed[x] != b.placed[y] {
+            register_only_changes += 1;
+        }
+        if let (Some(&old_target), Some(&new_target)) = (a.jump_at.get(&x), b.jump_at.get(&y)) {
+            if old_landing(old_target) != new_landing(new_target) {
+                jump_changes.push(JumpChange {
+                    old_pc: x,
+                    new_pc: y,
+                    old_target,
+                    new_target,
+                });
+            }
+        }
+    }
+    let constants_removed = only_in(a, b);
+    let constants_added = only_in(b, a);
+
+    let changed = content_header_changes
+        || !instruction_hunks.is_empty()
+        || !jump_changes.is_empty()
+        || !constants_removed.is_empty()
+        || !constants_added.is_empty();
+    let status = if changed {
+        FunctionStatus::Changed
+    } else if register_only_changes > 0 || stack.0 != stack.1 {
+        FunctionStatus::RegistersOnly
+    } else if a.stored_as != b.stored_as {
+        FunctionStatus::Renamed
+    } else {
+        return None;
+    };
+    Some(FunctionDiff {
+        status,
+        matched_by: Some(pair.basis),
+        similarity: pair.similarity,
+        old: Some(function_ref(a)),
+        new: Some(function_ref(b)),
+        header_changes,
+        constants_removed,
+        constants_added,
+        instruction_hunks,
+        jump_changes,
+        register_only_changes,
+        alignment_complete,
+    })
+}
+
+fn subtree(functions: &[Function<'_>], root: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut pending = vec![root];
+    while let Some(f) = pending.pop() {
+        out.push(f);
+        pending.extend(functions[f].children.iter().rev());
+    }
+    out
+}
+
+/// Compare two parsed and validated Lua 5.1 chunks function by function.
+///
+/// Callers must validate both chunks first, as for every other analysis.
+pub fn align_chunks(old: &Chunk, new: &Chunk) -> Result<AlignedDiff, AlignError> {
+    for chunk in [old, new] {
+        if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
+            return Err(AlignError::UnsupportedDialect(chunk.dialect.clone()));
+        }
+    }
+    let unify_numbers = old.dialect != new.dialect;
+    let mut interner = Interner::default();
+    let (mut olds, mut news): (Vec<Function<'_>>, Vec<Function<'_>>) = (Vec::new(), Vec::new());
+    index(
+        &old.main_proto,
+        None,
+        unify_numbers,
+        &mut interner,
+        &mut olds,
+    );
+    index(
+        &new.main_proto,
+        None,
+        unify_numbers,
+        &mut interner,
+        &mut news,
+    );
+    drop(interner);
+
+    let mut header_changes = Vec::new();
+    if old.dialect != new.dialect {
+        header_changes.push(format!("profile: {} -> {}", old.dialect, new.dialect));
+    }
+    for (name, a, b) in [
+        (
+            "size_t width",
+            old.header.sizeof_sizet,
+            new.header.sizeof_sizet,
+        ),
+        (
+            "number width",
+            old.header.lua_number_size,
+            new.header.lua_number_size,
+        ),
+        (
+            "instruction width",
+            old.header.instruction_size,
+            new.header.instruction_size,
+        ),
+    ] {
+        if a != b {
+            header_changes.push(format!("{name}: {a} -> {b}"));
+        }
+    }
+    if old.trailing_bytes != new.trailing_bytes {
+        header_changes.push("trailing bytes changed".to_string());
+    }
+
+    let mut summary = AlignmentSummary {
+        old_functions: olds.len(),
+        new_functions: news.len(),
+        ..AlignmentSummary::default()
+    };
+    let mut matcher = Matcher {
+        old: &olds,
+        new: &news,
+        work: WORK_BUDGET,
+        complete: true,
+    };
+    let mut functions = Vec::new();
+    let (mut lost, mut gained): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+    let mut next_pair_id = 0u64;
+    let mut pending = vec![Pairing {
+        old: 0,
+        new: 0,
+        basis: MatchBasis::Root,
+        similarity: None,
+    }];
+    while let Some(pair) = pending.pop() {
+        let (a, b) = (&olds[pair.old], &news[pair.new]);
+        if a.digest == b.digest {
+            // Equal content, nested functions included, so only the name can differ.
+            let size = subtree(&olds, pair.old).len();
+            if a.stored_as == b.stored_as {
+                summary.unchanged += size;
+            } else {
+                summary.unchanged += size - 1;
+                functions.push(FunctionDiff {
+                    matched_by: Some(pair.basis),
+                    similarity: pair.similarity,
+                    old: Some(function_ref(a)),
+                    new: Some(function_ref(b)),
+                    ..FunctionDiff::empty(FunctionStatus::Renamed)
+                });
+            }
+            continue;
+        }
+        let mut children = matcher.pair_children(pair.old, pair.new);
+        children.sort_by_key(|p| p.new);
+        let (mut old_ids, mut new_ids) = (HashMap::new(), HashMap::new());
+        for child in &children {
+            // Equal functions share an ID, so which duplicate was paired is invisible.
+            let id = if olds[child.old].digest == news[child.new].digest {
+                1 << 60 | u64::from(olds[child.old].digest)
+            } else {
+                next_pair_id += 1;
+                1 << 59 | next_pair_id
+            };
+            old_ids.insert(child.old, id);
+            new_ids.insert(child.new, id);
+        }
+        lost.extend(a.children.iter().filter(|c| !old_ids.contains_key(c)));
+        gained.extend(b.children.iter().filter(|c| !new_ids.contains_key(c)));
+        match compare_pair(a, b, &pair, (&old_ids, &new_ids), &mut matcher.work) {
+            Some(diff) => {
+                matcher.complete &= diff.alignment_complete;
+                functions.push(diff);
+            }
+            None => summary.unchanged += 1,
+        }
+        pending.extend(children.into_iter().rev());
+    }
+
+    // Whole functions that only changed parent.
+    let mut by_content: HashMap<u32, VecDeque<usize>> = HashMap::new();
+    for &n in &gained {
+        by_content.entry(news[n].digest).or_default().push_back(n);
+    }
+    let mut arrived = HashSet::new();
+    lost.retain(|&o| {
+        let Some(n) = by_content
+            .get_mut(&olds[o].digest)
+            .and_then(VecDeque::pop_front)
+        else {
+            return true;
+        };
+        arrived.insert(n);
+        summary.unchanged += subtree(&olds, o).len() - 1;
+        functions.push(FunctionDiff {
+            matched_by: Some(MatchBasis::Content),
+            old: Some(function_ref(&olds[o])),
+            new: Some(function_ref(&news[n])),
+            ..FunctionDiff::empty(FunctionStatus::Moved)
+        });
+        false
+    });
+    gained.retain(|n| !arrived.contains(n));
+    for (roots, side, status) in [
+        (&lost, &olds, FunctionStatus::Removed),
+        (&gained, &news, FunctionStatus::Added),
+    ] {
+        for &root in roots {
+            for f in subtree(side, root) {
+                functions.push(one_sided(&side[f], status));
+            }
+        }
+    }
+    for function in &functions {
+        *match function.status {
+            FunctionStatus::Changed => &mut summary.changed,
+            FunctionStatus::RegistersOnly => &mut summary.registers_only,
+            FunctionStatus::Renamed => &mut summary.renamed,
+            FunctionStatus::Moved => &mut summary.moved,
+            FunctionStatus::Added => &mut summary.added,
+            FunctionStatus::Removed => &mut summary.removed,
+        } += 1;
+    }
+    Ok(AlignedDiff {
+        old_sha256: old.sha256.clone(),
+        new_sha256: new.sha256.clone(),
+        old_profile: old.dialect.clone(),
+        new_profile: new.dialect.clone(),
+        is_identical: header_changes.is_empty() && functions.is_empty(),
+        is_complete: matcher.complete,
+        header_changes,
+        summary,
+        functions,
+        not_compared: [
+            "source names, line numbers and local variable names",
+            "unused instruction bits",
+            "constant-pool order and function numbering",
+        ]
+        .map(String::from)
+        .to_vec(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::align;
+
+    /// Longest common subsequence length by the textbook table.
+    fn longest_common(a: &[u64], b: &[u64]) -> usize {
+        let mut table = vec![vec![0; b.len() + 1]; a.len() + 1];
+        for i in 0..a.len() {
+            for j in 0..b.len() {
+                table[i + 1][j + 1] = if a[i] == b[j] {
+                    table[i][j] + 1
+                } else {
+                    table[i][j + 1].max(table[i + 1][j])
+                };
+            }
+        }
+        table[a.len()][b.len()]
+    }
+
+    #[test]
+    fn alignment_is_ordered_equal_and_longest() {
+        let mut state = 1u64;
+        let mut next = |bound: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % bound
+        };
+        for _ in 0..4_000 {
+            let symbols = 1 + next(5);
+            let a: Vec<u64> = (0..next(14)).map(|_| next(symbols)).collect();
+            let b: Vec<u64> = (0..next(14)).map(|_| next(symbols)).collect();
+            let mut work = usize::MAX;
+            let matches = align(&a, &b, &mut work).expect("no limit reached");
+            assert!(matches.iter().all(|&(i, j)| a[i] == b[j]), "{a:?} {b:?}");
+            assert!(
+                matches
+                    .windows(2)
+                    .all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1),
+                "{a:?} {b:?} {matches:?}"
+            );
+            assert_eq!(matches.len(), longest_common(&a, &b), "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn alignment_stops_at_its_limits() {
+        let (a, b): (Vec<u64>, Vec<u64>) = ((0..3_000).collect(), (5_000..8_000).collect());
+        assert!(align(&a, &b, &mut usize::MAX.clone()).is_none());
+        assert!(align(&a[..50], &b[..50], &mut 100).is_none());
+    }
+}

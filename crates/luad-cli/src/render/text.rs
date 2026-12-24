@@ -1239,6 +1239,123 @@ pub fn render_diff(diff: &luad_analysis::ChunkDiff, writer: &mut impl Write) -> 
     Ok(())
 }
 
+/// Render a function-aligned comparison.
+pub fn render_aligned_diff(
+    diff: &luad_analysis::AlignedDiff,
+    writer: &mut impl Write,
+) -> io::Result<()> {
+    use luad_analysis::{FunctionStatus, MatchBasis};
+
+    writeln!(writer, "{}", "=== Function Comparison ===".bold())?;
+    writeln!(writer, "Old: {} ({})", diff.old_sha256, diff.old_profile)?;
+    writeln!(writer, "New: {} ({})", diff.new_sha256, diff.new_profile)?;
+    let s = &diff.summary;
+    writeln!(
+        writer,
+        "Functions: {} old, {} new; {} unchanged, {} changed, {} registers only, {} renamed, {} moved, {} added, {} removed",
+        s.old_functions, s.new_functions, s.unchanged, s.changed, s.registers_only, s.renamed,
+        s.moved, s.added, s.removed
+    )?;
+    if !diff.is_complete {
+        writeln!(
+            writer,
+            "{}",
+            "Incomplete: a work limit stopped matching, so some pairs or alignments are missing."
+                .yellow()
+        )?;
+    }
+    for change in &diff.header_changes {
+        writeln!(writer, "  [file] {change}")?;
+    }
+    for f in &diff.functions {
+        writeln!(writer)?;
+        let status = match f.status {
+            FunctionStatus::Changed => "changed".yellow(),
+            FunctionStatus::RegistersOnly => "registers only".dimmed(),
+            FunctionStatus::Renamed => "renamed".yellow(),
+            FunctionStatus::Moved => "moved".yellow(),
+            FunctionStatus::Added => "added".green(),
+            FunctionStatus::Removed => "removed".red(),
+        };
+        let side = |r: &luad_analysis::FunctionRef| {
+            let name = r.stored_as.as_deref().unwrap_or("(unnamed)");
+            let line = match r.line_defined {
+                0 => String::new(),
+                line => format!(" line {line}"),
+            };
+            format!("{name} {}{line}", r.id)
+        };
+        let sides = match (&f.old, &f.new) {
+            (Some(old), Some(new)) => format!("{} => {}", side(old), side(new)),
+            (Some(one), None) | (None, Some(one)) => side(one),
+            (None, None) => String::new(),
+        };
+        let basis = match (f.matched_by, f.similarity) {
+            (Some(MatchBasis::Similarity), Some(score)) => {
+                format!(" [matched by similarity {score}]")
+            }
+            (Some(MatchBasis::Name), _) => " [matched by name]".to_string(),
+            _ => String::new(),
+        };
+        writeln!(writer, "{} {sides}{basis}", status.bold())?;
+        for change in &f.header_changes {
+            writeln!(writer, "  {change}")?;
+        }
+        for constant in &f.constants_removed {
+            writeln!(writer, "  {} constant {constant}", "-".red())?;
+        }
+        for constant in &f.constants_added {
+            writeln!(writer, "  {} constant {constant}", "+".green())?;
+        }
+        if !f.alignment_complete {
+            writeln!(
+                writer,
+                "  Too different to align within the limit; shown as one block."
+            )?;
+        }
+        for hunk in &f.instruction_hunks {
+            writeln!(writer, "  @@")?;
+            for i in &hunk.removed {
+                writeln!(
+                    writer,
+                    "  {} pc {:<4} 0x{:06x}  {}",
+                    "-".red(),
+                    i.pc,
+                    i.byte_offset,
+                    i.text
+                )?;
+            }
+            for i in &hunk.added {
+                writeln!(
+                    writer,
+                    "  {} pc {:<4} 0x{:06x}  {}",
+                    "+".green(),
+                    i.pc,
+                    i.byte_offset,
+                    i.text
+                )?;
+            }
+        }
+        for j in &f.jump_changes {
+            writeln!(
+                writer,
+                "  jump pc {} -> {} is now pc {} -> {}",
+                j.old_pc, j.old_target, j.new_pc, j.new_target
+            )?;
+        }
+        if f.register_only_changes > 0 {
+            writeln!(
+                writer,
+                "  {} more instructions differ only in register numbers",
+                f.register_only_changes
+            )?;
+        }
+    }
+    writeln!(writer)?;
+    writeln!(writer, "Not compared: {}.", diff.not_compared.join("; "))?;
+    Ok(())
+}
+
 /// Render a single diagnostic descriptor in standard 3-line format.
 pub fn render_diagnostic_descriptor(
     desc: &luad_core::DiagnosticDescriptor,

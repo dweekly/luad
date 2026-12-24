@@ -31,6 +31,7 @@ Which command answers which question:
   Which constants contain a fragment?            luad query FILE --where 'string contains \"Usage\"'
   What are the branches and blocks?              luad cfg
   What does this instruction do?                 luad explain
+  Which functions changed between two versions?  luad diff --align OLD NEW
   Facts for a whole firmware tree, as JSONL?     luad export
 
 `luad` has no decompiler and reconstructs no source. For readable Lua, compose with unluac
@@ -364,6 +365,10 @@ pub struct DiffArgs {
     #[arg(long)]
     pub semantic: bool,
 
+    /// Match functions between the files first, then report what changed inside each (Lua 5.1).
+    #[arg(long, conflicts_with = "semantic")]
+    pub align: bool,
+
     /// Ignore specific aspects during comparison (e.g. 'debug').
     #[arg(long)]
     pub ignore: Option<String>,
@@ -435,7 +440,7 @@ pub struct DiagnosticsArgs {
 #[derive(Args, Debug)]
 #[command(disable_version_flag = true)]
 pub struct SchemaArgs {
-    /// Schema name (e.g. 'chunk', 'disasm', 'validate', 'callees', 'origins', 'xrefs', 'query', 'cfg', 'diff', 'capabilities', 'export').
+    /// Schema name (e.g. 'chunk', 'disasm', 'validate', 'callees', 'origins', 'xrefs', 'query', 'cfg', 'diff', 'diff-align', 'capabilities', 'export').
     #[arg(default_value = "chunk")]
     pub name: String,
 
