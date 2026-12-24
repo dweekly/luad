@@ -17,7 +17,7 @@ Your Lua decompiler won't open a router's files? Run them through `luad` first:
 
 ```console
 $ luad convert sys.luac -o sys-standard.luac
-$ java -jar unluac.jar sys-standard.luac > sys.lua
+$ unluac-cli sys-standard.luac -o sys.lua
 ```
 
 Many routers run a changed Lua 5.1, so their compiled files don't match the format that
@@ -154,33 +154,33 @@ description of the bytecode, not recovered source. `calls` only works on Lua 5.1
 ### Decompile a router's Lua
 
 Decompilers expect the format that ordinary `luac` writes, and many routers use another
-one. Convert the file first, then decompile the copy with the tool you already use, such as
-[unluac](https://sourceforge.net/projects/unluac/):
+one. Convert the file first, then decompile the copy. We suggest
+[unluac-rs](https://github.com/x3zvawq/unluac-rs), which did best on our files; the older
+Java [unluac](https://sourceforge.net/projects/unluac/) works on the copies too.
 
 ```console
-$ java -jar unluac.jar util.luac
+$ java -jar unluac.jar sys.luac
 … The input chunk reports an invalid code for lua number integrality: 4
-$ luad convert util.luac -o util-standard.luac
-Wrote util-standard.luac (lua5.1-lnum32 to lua5.1, 8-byte size_t). Instructions, constants and debug data match the original.
-$ java -jar unluac.jar util-standard.luac > util.lua
+$ luad convert sys.luac -o sys-standard.luac
+Wrote sys-standard.luac (lua5.1-lnum32 to lua5.1, 8-byte size_t). Instructions, constants and debug data match the original.
+$ unluac-cli sys-standard.luac -o sys.lua
 ```
 
-We tried this on 757 Lua files from four TP-Link Archer models and 54 from two Netgear Orbi
-models. unluac 1.3.0 opened none of them as shipped, and produced source for all of them
-after conversion.
+We tried 757 Lua files from four TP-Link Archer models and 54 from two Netgear Orbi models.
+unluac-rs 2.0.0 could read 2 of the 811 as shipped, and all of them after conversion.
 
-Router files are usually stripped, and decompilers make mistakes on stripped code. unluac
-1.3.0 turns `print("q: " .. (env.getenv("Q") or ""))` into `print("q: " .. "")` once
-`luac5.1 -s` has stripped it. Check the calls that matter against the bytecode:
+A decompiler can drop or change code without telling you. unluac-rs left out at least one
+unused function in 104 of those files, even if it runs a command. Compile
+`local function hidden(x) os.execute(x) end` to `example.luac` and it prints no sign of the
+function, but `luad` reads the bytecode itself:
 
 ```console
-$ luad calls q.luac --to print
-q.luac proto:0:pc:10 print("q: " .. <"" | os.getenv("Q")>)
+$ luad calls example.luac --to os.execute
+example.luac proto:0/0:pc:3 os.execute(param[0])
 ```
 
-`<a | b>` means the value can be either one. `convert` only works on Lua 5.1, and only on formats
-luad reads itself. The [comparison](docs/PRIOR-ART-AND-CORPORA.md#decompiling-openwrt-lua-2026-12-24)
-has the details.
+`convert` only works on Lua 5.1, and only on formats luad reads itself. The
+[comparison](docs/PRIOR-ART-AND-CORPORA.md#decompiling-openwrt-lua-2026-12-24) has the details.
 
 Also available, and more experimental still: `cfg`, `callees`, `callgraph`, `callers`,
 `origins`, `xrefs`, `query` and `diff`. Their output is useful, but its format and

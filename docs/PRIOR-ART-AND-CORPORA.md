@@ -95,6 +95,36 @@ source. Neither tool's output is always valid Lua 5.1: for 10 of the 13 files, t
 printed `goto` labels, which Lua 5.1 doesn't have. unluac's `--opmap` and `--typemap` options
 were not tried. [unluac](https://sourceforge.net/projects/unluac/)
 
+The same check on files as routers ship them: 757 Lua files from four TP-Link Archer images
+and 54 from two Netgear Orbi images. The files stay private.
+
+| Files | unluac 1.3.0 (Java) | unluac-rs 2.0.0 |
+|---|---:|---:|
+| Source from the file as shipped | 0 of 811 | 2 of 811 |
+| Source after `luad convert` | 811 | 811 |
+| That source compiles as Lua 5.1 | 364 | 811 |
+| Compiled, it does the same operations on the same values | 238 | 590 |
+
+The last row comes from our own checker, which ignores register numbers and copies. A file it
+doesn't count isn't always wrong. For unluac-rs, the eleven such files we read were harmless
+differences, such as a changed order of lookups. For the Java tool, six of the eight we read
+did something different.
+
+**Check what matters against the bytecode.** Every one of these files is stripped, and both
+tools make mistakes on stripped files that ordinary `luac5.1 -s` writes:
+
+- unluac 1.3.0 turns `print("q: " .. (env.getenv("Q") or ""))` into `print("q: " .. "")`.
+- unluac-rs 2.0.0 leaves out functions that nothing uses, even one that calls `os.execute`,
+  and doesn't say so. Its output has fewer functions than the original in 104 of the 811
+  files. The checker above still counts such a file as the same.
+
+With variable names kept, the Java tool's source for 12 of the 13 LuCI files above compiles to
+the same instructions.
+
+Other tools aim at TP-Link's files too. We haven't compared them with luad:
+[tp-link-lua-decompile](https://github.com/boyatoid/tp-link-lua-decompile) says it converts
+them for unluac, and Rizin's disassembler has a `tp-link-5.1` option.
+
 People already do this conversion by hand. Published accounts, read on 2026-12-24 and not
 reproduced here:
 

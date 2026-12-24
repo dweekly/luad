@@ -58,8 +58,7 @@ pub fn write_stock_chunk_lua51(chunk: Chunk, size_t: u8) -> Result<Vec<u8>, Stoc
     if layout.is_none_or(|layout| layout.ends_with("integral_flag=1")) {
         return Err(StockCopyError::UnsupportedNumbers("integers".into()));
     }
-    let mut out = b"\x1bLua\x51\x00\x01\x04".to_vec();
-    out.extend([size_t, 4, 8, 0]);
+    let mut out = stock_header(size_t).to_vec();
     let source_size_t = usize::from(chunk.header.sizeof_sizet);
     let writer = Writer {
         size_t,
@@ -69,17 +68,29 @@ pub fn write_stock_chunk_lua51(chunk: Chunk, size_t: u8) -> Result<Vec<u8>, Stoc
     let mut original = Vec::new();
     fingerprint(&chunk.main_proto, source_size_t, &mut original);
     drop(chunk);
-    require_faithful(&out, profile, &original)?;
-    Ok(out)
+    checked_copy(out, profile, &original)
 }
 
-/// Reads `bytes` back and compares every function with the `original` fingerprints.
-fn require_faithful(
-    bytes: &[u8],
+/// The header that stock Lua compares with its own, byte for byte, before loading a chunk.
+fn stock_header(size_t: u8) -> [u8; 12] {
+    [0x1b, b'L', b'u', b'a', 0x51, 0, 1, 4, size_t, 4, 8, 0]
+}
+
+/// Reads `bytes` back and returns them only if the header is the stock one, every function
+/// matches the `original` fingerprints, and stock Lua's loader accepts the code.
+fn checked_copy(
+    bytes: Vec<u8>,
     profile: Lua51Profile,
     original: &[[u8; 32]],
-) -> Result<(), StockCopyError> {
-    let mut reader = SafeReader::new(bytes);
+) -> Result<Vec<u8>, StockCopyError> {
+    let size_t = match profile {
+        Lua51Profile::Stock32 => 4,
+        _ => 8,
+    };
+    if !bytes.starts_with(&stock_header(size_t)) {
+        return Err(StockCopyError::Mismatch("the header is wrong".into()));
+    }
+    let mut reader = SafeReader::new(&bytes);
     let copy = decode_chunk_lua51_with_profile(&mut reader, profile)
         .map_err(|error| StockCopyError::Mismatch(error.message))?;
     if copy.trailing_bytes.is_some() {
@@ -97,7 +108,7 @@ fn require_faithful(
     }
     match stock_loader_fault(&copy.main_proto) {
         Some(problem) => Err(StockCopyError::Refused(problem)),
-        None => Ok(()),
+        None => Ok(bytes),
     }
 }
 
@@ -313,6 +324,59 @@ mod tests {
         digests
     }
 
+    /// Offsets of the zero bytes that end strings, found without luad's reader.
+    struct Terminators<'a> {
+        bytes: &'a [u8],
+        size_t: usize,
+        at: usize,
+        found: Vec<usize>,
+    }
+
+    impl Terminators<'_> {
+        fn count(&mut self, width: usize) -> usize {
+            let field = &self.bytes[self.at..self.at + width];
+            self.at += width;
+            field
+                .iter()
+                .rev()
+                .fold(0, |value, byte| value << 8 | usize::from(*byte))
+        }
+
+        fn string(&mut self) {
+            let size = self.count(self.size_t);
+            self.at += size;
+            if size > 0 {
+                self.found.push(self.at - 1);
+            }
+        }
+
+        fn function(&mut self) {
+            self.string();
+            self.at += 12;
+            self.at += 4 * self.count(4);
+            for _ in 0..self.count(4) {
+                match self.count(1) {
+                    0 => {}
+                    1 => self.at += 1,
+                    3 => self.at += 8,
+                    4 => self.string(),
+                    tag => panic!("tag {tag}"),
+                }
+            }
+            for _ in 0..self.count(4) {
+                self.function();
+            }
+            self.at += 4 * self.count(4);
+            for _ in 0..self.count(4) {
+                self.string();
+                self.at += 8;
+            }
+            for _ in 0..self.count(4) {
+                self.string();
+            }
+        }
+    }
+
     /// Without the readback check this would fail for nearly every byte.
     #[test]
     fn a_copy_with_any_byte_changed_is_rejected() {
@@ -320,25 +384,40 @@ mod tests {
             let original = decode(OPENWRT_FILE, Lua51Profile::Lnum32);
             let expected = fingerprints(&original);
             let copy = write_stock_chunk_lua51(original, size_t).unwrap();
-            require_faithful(&copy, profile, &expected).unwrap();
+            let accepts = |bytes: Vec<u8>| checked_copy(bytes, profile, &expected).is_ok();
+            assert!(accepts(copy.clone()));
 
-            let mut terminators = 0;
+            let mut walk = Terminators {
+                bytes: &copy,
+                size_t: size_t.into(),
+                at: 12,
+                found: Vec::new(),
+            };
+            walk.function();
+            assert_eq!(walk.at, copy.len());
             for at in 0..copy.len() {
-                let mut damaged = copy.clone();
-                damaged[at] ^= 1;
-                if require_faithful(&damaged, profile, &expected).is_ok() {
+                for bit in [1, 0x80] {
+                    let mut damaged = copy.clone();
+                    damaged[at] ^= bit;
                     // Lua drops the byte that ends a string without looking at it.
-                    assert_eq!(copy[at], 0, "byte {at}");
-                    terminators += 1;
+                    assert_eq!(accepts(damaged), walk.found.contains(&at), "byte {at}");
                 }
-                assert!(require_faithful(&copy[..at], profile, &expected).is_err());
+                assert!(!accepts(copy[..at].to_vec()));
             }
-            assert!(terminators * 10 < copy.len());
-
-            let mut longer = copy.clone();
-            longer.push(0);
-            assert!(require_faithful(&longer, profile, &expected).is_err());
+            assert!(!accepts([&copy[..], &[0]].concat()));
         }
+    }
+
+    /// The file format has 32 bits for a line, so this one can't be stored. The writer must
+    /// report what its own check finds.
+    #[test]
+    fn a_value_that_does_not_survive_writing_is_an_error() {
+        let mut chunk = decode(OPENWRT_FILE, Lua51Profile::Lnum32);
+        chunk.main_proto.last_line_defined += 1 << 32;
+        assert!(matches!(
+            write_stock_chunk_lua51(chunk, 8),
+            Err(StockCopyError::Mismatch(_))
+        ));
     }
 
     #[test]

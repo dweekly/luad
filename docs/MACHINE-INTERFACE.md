@@ -506,7 +506,8 @@ Function order, instructions, registers, constants and debug data are kept, so e
 `proto:…:pc:…` ID means the same thing in both files. Byte offsets and hashes differ. A
 script line before the chunk and bytes after it are left out. Before writing, luad decodes
 the copy, compares it with the original, and applies the checks that Lua 5.1.5 makes when it
-loads a compiled file.
+loads a compiled file. Loading is all those checks cover: `luac -l` also prints upvalue names,
+and crashes on a loadable file that lists only some of them. Compilers don't write such files.
 
 Whole numbers that OpenWrt's compiler stored as integers become floating-point numbers of
 the same value. A file has no faithful copy, and `convert` exits 4, when it holds an integer
@@ -514,8 +515,12 @@ beyond 2^53, uses numbers that aren't 8 bytes wide, or was built for integer-onl
 arithmetic. It also exits 4 when Lua 5.1.5 would refuse to load the copy, which can happen to
 a file that `validate` passes: Lua's loader has rules about code that never runs. An existing
 output file is never overwritten: that exits 3. Other failures use the exit codes of every
-command that reads a chunk, such as 1 for an invalid chunk and 5 for a resource limit. No
-output file is left behind in any of these cases. There is no JSON output.
+command that reads a chunk, such as 1 for an invalid chunk and 5 for a resource limit.
+`COPY` doesn't exist after any of these. It is written under a temporary name in the same
+folder and only gets its own name once it is complete, so a run that is killed can leave a
+`.luad-….part` file but never part of `COPY`. If the copy was made and only the message on
+stdout couldn't be written, the exit code is 3 and the complete copy stays. There is no JSON
+output.
 
 ### `callees`
 
