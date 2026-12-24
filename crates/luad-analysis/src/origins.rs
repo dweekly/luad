@@ -310,7 +310,8 @@ type RegisterState = Vec<FlowValue>;
 #[derive(Default)]
 struct Environment {
     captures: CaptureEnvironment,
-    /// Per call, the registers holding a table that no other value can refer to yet.
+    /// Per call, and per write to a shared table, the registers holding a table that no other
+    /// value can refer to yet.
     private_tables: BTreeMap<usize, BTreeSet<u8>>,
 }
 
@@ -322,6 +323,12 @@ fn private_tables(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
 ) -> BTreeMap<usize, BTreeSet<u8>> {
+    // A closure keeps its variable's register, so a table put there later is shared too.
+    let captured: BTreeSet<u8> = instructions
+        .iter()
+        .filter(|instruction| is_closure_binding(instruction))
+        .filter_map(|instruction| register_operand(instruction, 0))
+        .collect();
     let mut found = BTreeMap::new();
     for block in &cfg.blocks {
         let mut private: BTreeSet<u8> = BTreeSet::new();
@@ -330,7 +337,9 @@ fn private_tables(
             .iter()
             .filter_map(|&pc| instructions.get(pc))
         {
-            if private.is_empty() && instruction.mnemonic != "NEWTABLE" {
+            if private.is_empty()
+                && !matches!(instruction.mnemonic.as_str(), "NEWTABLE" | "SETTABLE")
+            {
                 continue;
             }
             let base = register_operand(instruction, 0);
@@ -359,11 +368,28 @@ fn private_tables(
                     _ => {}
                 }
             }
+            // `{a, b, f()}` stores every register above the table's.
+            let takes_open = instruction.operands.iter().any(|operand| {
+                matches!(
+                    operand,
+                    TypedOperand::Count {
+                        is_variable: true,
+                        ..
+                    }
+                )
+            });
+            if let (true, "SETLIST", Some(base)) = (takes_open, instruction.mnemonic.as_str(), base)
+            {
+                private.retain(|register| *register <= base);
+            }
             match (instruction.mnemonic.as_str(), base) {
                 ("CALL", _) if !private.is_empty() => {
                     found.insert(instruction.pc, private.clone());
                 }
-                ("NEWTABLE", Some(base)) => {
+                ("SETTABLE", _) if filled.is_none() && !is_closure_binding(instruction) => {
+                    found.insert(instruction.pc, private.clone());
+                }
+                ("NEWTABLE", Some(base)) if !captured.contains(&base) => {
                     private.insert(base);
                 }
                 _ => {}
@@ -966,12 +992,25 @@ fn transfer(
             }
         }
         "SETLIST" => transfer_setlist(instruction, &before, state),
-        "SETTABLE" => invalidate_table_aliases(
-            state,
-            &before,
-            register_operand(instruction, 0),
-            instruction,
-        ),
+        "SETTABLE" => {
+            let base = register_operand(instruction, 0);
+            invalidate_table_aliases(state, &before, base, instruction);
+            let mut written = Vec::new();
+            if let Some(base) = base {
+                let value = origin_from_flow(get_register(&before, base));
+                collect_candidate_options(&value, &mut written);
+            }
+            let is_known = written.iter().all(|value| {
+                matches!(
+                    value.kind,
+                    OriginExpressionKind::Table { .. } | OriginExpressionKind::TableLiteral { .. }
+                )
+            });
+            // `t.k[1] = x` can write to any table that is stored somewhere.
+            if !is_known && captures.private_tables.contains_key(&instruction.pc) {
+                invalidate_table_values(state, instruction, captures);
+            }
+        }
         "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "POW" => {
             transfer_binary(instruction, &before, state)
         }

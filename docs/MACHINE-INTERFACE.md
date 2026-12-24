@@ -545,26 +545,30 @@ every call.
 A name matches whole parts from the end, so `exec` finds `luci.sys.exec` but not
 `fork_exec`. `matched` says how sure the match is:
 
-- `name`: the callee resolves to that name. This is the same evidence as `callees`, and says
-  which name was read, not that the program left the standard function in place.
+- `name`: the function is read from that name, according to `callees` or, where that has no
+  answer, `origins`. It says which name was read, not that the program left the standard
+  function in place.
 - `one-of`: a branch chooses the function, and this name is one of the choices.
 - `last-part`: only the last part is known, as in `x.execute(...)` where `x` is not resolved.
-- `argument`: a function read from that name is passed on, as in `pcall(os.execute, cmd)`.
-- `unnamed`: the callee is not resolved. Listed only with `--unnamed`. Without it, `unnamed`
+- `argument`: a function read from that name is passed on, as in `pcall(os.execute, cmd)`, or
+  is one of the values a branch can pass on.
+- `unnamed`: the function has no known name. Listed only with `--unnamed`. Without it, `unnamed`
   in the file record counts these calls by what is known about the function instead, such as
-  `parameter` or `call-result`. Each could be a call to the name.
+  `parameter`, `call-result` or `numbered-field` for `t[1](...)`. Each could be a call to
+  the name.
 
 `expression` joins the callee with its `origins`, so results of other calls appear in
 place. It looks like Lua but is not source: `param[0]` is the first parameter of the
 calling function, `0/1:param[0]` belongs to another function, `<a | b>` means either value
 can arrive, and `<dynamic-key>` and similar are the reasons `origins` gives for an unknown
-value. It is cut at 2,000 bytes, ending in `…`. `argument_window` has the full tree.
+value. After 2,000 bytes it is cut and ends in `…`. `argument_window` has the full tree.
 `constant_arguments` is true when every argument is a constant; `--computed` leaves those
 calls out.
 
 Formats are `text` and `jsonl`. JSONL writes a `call` record per call, a `file` record after
-each file's calls, and one `summary` at the end. A file that can't be read has `error` in
-its record. The exit code is 0 if at least one file was read.
+each file's calls, and one `summary` at the end. A file or folder that can't be read has
+`error` in its `file` record. A folder given by name is searched even if the name is a
+symbolic link, and one run looks at up to 1,000,000 files and folders. The exit code is 0 if at least one file was read.
 
 ### `callers`
 
@@ -640,6 +644,8 @@ fact at a later call site, because the holder may have written the same key; onl
 written after the last such point are reported, and the escape marks the contents
 `incomplete` whether or not a field was dropped, since the holder may have added a key this
 prototype never writes. A table with no field left to report carries no contents at all. A
+list such as `{a, f()}` ends in an `open-result-window` entry, which stands for every value
+of the call or `...` named in its evidence. A
 call that cannot reach the table does not affect it. When bounded definitions reach a control-flow join, `alternatives`
 emits a deduplicated, deterministically ordered list of candidate origin expressions
 with reaching evidence. Structurally equal options are deduplicated with their evidence

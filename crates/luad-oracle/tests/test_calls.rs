@@ -4,6 +4,9 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use luad_analysis::{list_calls, CallListing, CallNameMatch};
+use luad_core::diagnostic::Verdict;
+use luad_core::model::{Chunk, ConstantValue};
+use luad_dialect_lua51::{validate_chunk_lua51, Opcode51 as Op, RawInstruction51 as Raw};
 use luad_oracle::{
     compile_and_parse_lua51, compile_source_lua51, find_workspace_root, luad_binary_path,
 };
@@ -72,6 +75,8 @@ fn tables_that_a_call_could_change_are_not_described() {
     assert_eq!(sinks("sink({'a', f()})"), [kept]);
     assert_eq!(sinks("sink({'a', (f())})"), [kept]);
     assert_eq!(sinks("local t = {'a', (f())} sink(t)"), [kept]);
+    let kept = r#"sink({"a"})"#;
+    assert_eq!(sinks("local t = {'a'} G.x = 1 sink(t)"), [kept]);
     for source in [
         "local t = {'a'} g(t) sink(t)",
         "local t = {'a'} G = t f() sink(t)",
@@ -88,8 +93,13 @@ fn tables_that_a_call_could_change_are_not_described() {
         "local t = {'a'} t[1] = 'b' f() sink(t)",
         "local t = {'a'} t[x] = t f() sink(t)",
         "local t = {'a'} local n = t.x f() sink(t)",
+        "local t = {'a'} local o = {t} o[1][1] = 'b' sink(t)",
+        "local t = {'a'} local o = {k = t} o.k[1] = 'b' sink(t)",
+        "local t = {'a'} G = t G[1] = 'b' sink(t)",
     ] {
-        for found in sinks(source) {
+        let found = sinks(source);
+        assert!(!found.is_empty(), "{source}");
+        for found in found {
             assert!(!found.contains("\"a\""), "{source}: {found}");
         }
     }
@@ -227,6 +237,227 @@ fn functions_without_a_name_are_described() {
     }
 }
 
+/// A valid chunk with these strings as constants and this code. `code` gets each string's
+/// constant number.
+fn chunk_with(strings: &[&str], code: impl Fn(&dyn Fn(&str) -> u32) -> Vec<u32>) -> Chunk {
+    // The nested function captures R(0), for the test that needs a closure.
+    let quoted: Vec<String> = strings.iter().map(|s| format!("{s:?}")).collect();
+    let source = format!(
+        "local t; local u = function() t[1] = 'b' end; local v = {{{}}}; f(1, 2, 3, 4, 5)",
+        quoted.join(", ")
+    );
+    let mut chunk = compile_and_parse_lua51(&source, true).unwrap();
+    let proto = &mut chunk.main_proto;
+    let constant = |name: &str| {
+        let found = proto.constants.iter().position(|constant| {
+            matches!(&constant.value, ConstantValue::ShortString(value) if value.as_str() == name)
+        });
+        found.unwrap() as u32
+    };
+    let template = proto.instructions[0].clone();
+    let words = code(&constant).into_iter().enumerate();
+    proto.instructions = words
+        .map(|(pc, raw_word)| {
+            let mut word = template.clone();
+            word.id = luad_core::StableId::instruction(proto.path.clone(), pc);
+            (word.pc, word.raw_word) = (pc, raw_word);
+            word.raw_hex = template.raw_hex.clone();
+            word
+        })
+        .collect();
+    let (verdict, problems) = validate_chunk_lua51(&chunk);
+    assert_eq!(verdict, Verdict::ValidForParser, "{problems:?}");
+    chunk
+}
+
+fn expressions(chunk: &Chunk) -> Vec<String> {
+    let calls = list_calls(chunk, &[], false).calls;
+    calls.into_iter().map(|call| call.expression).collect()
+}
+
+/// `x:f()` hides an argument, so it is only used when the lookup really supplied it.
+#[test]
+fn an_argument_is_hidden_only_when_the_method_lookup_supplied_it() {
+    let strings = ["os", "execute", "id", "a b", "g"];
+    let abc = Raw::encode_iabc;
+    let abx = Raw::encode_iabx;
+    let ret = abc(Op::Return, 0, 1, 0);
+    type Code<'a> = &'a dyn Fn(&dyn Fn(&str) -> u32) -> Vec<u32>;
+    let lookup = |k: &dyn Fn(&str) -> u32, name| {
+        [
+            abx(Op::GetGlobal, 0, k("os")),
+            abc(Op::SelfOp, 0, 0, 256 + k(name) as u16),
+        ]
+    };
+    let call = abc(Op::Call, 0, 2, 1);
+    let cases: [(Code<'_>, &str); 6] = [
+        (
+            &|k| [&lookup(k, "execute")[..], &[call, ret]].concat(),
+            "os:execute()",
+        ),
+        // The argument is replaced.
+        (
+            &|k| {
+                let id = abx(Op::LoadK, 1, k("id"));
+                [&lookup(k, "execute")[..], &[id, call, ret]].concat()
+            },
+            r#"os.execute("id")"#,
+        ),
+        // The function is called from another register.
+        (
+            &|k| {
+                let copied = [
+                    abc(Op::Move, 2, 0, 0),
+                    abx(Op::LoadK, 3, k("id")),
+                    abc(Op::Call, 2, 2, 1),
+                    ret,
+                ];
+                [&lookup(k, "execute")[..], &copied].concat()
+            },
+            r#"os.execute("id")"#,
+        ),
+        // A second lookup replaces the function.
+        (
+            &|k| {
+                let field = abc(Op::GetTable, 0, 0, 256 + k("g") as u16);
+                [&lookup(k, "execute")[..], &[field, call, ret]].concat()
+            },
+            "os.execute.g(os)",
+        ),
+        // Not a name that can follow a colon.
+        (
+            &|k| [&lookup(k, "a b")[..], &[call, ret]].concat(),
+            r#"os["a b"](os)"#,
+        ),
+        // One way to the call skips the lookup.
+        (
+            &|k| {
+                let [object, method] = lookup(k, "execute");
+                let around = [abc(Op::Test, 0, 0, 0), Raw::encode_iasbx(Op::Jmp, 0, 1)];
+                [&[object][..], &around, &[method, call, ret]].concat()
+            },
+            "<os | os.execute>(<os | <missing-definition>>)",
+        ),
+    ];
+    for (code, expected) in cases {
+        let found = expressions(&chunk_with(&strings, code));
+        assert_eq!(found, [expected]);
+    }
+}
+
+/// Arguments that could not be followed keep their place.
+#[test]
+fn an_open_argument_list_keeps_its_fixed_arguments() {
+    let chunk = compile_and_parse_lua51("do return end sink('a', b, f())", true).unwrap();
+    let last = expressions(&chunk).pop().unwrap();
+    assert_eq!(
+        last,
+        "<unreachable>(<unreachable>, <unreachable>, <unreachable>())"
+    );
+
+    // R(2) is the second result of `f`, not all of them.
+    let chunk = chunk_with(&["sink", "f", "x"], |k| {
+        vec![
+            Raw::encode_iabx(Op::GetGlobal, 0, k("sink")),
+            Raw::encode_iabx(Op::GetGlobal, 1, k("f")),
+            Raw::encode_iabc(Op::Call, 1, 1, 0),
+            Raw::encode_iabx(Op::LoadK, 1, k("x")),
+            Raw::encode_iabc(Op::Call, 0, 3, 1),
+            Raw::encode_iabc(Op::Return, 0, 1, 0),
+        ]
+    });
+    assert_eq!(
+        expressions(&chunk),
+        ["f()", r#"sink("x", <open-result-window>)"#]
+    );
+}
+
+#[test]
+fn a_table_stored_by_unusual_code_is_not_private() {
+    let abc = Raw::encode_iabc;
+    let abx = Raw::encode_iabx;
+    // `{f()}` with another table left between the list and the results.
+    let stored = chunk_with(&["a", "f", "G", "sink"], |k| {
+        vec![
+            abc(Op::NewTable, 0, 0, 0),
+            abc(Op::NewTable, 2, 1, 0),
+            abx(Op::LoadK, 3, k("a")),
+            abc(Op::SetList, 2, 1, 1),
+            abx(Op::GetGlobal, 3, k("f")),
+            abc(Op::Call, 3, 1, 0),
+            abc(Op::SetList, 0, 0, 1),
+            abx(Op::SetGlobal, 0, k("G")),
+            abx(Op::GetGlobal, 3, k("f")),
+            abc(Op::Call, 3, 1, 1),
+            abx(Op::GetGlobal, 3, k("sink")),
+            abc(Op::Move, 4, 2, 0),
+            abc(Op::Call, 3, 2, 1),
+            abc(Op::Return, 0, 1, 0),
+        ]
+    });
+    // A table put in a variable that a closure already holds.
+    let captured = chunk_with(&["a", "f", "G", "sink"], |k| {
+        vec![
+            abc(Op::LoadNil, 0, 0, 0),
+            abx(Op::Closure, 1, 0),
+            abc(Op::Move, 0, 0, 0),
+            abx(Op::SetGlobal, 1, k("G")),
+            abc(Op::NewTable, 0, 1, 0),
+            abx(Op::LoadK, 1, k("a")),
+            abc(Op::SetList, 0, 1, 1),
+            abx(Op::GetGlobal, 1, k("f")),
+            abc(Op::Call, 1, 1, 1),
+            abx(Op::GetGlobal, 1, k("sink")),
+            abc(Op::Move, 2, 0, 0),
+            abc(Op::Call, 1, 2, 1),
+            abc(Op::Return, 0, 1, 0),
+        ]
+    });
+    for chunk in [stored, captured] {
+        let last = expressions(&chunk).pop().unwrap();
+        assert!(
+            last.starts_with("sink(") && !last.contains("\"a\""),
+            "{last}"
+        );
+    }
+}
+
+/// Without a name for its function, a call has to be in the count of those that could match.
+#[test]
+fn no_call_without_a_name_goes_uncounted() {
+    let row = |source: &str| {
+        let listing = list(source, &["os.execute"]);
+        let found: Vec<_> = listing
+            .calls
+            .iter()
+            .filter_map(|call| call.matched)
+            .collect();
+        let unnamed: Vec<_> = listing.unnamed.into_keys().collect();
+        (found, unnamed)
+    };
+    let numbered = || (vec![], vec!["numbered-field".to_string()]);
+    assert_eq!(row("local t = {os.execute} t[1](x)"), numbered());
+    assert_eq!(
+        row("local t = {os.execute} local k = 1 t[k](x)"),
+        numbered()
+    );
+    assert_eq!(row("function f(a) a[true](x) end"), numbered());
+    assert_eq!(
+        row("local f = c and os.execute or print pcall(f, x)"),
+        (vec![CallNameMatch::Argument], vec![])
+    );
+    // Only the global `require` is known to return the module it is given.
+    assert_eq!(
+        row("local r = require 'require' local m = r 'os' pcall(m.execute, x)"),
+        (vec![], vec![])
+    );
+    let both = "local m = c and a.exec or b.exec m(1)";
+    assert_eq!(
+        expressions(&compile_and_parse_lua51(both, true).unwrap()),
+        ["<a.exec | b.exec>(1.0)"]
+    );
+}
+
 #[test]
 fn constant_arguments_are_told_apart() {
     let calls = list(
@@ -244,6 +475,14 @@ fn descriptions_are_bounded() {
         panic!()
     };
     assert!(one.ends_with('…') && one.len() < 2_100, "{}", one.len());
+    // One string of 4 MB used by 500 calls is escaped only as far as it is shown.
+    let long = "\u{e9}".repeat(2 << 20);
+    let source = format!("local s = '{long}' {}", "sink(s) ".repeat(500));
+    let every = sinks(&source);
+    assert_eq!(every.len(), 500);
+    assert!(every
+        .iter()
+        .all(|one| one.len() < 2_010 && one.ends_with('…')));
     let nested = format!("sink({}x{})", "f(".repeat(100), ")".repeat(100));
     let [one] = &sinks(&nested)[..] else { panic!() };
     assert!(one.contains("<result of proto:0:pc:"), "{one}");
@@ -337,9 +576,61 @@ fn a_folder_of_luci_files_lists_every_command_call_in_the_sources() {
     assert!(text.contains(passwd), "{text}");
     assert!(text.contains("Skipped 2 files that aren't compiled Lua, 1 of them named .lua."));
 
-    let all = run(&["calls", folder]).stdout;
-    let computed = run(&["calls", folder, "--computed"]).stdout;
-    assert!(computed.len() < all.len());
+    let listed = |extra: &[&str]| {
+        let output = run(&[&["calls", folder], extra].concat());
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().lines().count()
+    };
+    assert!((100..listed(&[])).contains(&listed(&["--computed"])));
+}
+
+#[test]
+fn a_folder_reports_what_it_could_not_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = compile_source_lua51("os.execute(x)", true).unwrap();
+    for name in ["root/a.luac", "root/b.luac", "root/sub/c.luac"] {
+        write(&dir.path().join(name), &bytes);
+    }
+    let root = dir.path().join("root");
+    let link = dir.path().join("link");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // A folder given by name is searched even when the name is a link.
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let output = run(&["calls", link.to_str().unwrap()]);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("Listed 3 of 3 calls in 3 files."), "{text}");
+
+        for name in ["a.luac", "sub"] {
+            let closed = std::fs::Permissions::from_mode(0o000);
+            std::fs::set_permissions(root.join(name), closed).unwrap();
+        }
+        let administrator = std::fs::File::open(root.join("a.luac")).is_ok();
+        let output = run(&["calls", root.to_str().unwrap(), "--format", "jsonl"]);
+        for name in ["a.luac", "sub"] {
+            let open = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(root.join(name), open).unwrap();
+        }
+        // Permissions don't stop an administrator, so there is nothing to see.
+        if administrator {
+            return;
+        }
+        let schema = run(&["schema", "calls", "--schema-version", "2"]);
+        let schema: Value = serde_json::from_slice(&schema.stdout).unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        let records: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(records.iter().all(|r| jsonschema::is_valid(&schema, r)));
+        let failed = records
+            .iter()
+            .filter(|r| r["record_type"] == "file" && !r["data"]["error"].is_null());
+        assert_eq!(failed.count(), 2);
+        assert_eq!(records.last().unwrap()["data"]["files_failed"], 2);
+        assert_eq!(records.last().unwrap()["data"]["other_files"], 0);
+    }
 }
 
 #[test]
@@ -357,7 +648,7 @@ fn unreadable_files_are_named_and_counted() {
     assert!(text.contains("os.execute(x)") && text.contains("2 files could not be read."));
     let errors = String::from_utf8(both.stderr).unwrap();
     assert!(errors.contains(bad) && errors.contains("/nonexistent.luac"));
-    assert_ne!(run(&["calls", bad]).status.code(), Some(0));
+    assert_eq!(run(&["calls", bad]).status.code(), Some(1));
     assert_eq!(run(&["calls", "/nonexistent.luac"]).status.code(), Some(3));
     assert_eq!(run(&["calls"]).status.code(), Some(2));
     assert_eq!(
@@ -365,4 +656,25 @@ fn unreadable_files_are_named_and_counted() {
         Some(2)
     );
     assert_eq!(run(&["calls", good, "--to", ""]).status.code(), Some(2));
+    let vague = run(&["calls", good, "--dialect", "lua5.1-lnum"]);
+    assert_eq!(vague.status.code(), Some(2));
+    assert!(String::from_utf8(vague.stderr)
+        .unwrap()
+        .contains("Ambiguous"));
+    let other = run(&["calls", good, "--dialect", "lua5.4"]);
+    assert_eq!(other.status.code(), Some(4));
+
+    let schema = run(&["schema", "calls", "--schema-version", "2"]);
+    let schema: Value = serde_json::from_slice(&schema.stdout).unwrap();
+    let every = run(&["calls", bad, good, "--format", "jsonl"]).stdout;
+    let every = String::from_utf8(every).unwrap();
+    assert_eq!(
+        every.lines().count(),
+        4,
+        "a failed file, a call, its file, a summary"
+    );
+    for line in every.lines() {
+        let record: Value = serde_json::from_str(line).unwrap();
+        assert!(jsonschema::is_valid(&schema, &record), "{record}");
+    }
 }

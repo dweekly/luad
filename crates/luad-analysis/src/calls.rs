@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use luad_core::model::{Chunk, ConstantValue, Prototype};
+use luad_core::model::{Chunk, ConstantValue, LuaString, Prototype};
 use luad_core::scalar::render_byte_string_full;
 use luad_core::{ProtoPath, StableId};
 use luad_dialect_lua51::opcodes::{Opcode51, RawInstruction51};
@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     analyze_chunk_callees, analyze_chunk_origins, CallArgumentWindow, CallOriginFact,
-    CalleeLookupKind, CalleeResolution, OriginExpression, OriginExpressionKind, OriginLiteral,
-    OriginUnknownReason,
+    CalleeResolution, OriginExpression, OriginExpressionKind, OriginLiteral, OriginUnknownReason,
+    SymbolicPathBasis,
 };
 
 /// Longest description in bytes. A cut description ends in `…`.
@@ -89,54 +89,146 @@ struct Call<'a> {
     origin: Option<&'a OriginExpression>,
     window: &'a CallArgumentWindow,
     /// What supplies the arguments after the fixed ones.
-    tail: Option<Tail>,
+    tail: Option<&'a Tail>,
     /// Whether the function was looked up on its first argument, as in `x:f()`.
     is_method: bool,
 }
 
-/// The instruction whose results fill the end of an argument list or table.
-#[derive(Clone)]
-enum Tail {
-    Call(StableId),
-    Varargs,
+/// The instruction whose results fill the end of an argument list.
+struct Tail {
+    producer: StableId,
+    /// How many arguments come before those results.
+    fixed: usize,
 }
 
-/// Find, for every call that takes "all remaining values", where those values come from,
-/// and every method lookup.
-///
-/// Lua 5.1 always consumes an open result in the same straight run of code.
-fn find_tails(
-    proto: &Prototype,
-    tails: &mut HashMap<StableId, Tail>,
-    methods: &mut HashSet<StableId>,
-) {
-    let mut open = None;
-    let roles = discover_roles_lua51(proto).roles;
-    for (pc, instruction) in proto.instructions.iter().enumerate() {
-        if roles.get(pc) != Some(&Lua51PhysicalRole::Instruction) {
-            continue;
+/// What the order of instructions says about calls.
+#[derive(Default)]
+struct Shapes {
+    /// By call, for calls that take "all remaining values".
+    tails: HashMap<StableId, Tail>,
+    /// Instructions whose open results are used whole by the next instruction.
+    whole: HashSet<StableId>,
+    /// Calls written `x:f()`: one lookup supplied both the function and its first argument.
+    methods: HashSet<StableId>,
+}
+
+/// A method lookup whose two results are still in place.
+struct Lookup {
+    register: u8,
+    pc: usize,
+    /// The last instruction that jumps to somewhere after the lookup.
+    last_source: usize,
+}
+
+/// The lowest register an instruction can change. Every instruction that changes several
+/// changes registers from its first operand upwards.
+fn lowest_write(word: RawInstruction51) -> Option<u8> {
+    use Opcode51 as Op;
+    match word.opcode? {
+        Op::Jmp | Op::Eq | Op::Lt | Op::Le | Op::Test => None,
+        Op::SetGlobal | Op::SetUpval | Op::SetTable | Op::SetList | Op::Close | Op::Return => None,
+        _ => Some(word.a),
+    }
+}
+
+/// The first and last instruction that can continue at each position other than from the
+/// one before it.
+fn jump_sources(words: &[Option<RawInstruction51>]) -> Vec<Option<(usize, usize)>> {
+    use Opcode51 as Op;
+    let mut sources: Vec<Option<(usize, usize)>> = vec![None; words.len()];
+    for (pc, word) in words.iter().enumerate() {
+        let Some(word) = word else { continue };
+        let target = match word.opcode {
+            Some(Op::Jmp | Op::ForLoop | Op::ForPrep) => {
+                usize::try_from(pc as i64 + 1 + i64::from(word.sbx)).ok()
+            }
+            Some(Op::Eq | Op::Lt | Op::Le | Op::Test | Op::TestSet | Op::TForLoop) => Some(pc + 2),
+            Some(Op::LoadBool) if word.c != 0 => Some(pc + 2),
+            _ => None,
+        };
+        if let Some(found) = target.and_then(|target| sources.get_mut(target)) {
+            let (first, last) = found.unwrap_or((pc, pc));
+            *found = Some((first.min(pc), last.max(pc)));
         }
-        let word = RawInstruction51::from_word(instruction);
-        match word.opcode {
-            Some(opcode @ (Opcode51::Call | Opcode51::TailCall)) => {
-                let id = StableId::instruction(proto.path.clone(), pc);
-                if word.b == 0 {
-                    if let Some(tail) = open.take() {
-                        tails.insert(id.clone(), tail);
-                    }
+    }
+    sources
+}
+
+fn find_shapes(proto: &Prototype, shapes: &mut Shapes) {
+    use Opcode51 as Op;
+    let roles = discover_roles_lua51(proto).roles;
+    let mut captured = HashSet::new();
+    let words: Vec<Option<RawInstruction51>> = proto
+        .instructions
+        .iter()
+        .zip(&roles)
+        .map(|(instruction, role)| {
+            let word = RawInstruction51::from_word(instruction);
+            if matches!(role, Lua51PhysicalRole::ClosureBinding { .. })
+                && word.opcode == Some(Op::Move)
+            {
+                captured.insert(word.b);
+            }
+            (*role == Lua51PhysicalRole::Instruction).then_some(word)
+        })
+        .collect();
+    let sources = jump_sources(&words);
+    let mut lookups: Vec<Lookup> = Vec::new();
+    for (pc, word) in words.iter().enumerate() {
+        if let Some((first, last)) = sources[pc] {
+            // A jump from before the lookup would arrive without it.
+            lookups.retain(|lookup| lookup.pc < first);
+            for lookup in &mut lookups {
+                lookup.last_source = lookup.last_source.max(last);
+            }
+        }
+        let Some(word) = *word else { continue };
+        let is_call = matches!(word.opcode, Some(Op::Call | Op::TailCall));
+        let id = || StableId::instruction(proto.path.clone(), pc);
+        let is_method = is_call
+            && lookups
+                .iter()
+                .any(|lookup| lookup.register == word.a && lookup.last_source < pc);
+        if is_method {
+            shapes.methods.insert(id());
+        }
+
+        // Stock Lua loads an open result list only if the next instruction uses it.
+        let takes_open = word.b == 0 && (is_call || word.opcode == Some(Op::SetList));
+        let producer = pc.checked_sub(1).filter(|_| sources[pc].is_none());
+        if let Some((at, producer)) = producer.and_then(|at| Some((at, words[at]?))) {
+            let is_open = match producer.opcode {
+                Some(Op::Call) => producer.c == 0,
+                Some(Op::VarArg) => producer.b == 0,
+                _ => false,
+            };
+            if takes_open && is_open && producer.a > word.a {
+                let producer_id = StableId::instruction(proto.path.clone(), at);
+                shapes.whole.insert(producer_id.clone());
+                if is_call {
+                    let tail = Tail {
+                        producer: producer_id,
+                        fixed: usize::from(producer.a - word.a - 1),
+                    };
+                    shapes.tails.insert(id(), tail);
                 }
-                open = (opcode == Opcode51::Call && word.c == 0).then_some(Tail::Call(id));
             }
-            Some(Opcode51::SelfOp) => {
-                methods.insert(StableId::instruction(proto.path.clone(), pc));
-            }
-            Some(Opcode51::VarArg) if word.b == 0 => open = Some(Tail::Varargs),
-            Some(Opcode51::SetList | Opcode51::Return) => open = None,
-            _ => {}
+        }
+
+        if let Some(lowest) = lowest_write(word) {
+            lookups.retain(|lookup| lookup.register.saturating_add(1) < lowest);
+        }
+        let self_registers = [u16::from(word.a), u16::from(word.a) + 1];
+        if word.opcode == Some(Op::SelfOp) && !self_registers.iter().any(|r| captured.contains(r)) {
+            lookups.push(Lookup {
+                register: word.a,
+                pc,
+                last_source: pc,
+            });
         }
     }
     for child in &proto.protos {
-        find_tails(child, tails, methods);
+        find_shapes(child, shapes);
     }
 }
 
@@ -150,20 +242,31 @@ fn arguments(window: &CallArgumentWindow) -> impl Iterator<Item = &OriginExpress
 
 /// The dotted name an expression reads, such as `luci.sys.exec`.
 fn value_name(expression: &OriginExpression, calls: &Calls<'_>) -> Option<String> {
+    // Longer names are left unnamed rather than copied for every call.
+    let short = |text: &str| (text.len() <= MAX_EXPRESSION).then(|| text.to_string());
     match &expression.kind {
-        OriginExpressionKind::Global { name } => Some(name.display.to_string()),
+        OriginExpressionKind::Global { name } => short(&name.display),
         OriginExpressionKind::Field {
             base,
             key: OriginLiteral::String { value },
             ..
-        } => Some(format!("{}.{}", value_name(base, calls)?, value.display)),
+        } => short(&format!(
+            "{}.{}",
+            value_name(base, calls)?,
+            short(&value.display)?
+        )),
         // `require` returns the module it names.
         OriginExpressionKind::CallResult {
             call_id,
             result_index: 0,
         } => {
             let call = calls.get(call_id)?;
-            let CalleeResolution::ResolvedPath { segments, .. } = call.callee else {
+            let CalleeResolution::ResolvedPath {
+                basis: SymbolicPathBasis::GlobalLabel,
+                segments,
+                ..
+            } = call.callee
+            else {
                 return None;
             };
             let OriginExpressionKind::Literal {
@@ -173,7 +276,9 @@ fn value_name(expression: &OriginExpression, calls: &Calls<'_>) -> Option<String
             else {
                 return None;
             };
-            (segments.len() == 1 && *segments[0] == *"require").then(|| value.display.to_string())
+            (segments.len() == 1 && *segments[0] == *"require")
+                .then(|| short(&value.display))
+                .flatten()
         }
         _ => None,
     }
@@ -186,6 +291,11 @@ fn is_constant(expression: &OriginExpression) -> bool {
         OriginExpressionKind::Alternatives { options } => options.iter().all(is_constant),
         _ => false,
     }
+}
+
+fn dotted(segments: &[std::sync::Arc<str>]) -> Option<String> {
+    let length: usize = segments.iter().map(|segment| segment.len()).sum();
+    (length <= MAX_EXPRESSION).then(|| segments.join("."))
 }
 
 /// The serialized name of a fieldless reason.
@@ -202,6 +312,7 @@ fn kebab(reason: impl std::fmt::Debug) -> String {
 
 struct Describer<'a> {
     calls: &'a Calls<'a>,
+    shapes: &'a Shapes,
     /// Prototype the described call is in.
     caller: &'a ProtoPath,
     out: String,
@@ -226,11 +337,16 @@ impl Describer<'_> {
 
     fn literal(&mut self, value: &OriginLiteral) {
         match value {
-            OriginLiteral::String { value } => {
-                self.push(&render_byte_string_full(&value.raw_bytes));
-            }
+            OriginLiteral::String { value } => self.quoted(value),
             other => self.push(&other.render()),
         }
+    }
+
+    /// Escapes only as much of a long string as the description can hold.
+    fn quoted(&mut self, value: &LuaString) {
+        // Four more bytes, so that a character cut in half lies past the end of the output.
+        let end = value.raw_bytes.len().min(MAX_EXPRESSION + 4);
+        self.push(&render_byte_string_full(&value.raw_bytes[..end]));
     }
 
     fn unknown(&mut self, reason: OriginUnknownReason) {
@@ -247,6 +363,20 @@ impl Describer<'_> {
             None => {
                 self.push("[");
                 self.literal(key);
+                self.push("]");
+            }
+        }
+    }
+
+    fn path(&mut self, segments: &[std::sync::Arc<str>]) {
+        for (at, segment) in segments.iter().enumerate() {
+            if at == 0 {
+                self.push(segment);
+            } else if is_name(segment) {
+                self.push(&format!(".{segment}"));
+            } else {
+                self.push("[");
+                self.quoted(&LuaString::from_bytes(prefix(segment).as_bytes()));
                 self.push("]");
             }
         }
@@ -371,64 +501,69 @@ impl Describer<'_> {
             // The last entry of a table that takes every result of a call.
             Kind::Unknown {
                 reason: OriginUnknownReason::OpenResultWindow,
-            } => match &expression.evidence[..] {
-                [producer] if self.calls.contains_key(producer) => self.tail(producer, depth),
-                _ => self.push("..."),
-            },
+            } if matches!(&expression.evidence[..], [producer] if self.shapes.whole.contains(producer)) =>
+            {
+                self.tail(&expression.evidence[0], depth);
+            }
             Kind::Unknown { reason } => self.unknown(*reason),
         }
     }
 
-    /// All values an open tail supplies.
-    fn tail(&mut self, call_id: &StableId, depth: usize) {
-        match self.calls.get(call_id) {
+    /// All values that a call or `...` supplies at the end of a list.
+    fn tail(&mut self, producer: &StableId, depth: usize) {
+        match self.calls.get(producer) {
             Some(call) if depth < MAX_NESTING => self.call(call, depth + 1),
-            _ => self.push(&format!("<result of {call_id}>")),
+            Some(_) => self.push(&format!("<result of {producer}>")),
+            None => self.push("..."),
         }
     }
 
     fn call(&mut self, call: &Call<'_>, depth: usize) {
-        let mut arguments: Vec<&OriginExpression> = arguments(call.window).collect();
+        let mut arguments: Vec<Option<&OriginExpression>> =
+            arguments(call.window).map(Some).collect();
+        if let Some(tail) = call.tail {
+            // Origins gives up on the fixed arguments too when it cannot follow the call.
+            arguments.resize(tail.fixed.max(arguments.len()), None);
+        }
+        let is_method = call.is_method && matches!(arguments.first(), Some(Some(_)));
         match call.callee {
             CalleeResolution::ResolvedPath { segments, .. } => match &segments[..] {
-                [object @ .., method]
-                    if call.is_method && !object.is_empty() && !arguments.is_empty() =>
-                {
+                [object @ .., method] if is_method && !object.is_empty() && is_name(method) => {
                     arguments.remove(0);
-                    self.push(&format!("{}:{method}", object.join(".")));
+                    self.path(object);
+                    self.push(&format!(":{method}"));
                 }
-                _ => self.push(&segments.join(".")),
+                _ => self.path(segments),
             },
             CalleeResolution::ResolvedPrototype { prototype, .. } => {
                 self.push(&format!("<function {prototype}>"));
             }
-            CalleeResolution::LookupLabel { .. }
-                if !call.is_method
-                    && call
-                        .origin
-                        .is_some_and(|o| matches!(o.kind, OriginExpressionKind::Field { .. })) =>
-            {
-                if let Some(origin) = call.origin {
-                    self.value(origin, depth);
-                }
-            }
             CalleeResolution::LookupLabel { key, .. } => {
-                let method = call.is_method;
-                if method && !arguments.is_empty() {
-                    self.value(arguments.remove(0), depth);
-                } else {
-                    self.push("<unknown>");
-                }
-                match key {
-                    ConstantValue::ShortString(name) | ConstantValue::LongString(name)
-                        if is_name(&name.display) =>
-                    {
-                        self.push(if method { ":" } else { "." });
-                        self.push(&name.display);
+                let name = match key {
+                    ConstantValue::ShortString(name) | ConstantValue::LongString(name) => {
+                        is_name(&name.display).then_some(&name.display)
                     }
-                    other => {
-                        self.push("[");
-                        self.push(&luad_core::scalar::render_constant_full(other));
+                    _ => None,
+                };
+                let known = call
+                    .origin
+                    .filter(|origin| !matches!(origin.kind, OriginExpressionKind::Unknown { .. }));
+                match (name, arguments.first(), known) {
+                    (Some(name), Some(Some(object)), _) if is_method => {
+                        self.value(object, depth);
+                        self.push(&format!(":{name}"));
+                        arguments.remove(0);
+                    }
+                    (.., Some(origin)) => self.value(origin, depth),
+                    (Some(name), ..) => self.push(&format!("<unknown>.{name}")),
+                    (None, ..) => {
+                        self.push("<unknown>[");
+                        match key {
+                            ConstantValue::ShortString(key) | ConstantValue::LongString(key) => {
+                                self.quoted(key);
+                            }
+                            other => self.push(&luad_core::scalar::render_constant_full(other)),
+                        }
                         self.push("]");
                     }
                 }
@@ -444,14 +579,19 @@ impl Describer<'_> {
             },
         }
         self.push("(");
-        self.list(&arguments, ", ", |d, argument| d.value(argument, depth));
+        self.list(&arguments, ", ", |d, argument| {
+            match (argument, call.window) {
+                (Some(argument), _) => d.value(argument, depth),
+                (None, CallArgumentWindow::Open { reason, .. }) => d.unknown(*reason),
+                (None, CallArgumentWindow::Fixed { .. }) => d.push("<unknown>"),
+            }
+        });
         if let CallArgumentWindow::Open { .. } = call.window {
             if !arguments.is_empty() {
                 self.push(", ");
             }
-            match &call.tail {
-                Some(Tail::Call(producer)) => self.tail(producer, depth),
-                Some(Tail::Varargs) => self.push("..."),
+            match call.tail {
+                Some(tail) => self.tail(&tail.producer, depth),
                 None => self.push("<more>"),
             }
         }
@@ -459,37 +599,57 @@ impl Describer<'_> {
     }
 }
 
+/// As much of a long name as a description can hold.
+fn prefix(text: &str) -> &str {
+    let end = text.len().min(MAX_EXPRESSION + 4);
+    let end = (0..=end).rev().find(|&at| text.is_char_boundary(at));
+    &text[..end.unwrap_or(0)]
+}
+
 /// Whether text can follow a dot in Lua source.
 fn is_name(text: &str) -> bool {
-    !text.starts_with(|c: char| c.is_ascii_digit())
+    text.len() <= MAX_EXPRESSION
+        && !text.starts_with(|c: char| c.is_ascii_digit())
         && !text.is_empty()
         && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// The values a called register can hold.
-fn options<'a>(call: &Call<'a>) -> &'a [OriginExpression] {
-    match call.origin {
-        Some(OriginExpression {
-            kind: OriginExpressionKind::Alternatives { options },
-            ..
-        }) => options,
-        Some(origin) => std::slice::from_ref(origin),
-        None => &[],
+/// The values an expression can have when a branch chooses between them.
+fn choices(expression: &OriginExpression) -> &[OriginExpression] {
+    match &expression.kind {
+        OriginExpressionKind::Alternatives { options } => options,
+        _ => std::slice::from_ref(expression),
     }
 }
 
 /// What is known about a function that has no known name.
 fn unnamed_reason(call: &Call<'_>, calls: &Calls<'_>) -> Option<String> {
     use OriginExpressionKind as Kind;
-    let CalleeResolution::Unresolved { reason } = call.callee else {
-        return None;
+    let string = |key: &ConstantValue| {
+        matches!(
+            key,
+            ConstantValue::ShortString(_) | ConstantValue::LongString(_)
+        )
     };
-    let options = options(call);
+    let reason = match call.callee {
+        CalleeResolution::Unresolved { reason } => reason,
+        // `t[1]()` reads a known place, but the function in it has no name.
+        CalleeResolution::LookupLabel { key, .. } if !string(key) => {
+            return Some("numbered-field".to_string());
+        }
+        _ => return None,
+    };
+    let options = call.origin.map_or(&[][..], choices);
     if options.is_empty() {
         return Some(kebab(reason));
     }
     options.iter().find_map(|option| match &option.kind {
-        Kind::Prototype { .. } | Kind::Field { .. } | Kind::Global { .. } => None,
+        Kind::Prototype { .. } | Kind::Global { .. } => None,
+        Kind::Field {
+            key: OriginLiteral::String { .. },
+            ..
+        } => None,
+        Kind::Field { .. } => Some("numbered-field".to_string()),
         _ if value_name(option, calls).is_some() => None,
         Kind::Parameter { .. } => Some("parameter".to_string()),
         Kind::Upvalue { .. } => Some("upvalue".to_string()),
@@ -503,7 +663,9 @@ fn match_call(call: &Call<'_>, calls: &Calls<'_>, requested: &[String]) -> Optio
     let any = |path: &str| requested.iter().any(|name| names(path, name));
     let any_last = |key: &str| requested.iter().any(|name| last_part(name) == key);
     match call.callee {
-        CalleeResolution::ResolvedPath { segments, .. } if any(&segments.join(".")) => {
+        CalleeResolution::ResolvedPath { segments, .. }
+            if dotted(segments).is_some_and(|path| any(&path)) =>
+        {
             return Some(CallNameMatch::Name);
         }
         CalleeResolution::LookupLabel {
@@ -511,7 +673,7 @@ fn match_call(call: &Call<'_>, calls: &Calls<'_>, requested: &[String]) -> Optio
             ..
         } if any_last(&key.display) => return Some(CallNameMatch::LastPart),
         CalleeResolution::Unresolved { .. } => {
-            let options = options(call);
+            let options = call.origin.map_or(&[][..], choices);
             let mut paths = options.iter().filter_map(|o| value_name(o, calls));
             if paths.any(|path| any(&path)) {
                 return Some(match options {
@@ -534,6 +696,7 @@ fn match_call(call: &Call<'_>, calls: &Calls<'_>, requested: &[String]) -> Optio
         _ => {}
     }
     arguments(call.window)
+        .flat_map(choices)
         .filter_map(|argument| value_name(argument, calls))
         .any(|path| any(&path))
         .then_some(CallNameMatch::Argument)
@@ -559,28 +722,17 @@ pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallLis
         .flat_map(|p| &p.calls)
         .filter_map(|fact| Some((fact, *origins.get(&fact.call_id)?)))
         .collect();
-    let mut tails = HashMap::new();
-    let mut methods = HashSet::new();
-    find_tails(&chunk.main_proto, &mut tails, &mut methods);
+    let mut shapes = Shapes::default();
+    find_shapes(&chunk.main_proto, &mut shapes);
     let calls: Calls<'_> = facts
         .iter()
         .map(|&(fact, origin)| {
-            let callee = &fact.resolution;
-            let tail = tails.get(&fact.call_id).cloned();
             let call = Call {
-                callee,
+                callee: &fact.resolution,
                 origin: origin.callee_origin.as_ref(),
                 window: &origin.argument_window,
-                tail,
-                is_method: match callee {
-                    CalleeResolution::ResolvedPath { evidence, .. } => {
-                        evidence.iter().any(|id| methods.contains(id))
-                    }
-                    CalleeResolution::LookupLabel { lookup_kind, .. } => {
-                        *lookup_kind == CalleeLookupKind::SelfOp
-                    }
-                    _ => false,
-                },
+                tail: shapes.tails.get(&fact.call_id),
+                is_method: shapes.methods.contains(&fact.call_id),
             };
             (&fact.call_id, call)
         })
@@ -602,6 +754,7 @@ pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallLis
         }
         let mut describer = Describer {
             calls: &calls,
+            shapes: &shapes,
             caller: &fact.proto_path,
             out: String::new(),
             full: false,

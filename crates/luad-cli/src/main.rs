@@ -1094,7 +1094,7 @@ fn handle_diagnostics(args: DiagnosticsArgs, writer: &mut impl io::Write) -> io:
 
 fn handle_schema(args: SchemaArgs, writer: &mut impl io::Write) -> io::Result<ExitCode> {
     let current_version = match args.name.as_str() {
-        "capabilities" | "manifest" | "export" => 2,
+        "capabilities" | "manifest" | "export" | "calls" => 2,
         _ => 1,
     };
     if args

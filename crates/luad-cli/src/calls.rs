@@ -64,48 +64,66 @@ pub enum CallsRecord {
     },
 }
 
-/// Whether a file starts like a compiled chunk, with or without a `#!` line before it.
-fn starts_like_bytecode(path: &Path) -> bool {
-    let mut start = Vec::new();
-    let read = fs::File::open(path).and_then(|file| file.take(4096).read_to_end(&mut start));
-    read.is_ok() && start[super::script_line_length(&start)..].starts_with(b"\x1bLua")
+/// Most files and folders that one run looks at, as for `--input-list`.
+const MAX_PATHS: usize = 1_000_000;
+
+/// Something to read, or a path that could not be opened to find out what it is.
+enum Input {
+    /// A path from the command line or an input list. `-` is standard input.
+    Named(String),
+    Found(PathBuf),
+    Unreadable(PathBuf, String),
 }
 
-/// Add the compiled files below `folder` in name order. Links are not followed, because in
-/// an unpacked firmware image they can point outside it.
-fn collect(folder: &Path, paths: &mut Vec<String>, summary: &mut CallsSummary) {
-    let mut pending: Vec<PathBuf> = vec![folder.to_path_buf()];
+/// Whether a file starts like a compiled chunk, with or without a `#!` line before it.
+fn starts_like_bytecode(path: &Path) -> io::Result<bool> {
+    let mut start = Vec::new();
+    fs::File::open(path)?.take(4096).read_to_end(&mut start)?;
+    Ok(start[super::script_line_length(&start)..].starts_with(b"\x1bLua"))
+}
+
+fn entries(folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut entries = fs::read_dir(folder)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    entries.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(entries)
+}
+
+/// Add the compiled files below `folder` in name order. Links inside it are not followed,
+/// because in an unpacked firmware image they can point outside it.
+///
+/// Returns whether everything was looked at.
+fn collect(folder: &Path, inputs: &mut Vec<Input>, summary: &mut CallsSummary) -> bool {
+    let mut pending = match entries(folder) {
+        Ok(entries) => entries,
+        Err(error) => {
+            inputs.push(Input::Unreadable(folder.to_path_buf(), error.to_string()));
+            return true;
+        }
+    };
     while let Some(path) = pending.pop() {
-        let Ok(kind) = fs::symlink_metadata(&path).map(|found| found.file_type()) else {
-            unreadable(&path, summary);
-            continue;
-        };
-        if kind.is_dir() {
-            let entries = fs::read_dir(&path).and_then(|entries| {
-                let paths = entries.map(|entry| entry.map(|entry| entry.path()));
-                paths.collect::<io::Result<Vec<_>>>()
-            });
-            let Ok(mut entries) = entries else {
-                unreadable(&path, summary);
-                continue;
-            };
-            entries.sort_unstable_by(|a, b| b.cmp(a));
-            pending.extend(entries);
-        } else if kind.is_file() {
-            if starts_like_bytecode(&path) {
-                paths.push(path.to_string_lossy().into_owned());
-            } else {
+        if inputs.len() + pending.len() + summary.other_files > MAX_PATHS {
+            return false;
+        }
+        let found = fs::symlink_metadata(&path).and_then(|found| {
+            let kind = found.file_type();
+            if kind.is_dir() {
+                pending.extend(entries(&path)?);
+            } else if kind.is_file() && starts_like_bytecode(&path)? {
+                inputs.push(Input::Found(path.clone()));
+            } else if kind.is_file() {
                 summary.other_files += 1;
                 summary.other_files_named_lua +=
                     usize::from(path.extension().is_some_and(|extension| extension == "lua"));
             }
+            Ok(())
+        });
+        if let Err(error) = found {
+            inputs.push(Input::Unreadable(path, error.to_string()));
         }
     }
-}
-
-fn unreadable(path: &Path, summary: &mut CallsSummary) {
-    eprintln!("{}: {}: could not be read", "error".red(), path.display());
-    summary.files_failed += 1;
+    true
 }
 
 pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Result<ExitCode> {
@@ -121,17 +139,34 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
         eprintln!("{}: --to needs a name such as os.execute", "error".red());
         return Ok(ExitCode::UsageError);
     }
-    let mut inputs = args.paths;
+    if let Some(dialect) = args.dialect.as_deref() {
+        // `calls` only reads Lua 5.1, so any other name is a mistake in the command.
+        if !luad_dialect_lua51::is_lua51_profile(dialect) {
+            let (code, problem) = match dialect {
+                "lua5.1-lnum" => (
+                    ExitCode::UsageError,
+                    "Ambiguous dialect 'lua5.1-lnum'; use 'lua5.1-lnum32'".to_string(),
+                ),
+                _ => (
+                    ExitCode::UnsupportedFormat,
+                    format!("calls reads Lua 5.1 files, not '{dialect}'"),
+                ),
+            };
+            eprintln!("{}: {problem}", "error".red());
+            return Ok(code);
+        }
+    }
+    let mut named = args.paths;
     if let Some(list) = &args.input_list {
         match super::parse_input_list(list) {
-            Ok(listed) => inputs.extend(listed),
+            Ok(listed) => named.extend(listed),
             Err((message, code)) => {
                 eprintln!("{}: {message}", "error".red());
                 return Ok(code);
             }
         }
     }
-    if inputs.is_empty() {
+    if named.is_empty() {
         eprintln!("{}: give at least one file or folder", "error".red());
         return Ok(ExitCode::UsageError);
     }
@@ -140,17 +175,35 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
         requested_names: args.to.clone(),
         ..CallsSummary::default()
     };
-    let mut paths = Vec::new();
-    for input in inputs {
-        if Path::new(&input).is_dir() {
-            collect(Path::new(&input), &mut paths, &mut summary);
-        } else {
-            paths.push(input);
+    let mut inputs = Vec::new();
+    for input in named {
+        if !Path::new(&input).is_dir() {
+            inputs.push(Input::Named(input));
+        } else if !collect(Path::new(&input), &mut inputs, &mut summary) {
+            eprintln!(
+                "{}: {input} holds more than {MAX_PATHS} files and folders",
+                "error".red()
+            );
+            return Ok(ExitCode::LimitExceeded);
         }
     }
 
-    let mut first_failure = (summary.files_failed > 0).then_some(ExitCode::IoError);
-    for path in paths {
+    let mut first_failure = None;
+    for input in inputs {
+        let (path, read) = match input {
+            Input::Named(path) => {
+                let read = read(&path, None, args.dialect.as_deref());
+                (path, read)
+            }
+            Input::Found(path) => {
+                let shown = path.to_string_lossy().into_owned();
+                let read = read(&shown, Some(&path), args.dialect.as_deref());
+                (shown, read)
+            }
+            Input::Unreadable(path, error) => {
+                (path.to_string_lossy().into_owned(), Err(unreadable(&error)))
+            }
+        };
         let mut file = CallsFile {
             path: path.clone(),
             error: None,
@@ -158,7 +211,7 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
             call_sites: 0,
             unnamed: BTreeMap::new(),
         };
-        let context = match read(&path, args.dialect.as_deref()) {
+        let context = match read {
             Ok((chunk, context)) => {
                 let listing = list_calls(&chunk, &args.to, args.unnamed);
                 file.call_sites = listing.call_sites;
@@ -255,32 +308,64 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
 
 type Failure = (ExitCode, String, Box<JsonlRecordContext>);
 
+fn unreadable(error: &str) -> Failure {
+    let context = Box::new(JsonlRecordContext::failed_read());
+    (
+        ExitCode::IoError,
+        format!("could not be read: {error}"),
+        context,
+    )
+}
+
+/// Read `found`, or what `path` names when it was given by the user.
 fn read(
     path: &str,
+    found: Option<&Path>,
     dialect: Option<&str>,
 ) -> Result<(luad_core::model::Chunk, JsonlRecordContext), Failure> {
-    let bytes = super::read_input_bytes_with_reporting(path, false).map_err(|code| {
-        let context = Box::new(JsonlRecordContext::failed_read());
-        (code, "could not be read".to_string(), context)
-    })?;
+    let max_bytes = luad_core::limits::ResourceLimits::default().max_input_bytes;
+    let failed = || Box::new(JsonlRecordContext::failed_read());
+    let bytes = match found {
+        // The shown path can differ from the real one when a name is not UTF-8.
+        Some(found) => {
+            let mut bytes = Vec::new();
+            fs::File::open(found)
+                .and_then(|file| file.take(max_bytes as u64 + 1).read_to_end(&mut bytes))
+                .map_err(|error| unreadable(&error.to_string()))?;
+            bytes
+        }
+        None => super::read_input_bytes_with_reporting(path, false).map_err(|code| match code {
+            ExitCode::LimitExceeded => (code, "is too large".to_string(), failed()),
+            _ => (code, "could not be read".to_string(), failed()),
+        })?,
+    };
     let (chunk, identity, _, interpretation) = super::parse_chunk_detailed(
         path, &bytes, false, dialect, false,
     )
     .map_err(|(code, diagnostic)| {
-        let message = match diagnostic {
-            Some(diagnostic) => diagnostic.message,
-            None => "not a compiled Lua file luad can read".to_string(),
+        let message = match (diagnostic, code) {
+            (Some(diagnostic), _) => diagnostic.message,
+            (None, ExitCode::LimitExceeded) => "is too large".to_string(),
+            (None, _) => "not a compiled Lua file luad can read".to_string(),
         };
-        (code, message, Box::new(JsonlRecordContext::failed_read()))
+        (code, message, failed())
     })?;
     let context = JsonlRecordContext::successful(identity, interpretation);
     if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
         let message = format!("calls needs a Lua 5.1 file; this is {}", chunk.dialect);
         return Err((ExitCode::UnsupportedFormat, message, Box::new(context)));
     }
-    if luad_analysis::validate_for_analysis(&chunk).is_err() {
-        let message = format!("failed validation as {}; run luad validate", chunk.dialect);
-        return Err((ExitCode::InvalidInput, message, Box::new(context)));
+    if let Err(diagnostics) = luad_analysis::validate_for_analysis(&chunk) {
+        let limit = diagnostics
+            .iter()
+            .any(|d| super::classify_diagnostic(d) == ExitCode::LimitExceeded);
+        let (code, problem) = if limit {
+            (ExitCode::LimitExceeded, "reached a limit in validation")
+        } else {
+            (ExitCode::InvalidInput, "failed validation")
+        };
+        let message = format!("{problem} as {}; run luad validate", chunk.dialect);
+        return Err((code, message, Box::new(context)));
     }
     Ok((chunk, context))
 }

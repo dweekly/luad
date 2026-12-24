@@ -13,6 +13,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
   arguments when a later entry is itself a call, as in `f({a, g(b), c})`. They used to
   report `unsupported-value`, or `open-argument-window` when the last entry was a call. That
   last entry is now `open-result-window` and stands for any number of values.
+- `origins` no longer reports a list's old contents after a write that reaches it through
+  another table, as in `o[1][1] = x` after `o = {list}`.
 - Small hostile files no longer make luad use gigabytes of memory in any way we know of. The
   causes were one constant used many times, deep nesting, many tiny blocks, long chains of
   copies, calls with hundreds of arguments, and many calls to a name with many stores. A 1 MB
