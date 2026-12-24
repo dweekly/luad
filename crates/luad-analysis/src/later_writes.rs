@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use luad_core::{EffectTarget, SemanticInstruction};
+use luad_core::{EffectTarget, SemanticInstruction, TypedOperand};
 
 use crate::call_frame::invalidation_start;
 use crate::ControlFlowGraph;
@@ -90,6 +90,14 @@ impl WriteSet {
         set
     }
 
+    /// What is left of the writes for a closure that a `CLOSE` of `register` has just passed.
+    fn captured_below(self, register: u8) -> Self {
+        Self {
+            registers: self.registers.below(register),
+            upvalues: self.upvalues,
+        }
+    }
+
     fn add_registers(&mut self, start: u8, end: u8) {
         self.registers = self.registers.union(IndexSet::range(start, end));
     }
@@ -102,7 +110,43 @@ impl WriteSet {
     }
 }
 
-/// For every `CLOSURE` of one function, what any path from it may write.
+/// What a stretch of code may write, seen from a closure made before it.
+#[derive(Clone, Copy, Default)]
+struct Stretch {
+    writes: WriteSet,
+    /// The lowest register from which a `CLOSE` in the stretch ends captures.
+    closes_from: Option<u8>,
+}
+
+impl Stretch {
+    /// Put one more instruction in front of the stretch.
+    fn prepend(&mut self, instruction: &SemanticInstruction) {
+        if let ("CLOSE", Some(TypedOperand::Register { index })) =
+            (instruction.mnemonic.as_str(), instruction.operands.first())
+        {
+            self.writes = self.writes.captured_below(*index);
+            let lowest = self.closes_from.map_or(*index, |from| from.min(*index));
+            self.closes_from = Some(lowest);
+        }
+        self.writes = self.writes.union(WriteSet::of(instruction));
+    }
+
+    /// The same, when code that may write `after` follows the stretch.
+    fn then(self, after: WriteSet) -> WriteSet {
+        let after = match self.closes_from {
+            Some(from) => after.captured_below(from),
+            None => after,
+        };
+        self.writes.union(after)
+    }
+}
+
+/// For every `CLOSURE` of one function, what any path from it may write while the closure
+/// still shares the function's registers.
+///
+/// A `CLOSE` gives the closure its own copy of the variables from a register on, so what is
+/// written to those registers later belongs to other variables: the next ones in the register,
+/// or those of the next pass of a loop.
 ///
 /// Built once per function, so a capture costs a lookup instead of a scan of the function.
 pub(crate) struct LaterWrites {
@@ -121,36 +165,44 @@ impl LaterWrites {
         if !instructions.iter().any(is_closure) {
             return Self { after_closure };
         }
-        let writes = |pc: usize| match instructions.get(pc) {
-            Some(instruction) if !is_capture_descriptor(instruction) => WriteSet::of(instruction),
-            _ => WriteSet::default(),
+        let runs = |pc: usize| {
+            let instruction = instructions.get(pc)?;
+            (!is_capture_descriptor(instruction)).then_some(instruction)
         };
 
         let mut in_a_block = vec![false; instructions.len()];
-        let mut within: Vec<WriteSet> = Vec::with_capacity(cfg.blocks.len());
+        let mut within: Vec<Stretch> = Vec::with_capacity(cfg.blocks.len());
         for block in &cfg.blocks {
-            let mut set = WriteSet::default();
-            for &pc in &block.instruction_pcs {
-                set = set.union(writes(pc));
+            let mut stretch = Stretch::default();
+            for &pc in block.instruction_pcs.iter().rev() {
+                if let Some(instruction) = runs(pc) {
+                    stretch.prepend(instruction);
+                }
                 if let Some(placed) = in_a_block.get_mut(pc) {
                     *placed = true;
                 }
             }
-            within.push(set);
+            within.push(stretch);
         }
         // An instruction outside every block may run at any time as far as the graph can tell.
         let unplaced = (0..instructions.len())
             .filter(|&pc| !in_a_block[pc])
-            .fold(WriteSet::default(), |set, pc| set.union(writes(pc)));
+            .filter_map(runs)
+            .fold(WriteSet::default(), |set, instruction| {
+                set.union(WriteSet::of(instruction))
+            });
 
         let after_block = writes_after_blocks(cfg, &within);
         for block in &cfg.blocks {
-            let mut set = after_block[block.index].union(unplaced);
+            let after = after_block[block.index];
+            let mut stretch = Stretch::default();
             for &pc in block.instruction_pcs.iter().rev() {
                 if instructions.get(pc).is_some_and(is_closure) {
-                    after_closure.insert(pc, set);
+                    after_closure.insert(pc, stretch.then(after).union(unplaced));
                 }
-                set = set.union(writes(pc));
+                if let Some(instruction) = runs(pc) {
+                    stretch.prepend(instruction);
+                }
             }
         }
         Self { after_closure }
@@ -177,7 +229,7 @@ fn is_closure(instruction: &SemanticInstruction) -> bool {
 
 /// What the blocks reachable from each block's successors write. A block in a loop reaches
 /// itself.
-fn writes_after_blocks(cfg: &ControlFlowGraph, within: &[WriteSet]) -> Vec<WriteSet> {
+fn writes_after_blocks(cfg: &ControlFlowGraph, within: &[Stretch]) -> Vec<WriteSet> {
     let mut after = vec![WriteSet::default(); cfg.blocks.len()];
     let mut queued = vec![true; cfg.blocks.len()];
     let mut queue: VecDeque<usize> = (0..cfg.blocks.len()).rev().collect();
@@ -188,7 +240,7 @@ fn writes_after_blocks(cfg: &ControlFlowGraph, within: &[WriteSet]) -> Vec<Write
             .successors
             .iter()
             .fold(WriteSet::default(), |set, edge| {
-                set.union(within[edge.to_block]).union(after[edge.to_block])
+                set.union(within[edge.to_block].then(after[edge.to_block]))
             });
         if set != after[index] {
             after[index] = set;
@@ -284,31 +336,38 @@ mod tests {
     }
 
     /// The question straight from its definition: walk the graph from the closure and look at
-    /// every instruction that can still run.
+    /// every instruction that can still run, up to a `CLOSE` that ends the capture.
     fn may_run_a_write_after(
         instructions: &[SemanticInstruction],
         cfg: &ControlFlowGraph,
         closure_pc: usize,
         target: &EffectTarget,
     ) -> bool {
-        let start = &cfg.blocks[closure_pc / 2];
-        let mut later: BTreeSet<usize> = start
-            .instruction_pcs
-            .iter()
-            .copied()
-            .filter(|&pc| pc > closure_pc)
-            .collect();
         let mut seen = BTreeSet::new();
-        let mut pending: Vec<_> = start.successors.iter().map(|edge| edge.to_block).collect();
-        while let Some(at) = pending.pop() {
-            if seen.insert(at) {
-                later.extend(&cfg.blocks[at].instruction_pcs);
-                pending.extend(cfg.blocks[at].successors.iter().map(|edge| edge.to_block));
+        let mut pending = vec![(closure_pc / 2, closure_pc + 1)];
+        while let Some((block, from)) = pending.pop() {
+            let block = &cfg.blocks[block];
+            let mut closed = false;
+            for &pc in block.instruction_pcs.iter().filter(|&&pc| pc >= from) {
+                let instruction = &instructions[pc];
+                if instruction.mnemonic != "MOVE" && writes(instruction, target) {
+                    return true;
+                }
+                closed = matches!(
+                    (instruction.operands.first(), target),
+                    (Some(TypedOperand::Register { index: from }), EffectTarget::Register { index })
+                        if instruction.mnemonic == "CLOSE" && from <= index
+                );
+                if closed {
+                    break;
+                }
+            }
+            if !closed {
+                let next = block.successors.iter().map(|edge| edge.to_block);
+                pending.extend(next.filter(|&to| seen.insert(to)).map(|to| (to, 0)));
             }
         }
-        later
-            .iter()
-            .any(|&pc| instructions[pc].mnemonic != "MOVE" && writes(&instructions[pc], target))
+        false
     }
 
     #[test]
@@ -335,7 +394,7 @@ mod tests {
                 .map(|pc| {
                     let index = indices[next(indices.len())];
                     let end = indices[next(indices.len())];
-                    match next(8) {
+                    match next(10) {
                         0 => instruction(pc, "ADD", vec![EffectTarget::Register { index }]),
                         1 => instruction(
                             pc,
@@ -357,7 +416,12 @@ mod tests {
                             "SETUPVAL",
                             vec![EffectTarget::Upvalue { index, name: None }],
                         ),
-                        5 => instruction(pc, "MOVE", vec![EffectTarget::Register { index }]),
+                        5 | 6 => {
+                            let mut close = instruction(pc, "CLOSE", vec![]);
+                            close.operands = vec![TypedOperand::Register { index }];
+                            close
+                        }
+                        7 => instruction(pc, "MOVE", vec![EffectTarget::Register { index }]),
                         _ => instruction(pc, "CLOSURE", vec![EffectTarget::Register { index }]),
                     }
                 })
