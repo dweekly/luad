@@ -158,9 +158,10 @@ fn test_origin_matrix_histogram_and_cardinality_are_pinned() {
             ("literal", 13),
             ("parameter", 6),
             ("prototype", 1),
-            ("table-literal", 6),
+            ("table-literal", 5),
             ("unary", 3),
-            ("unknown", 7),
+            // One is `dynamic_table`: `[parameter]` may have replaced its only known field.
+            ("unknown", 8),
         ])
     );
 }
@@ -282,6 +283,122 @@ outer("value")
             reason: OriginUnknownReason::MutableCapture
         }
     )));
+}
+
+/// Compile `source` and describe the first argument of each `sink` call, in program order.
+fn sink_arguments(source: &str) -> Vec<String> {
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile sink case");
+    let callees = luad_analysis::analyze_chunk_callees(&chunk);
+    let sinks: BTreeSet<_> = callees
+        .prototypes
+        .iter()
+        .flat_map(|prototype| &prototype.calls)
+        .filter(|call| format!("{:?}", call.resolution).contains("sink"))
+        .map(|call| call.call_id.clone())
+        .collect();
+    let analysis = analyze_chunk_origins(&chunk);
+    all_facts(&analysis)
+        .into_iter()
+        .filter(|fact| sinks.contains(&fact.call_id))
+        .map(|fact| match &fact.argument_window {
+            CallArgumentWindow::Fixed { arguments } => match &arguments[0].origin.kind {
+                OriginExpressionKind::Literal {
+                    value: OriginLiteral::String { value },
+                    ..
+                } => String::from_utf8_lossy(&value.raw_bytes).into_owned(),
+                OriginExpressionKind::Unknown { reason } => format!("{reason:?}"),
+                other => format!("{other:?}"),
+            },
+            CallArgumentWindow::Open { .. } => "open".to_string(),
+        })
+        .collect()
+}
+
+#[test]
+fn a_call_forgets_a_local_that_a_closure_can_change() {
+    // The closure is called by name, passed on, and called by code that was given it before.
+    for call in ["set()", "pcall(set)", "register(set) run()"] {
+        let source = format!(
+            r#"
+local function outer(parameter)
+  local command = "old"
+  local function set() command = parameter end
+  sink(command)
+  {call}
+  sink(command)
+  command = "new"
+  sink(command)
+  sink(command)
+end
+"#
+        );
+        // `sink` may itself run a closure it was given, so it counts as such a call too.
+        assert_eq!(
+            sink_arguments(&source),
+            ["old", "MutableCapture", "new", "MutableCapture"],
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn a_call_forgets_a_local_that_a_nested_closure_can_change() {
+    let source = r#"
+local command = "old"
+local function outer()
+  return function() command = "changed" end
+end
+outer()()
+sink(command)
+"#;
+    assert_eq!(sink_arguments(source), ["MutableCapture"]);
+}
+
+#[test]
+fn a_call_keeps_locals_that_no_open_closure_can_change() {
+    // `read` only reads its variable. The block that `set` belongs to has ended, and what
+    // follows reuses its register. Before `set` exists, nothing can change `late`.
+    let source = r#"
+local kept = "kept"
+local function read() return kept end
+read()
+sink(kept)
+do
+  local command = "old"
+  local function set() command = "changed" end
+end
+local reused = "reused"
+helper()
+sink(reused)
+local late = "late"
+helper()
+sink(late)
+local function set() late = "changed" end
+"#;
+    assert_eq!(sink_arguments(source), ["kept", "reused", "late"]);
+}
+
+#[test]
+fn a_loop_carries_a_closure_to_the_calls_before_it() {
+    let source = r#"
+local command = "old"
+while more() do
+  sink(command)
+  register(function() command = "changed" end)
+end
+sink(command)
+for index = 1, 3 do
+  local each = "each"
+  sink(each)
+  register(function() each = "changed" end)
+end
+"#;
+    let found = sink_arguments(source);
+    assert_eq!(found.len(), 3);
+    assert_ne!(found[0], "old");
+    assert_ne!(found[1], "old");
+    // Every pass has its own `each`.
+    assert_eq!(found[2], "each");
 }
 
 #[test]
@@ -1392,7 +1509,10 @@ fn open_window_in(
         .flat_map(|prototype| &prototype.calls)
         .find(|fact| matches!(fact.argument_window, CallArgumentWindow::Open { .. }))
         .unwrap_or_else(|| panic!("{proto_suffix} must have an open argument window"));
-    let CallArgumentWindow::Open { reason, arguments } = &fact.argument_window else {
+    let CallArgumentWindow::Open {
+        reason, arguments, ..
+    } = &fact.argument_window
+    else {
         unreachable!("filtered above")
     };
     (*reason, arguments.clone(), fact.callee_register)
@@ -2219,4 +2339,506 @@ fn test_call_frame_table_reconstruction_cannot_restore_stale_aliases() {
         "a write through a clobbered alias cannot invent a live table field"
     );
     assert!(has_string_literal(&fields[0].value, "fixed"));
+}
+
+/// Source whose two locals are copied into each other until their history reaches the limit.
+fn long_history(rest: &str) -> String {
+    format!(
+        "local x = 1; local y; {} {rest}",
+        "y = x; x = y; ".repeat(1_500)
+    )
+}
+
+#[test]
+fn test_parameter_fields_missing_after_a_limit_are_reported() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = format!("return function(p) {} end", long_history("return p.opts"));
+    let file = dir.path().join("limit.luac");
+    std::fs::write(
+        &file,
+        luad_oracle::compile_source_lua51(&source, true).expect("compile"),
+    )
+    .expect("write chunk");
+    let run = |args: &[&str]| {
+        let output = Command::new(luad_oracle::luad_binary_path())
+            .args(args)
+            .arg(&file)
+            .output()
+            .expect("run luad");
+        assert_eq!(output.status.code(), Some(5), "{args:?}");
+        (
+            String::from_utf8(output.stdout).expect("UTF-8 output"),
+            String::from_utf8(output.stderr).expect("UTF-8 output"),
+        )
+    };
+
+    let (json, _) = run(&["origins", "-f", "json"]);
+    let document: serde_json::Value = serde_json::from_str(&json).expect("origins document");
+    assert_eq!(document["diagnostics"][0]["code"], "ANA-LIMIT-003");
+    assert_eq!(
+        document["data"]["prototypes"][1]["parameter_fields_incomplete"],
+        true
+    );
+    assert!(document["data"]["prototypes"][0]
+        .get("parameter_fields_incomplete")
+        .is_none());
+
+    let (jsonl, _) = run(&["origins", "-f", "jsonl"]);
+    let summary: serde_json::Value =
+        serde_json::from_str(jsonl.lines().last().expect("summary")).expect("summary record");
+    assert_eq!(summary["is_truncated"], true);
+    assert_eq!(summary["diagnostic_count"], 1);
+
+    let (export, _) = run(&["export", "--facts", "origin"]);
+    assert!(export.contains("ANA-LIMIT-003"));
+    let (_, warning) = run(&["origins"]);
+    assert!(
+        warning.contains("Parameter field accesses may be missing"),
+        "{warning}"
+    );
+}
+
+#[test]
+fn test_calls_past_the_argument_limit_keep_their_number_of_arguments() {
+    let source = format!(
+        "local x = 1; local y; {} {}",
+        "y = x; x = y; ".repeat(500),
+        "f(x); ".repeat(2_500)
+    );
+    let chunk = luad_oracle::compile_and_parse_lua51(&source, true).expect("chunk");
+    let analysis = luad_analysis::analyze_chunk_origins(&chunk);
+    let calls = &analysis.prototypes[0].calls;
+    assert_eq!(calls.len(), 2_500);
+    let mut limited = 0;
+    for call in calls {
+        let CallArgumentWindow::Fixed { arguments } = &call.argument_window else {
+            panic!("PC {} lost its argument count", call.pc);
+        };
+        assert_eq!(arguments.len(), 1);
+        limited += usize::from(matches!(
+            arguments[0].origin.kind,
+            OriginExpressionKind::Unknown {
+                reason: OriginUnknownReason::AnalysisLimit
+            }
+        ));
+    }
+    assert!(limited > 0 && limited < calls.len(), "{limited}");
+}
+
+#[test]
+fn test_a_loop_that_sends_a_buffer_in_pieces_settles() {
+    // Two locals are assigned from each other in the loop. Once both are widened the state
+    // stops changing, and the analysis must stop with it instead of running into its limit.
+    let source = "return function(p, c)\n\
+                    local done, stop = 0, p.size\n\
+                    send(done + 1, stop)\n\
+                    done = stop\n\
+                    while #c - done > p.size do\n\
+                      stop = done + p.size\n\
+                      send(c:sub(done + 1, stop))\n\
+                      done = stop\n\
+                    end\n\
+                    p.buffer = c:sub(done + 1)\n\
+                  end";
+    let chunk = luad_oracle::compile_and_parse_lua51(source, true).expect("chunk");
+    let analysis = luad_analysis::analyze_chunk_origins(&chunk);
+    let function = &analysis.prototypes[1];
+    assert!(!function.parameter_fields_incomplete);
+    assert_eq!(function.parameter_fields.len(), 6);
+    assert_eq!(function.calls.len(), 4);
+    let CallArgumentWindow::Fixed { arguments } = &function.calls[0].argument_window else {
+        panic!("the first call passes two arguments");
+    };
+    assert!(matches!(
+        arguments[1].origin.kind,
+        OriginExpressionKind::Field { .. }
+    ));
+    assert!(!serde_json::to_string(&function.calls)
+        .expect("serialize")
+        .contains("analysis-limit"));
+}
+
+#[test]
+fn test_a_long_row_of_loops_is_analyzed_to_the_end() {
+    let source = format!(
+        "return function(p) local n = 0; {} use(p.last, n) end",
+        "while f() do n = n + 1 end; ".repeat(600)
+    );
+    let chunk = luad_oracle::compile_and_parse_lua51(&source, true).expect("chunk");
+    let analysis = luad_analysis::analyze_chunk_origins(&chunk);
+    let function = &analysis.prototypes[1];
+    assert!(!function.parameter_fields_incomplete);
+    let CallArgumentWindow::Fixed { arguments } =
+        &function.calls.last().expect("calls").argument_window
+    else {
+        panic!("the last call passes two arguments");
+    };
+    assert!(matches!(
+        arguments[0].origin.kind,
+        OriginExpressionKind::Field { .. }
+    ));
+    assert!(matches!(
+        arguments[1].origin.kind,
+        OriginExpressionKind::Unknown {
+            reason: OriginUnknownReason::ControlFlowConflict
+        }
+    ));
+}
+
+/// Locals `v0` to `vN` that all start as `value` and pass it around in a loop.
+fn rotation(count: usize, value: &str) -> String {
+    let names: Vec<_> = (0..count).map(|index| format!("v{index}")).collect();
+    let mut next = names.clone();
+    next.rotate_left(1);
+    let (names, next) = (names.join(","), next.join(","));
+    let values = vec![value; count].join(",");
+    format!("local {names} = {values} while more do {names} = {next} end ")
+}
+
+#[test]
+fn a_value_passed_around_a_loop_is_still_known() {
+    for count in [2, 3, 4, 5, 20, 100] {
+        let source = format!(
+            "return function(p) {} sink(v0) return v0.x end",
+            rotation(count, "p")
+        );
+        let chunk = luad_oracle::compile_and_parse_lua51(&source, false).expect("compile");
+        let analysis = analyze_chunk_origins(&chunk);
+        let function = &analysis.prototypes[1];
+        assert_eq!(function.parameter_fields.len(), 1, "{count}");
+        let CallArgumentWindow::Fixed { arguments } = &function.calls[0].argument_window else {
+            panic!("a fixed argument");
+        };
+        assert!(
+            matches!(
+                arguments[0].origin.kind,
+                OriginExpressionKind::Parameter { index: 0, .. }
+            ),
+            "{count}: {:?}",
+            arguments[0].origin
+        );
+        // Every pass may have moved the value into `v0`, so each of the moves is evidence.
+        assert!(arguments[0].origin.evidence.len() >= count, "{count}");
+    }
+}
+
+#[test]
+fn a_table_changed_through_a_copy_passed_around_a_loop_is_not_known() {
+    for count in [2, 3, 4, 5, 20] {
+        let source = format!(
+            "local t = {{'old'}} {} v0[1] = 'new' sink(t)",
+            rotation(count, "t")
+        );
+        assert_eq!(kinds_at_sinks(&source), ["unknown"], "{count}");
+        // A call makes the table unknown too, so only a program without the write shows that
+        // the write did.
+        let unchanged = source.replace("v0[1] = 'new'", "");
+        assert_eq!(kinds_at_sinks(&unchanged), ["table"], "{count}");
+        // The same write through a table that holds one of the copies.
+        let source = format!(
+            "local t = {{'old'}} {} local box = {{v0}} box[1][1] = 'new' sink(t)",
+            rotation(count, "t")
+        );
+        let chunk = luad_oracle::compile_and_parse_lua51(&source, false).expect("compile");
+        let analysis = analyze_chunk_origins(&chunk);
+        assert_eq!(root_kind(fixed_origins(&analysis)[0]), "unknown", "{count}");
+    }
+    // Values that differ settle on nothing, and the table may be any of them.
+    let source = "local t = {'old'} local a, b, c = t, t, t
+        while more do a, b, c = b, c, a .. '' end
+        a[1] = 'new' sink(t)";
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    assert_eq!(root_kind(fixed_origins(&analysis)[0]), "unknown");
+}
+
+#[test]
+fn equal_values_from_separate_loops_keep_their_own_evidence() {
+    let source = "local a, b, c, d, e, f = 'x', 'x', 'x', 'x', 'x', 'x'
+        local g, h, i, j, k, l = 'x', 'x', 'x', 'x', 'x', 'x'
+        for n = 1, 10 do
+            a, b, c, d, e, f = b, c, d, e, f, a
+            g, h, i, j, k, l = h, i, j, k, l, g
+        end
+        sink(a, g)";
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    let pcs: Vec<std::collections::BTreeSet<_>> = fixed_origins(&analysis)
+        .into_iter()
+        .map(|origin| {
+            assert_eq!(root_kind(origin), "literal");
+            let ids = origin.evidence.iter().map(ToString::to_string);
+            ids.filter(|id| id.contains(":pc:")).collect()
+        })
+        .collect();
+    // Each has its six loads and the moves of its own loop, and nothing of the other.
+    assert_eq!(pcs.len(), 2);
+    assert!(pcs[0].is_disjoint(&pcs[1]), "{pcs:?}");
+    assert_eq!(pcs[0].len(), pcs[1].len());
+    assert!(pcs[0].len() > 12, "{pcs:?}");
+}
+
+#[test]
+fn a_change_to_a_table_leaves_what_was_computed_before() {
+    let source = "local t = {'old'} local n = #t local m = t
+        if more then m = 42 end
+        other[1] = 'new' sink(n, m, t)
+        helper() sink(n, m, t)";
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    let kinds: Vec<_> = fixed_origins(&analysis)
+        .into_iter()
+        .map(root_kind)
+        .collect();
+    let expected = ["unary", "alternatives", "unknown"];
+    assert_eq!(kinds, [expected, expected].concat());
+    // A set whose options all become unknown is one unknown value, not several.
+    let source = "local t = {'a'} if more then t = {'b', 'c'} end helper() sink(t)";
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    let origins = fixed_origins(&analysis);
+    assert_eq!(root_kind(origins[origins.len() - 1]), "unknown");
+}
+
+#[test]
+fn a_loop_back_to_the_first_instruction_brings_its_values() {
+    let source = "return function(p, q) while more do sink(p) sink(q) p = other end end";
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    let kinds: Vec<_> = fixed_origins(&analysis)
+        .into_iter()
+        .map(root_kind)
+        .collect();
+    // The first pass has the parameter `p`, the later ones have `other`.
+    assert_eq!(kinds, ["alternatives", "parameter"]);
+}
+
+/// What `sink(t)` receives after `before`, as the keys and values known of the table.
+fn table_at_sink(before: &str) -> (Vec<(String, &'static str)>, bool) {
+    let source = format!("{before} sink(t)");
+    let chunk = luad_oracle::compile_and_parse_lua51(&source, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    let last = analysis.prototypes[0].calls.last().expect("sink");
+    let CallArgumentWindow::Fixed { arguments } = &last.argument_window else {
+        panic!("a fixed argument");
+    };
+    match &arguments[0].origin.kind {
+        OriginExpressionKind::TableLiteral { fields, incomplete } => (
+            fields
+                .iter()
+                .map(|field| (format!("{:?}", field.key), root_kind(&field.value)))
+                .map(|(key, kind)| (key.split('"').nth(1).unwrap_or("?").to_string(), kind))
+                .collect(),
+            !incomplete,
+        ),
+        OriginExpressionKind::Table { entries } => {
+            (vec![("entries".to_string(), "known"); entries.len()], true)
+        }
+        _ => (Vec::new(), false),
+    }
+}
+
+#[test]
+fn a_table_that_something_else_can_change_is_not_described_as_it_was() {
+    for before in [
+        // Through a closure, another table, a global, or a callee that kept it.
+        "local t = {x = 1} local function set() t.x = 2 end set()",
+        "local t = {x = 1} local other = {t} change(other)",
+        "local t = {x = 1} local other = {inner = t} change(other)",
+        "local t = {x = 1} local other = {t} other[1].x = 2",
+        "local t = {x = 1} local other = {inner = t} other.inner.x = 2",
+        "local t = {'a'} local other = {t} other[1].x = 2",
+        "local t = {'a'} G = t G.x = 2",
+        "keep(function() return t end) local t = {x = 1} G = t t.x = 3 change()",
+        // Under a key that may be any of them.
+        "local t = {x = 1} t[key] = 2",
+    ] {
+        let (fields, complete) = table_at_sink(before);
+        assert!(fields.is_empty() && !complete, "{before}: {fields:?}");
+    }
+}
+
+#[test]
+fn a_field_that_holds_a_changed_table_is_unknown() {
+    for (before, kind) in [
+        ("local t = {x = {'a'}}", "table"),
+        ("local t = {x = {'a'}, y = {b = 1}}", "table"),
+        ("local t = {x = {'a'}} local u = {} u.y = 2", "table"),
+        ("local u = {'a'} local t = {x = u} u.y = 2", "unknown"),
+        ("local t = {x = {'a'}} t.x.y = 2", "unknown"),
+        ("local t = {x = {'a'}} print()", "unknown"),
+        ("local t = {} t.x = t", "unknown"),
+    ] {
+        let (fields, _) = table_at_sink(before);
+        assert_eq!(fields[0], ("x".to_string(), kind), "{before}");
+    }
+}
+
+#[test]
+fn a_table_that_nothing_else_can_change_keeps_its_fields() {
+    for before in [
+        "local t = {x = 1} print()",
+        "local t = {x = 1} self.x = 2",
+        "local t = {x = 1} local other = {x = 2} other.x = 3 change(other)",
+        "local u = G local t = {x = 1} u.x = 2",
+    ] {
+        let expected = (vec![("x".to_string(), "literal")], true);
+        assert_eq!(table_at_sink(before), expected, "{before}");
+    }
+    // Written after the last moment that something else could have run.
+    let (fields, complete) = table_at_sink("local t = {x = 1} G = t change() t.y = 2");
+    assert_eq!(fields, [("y".to_string(), "literal")]);
+    assert!(!complete);
+}
+
+#[test]
+fn a_table_in_a_captured_variable_may_change_in_any_call() {
+    // Each function is made before the table is put in the variable it captured.
+    for source in [
+        "local c local function f() c.x = 'new' end
+            c = {} c.x = 'old' f() sink(c)",
+        "local c local function f() c.x = 'new' end
+            local t = {} t.x = 'old' c = t f() sink(t)",
+        "local c local function f() return c end
+            local t = {} t.x = 'old' c = t local u = f() u.x = 'new' sink(t)",
+        "local c, d = 1, 2 local function f() c, d = d, c end
+            c = {x = 'old'} d = 3 f() sink(c)",
+    ] {
+        let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+        let analysis = analyze_chunk_origins(&chunk);
+        let CallArgumentWindow::Fixed { arguments } =
+            &analysis.prototypes[0].calls[1].argument_window
+        else {
+            panic!("fixed window: {source}");
+        };
+        assert_eq!(root_kind(&arguments[0].origin), "unknown", "{source}");
+    }
+    // A variable that the function does not capture is out of its reach.
+    let source = "local c = {} local function f() c.x = 'new' end
+        local t = {} t.x = 'kept' f() sink(t)";
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    let CallArgumentWindow::Fixed { arguments } = &analysis.prototypes[0].calls[1].argument_window
+    else {
+        panic!("fixed window");
+    };
+    assert_eq!(root_kind(&arguments[0].origin), "table-literal");
+}
+
+/// Kinds of the first argument of every call to `sink`.
+fn kinds_at_sinks(source: &str) -> Vec<&'static str> {
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let callees = luad_analysis::callees::analyze_chunk_callees(&chunk);
+    let sinks: std::collections::BTreeSet<_> = callees
+        .prototypes
+        .iter()
+        .flat_map(|prototype| &prototype.calls)
+        .filter(|call| format!("{:?}", call.resolution).contains("\"sink\""))
+        .map(|call| call.call_id.clone())
+        .collect();
+    let analysis = analyze_chunk_origins(&chunk);
+    let calls = analysis.prototypes.iter().flat_map(|p| &p.calls);
+    calls
+        .filter(|call| sinks.contains(&call.call_id))
+        .map(|call| match &call.argument_window {
+            CallArgumentWindow::Fixed { arguments } => root_kind(&arguments[0].origin),
+            CallArgumentWindow::Open { .. } => panic!("fixed window: {source}"),
+        })
+        .collect()
+}
+
+#[test]
+fn an_iterator_a_method_or_a_holder_may_change_a_table() {
+    for source in [
+        // The loop calls `iter`, with the table spread over registers or in just one.
+        "local t = {'old'} local function iter() t[1] = 'new' end
+            for _ in iter do end sink(t)",
+        "local t = {'old'} local a, b, c = t, t, t
+            for j = 1, 2 do a, b, c = b, c, a end
+            local function iter() a[1] = 'new' end
+            for _ in iter do end sink(a)",
+        "local t = {x = 'old', change = function(self) self.x = 'new' end}
+            t:change() sink(t)",
+        "local t = {x = 'old'} change({[t] = 1}) sink(t)",
+    ] {
+        assert_eq!(kinds_at_sinks(source), ["unknown"], "{source}");
+    }
+}
+
+#[test]
+fn a_change_to_a_table_leaves_other_fields_of_its_holder() {
+    let fields = |source: &str| {
+        let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+        let analysis = analyze_chunk_origins(&chunk);
+        let OriginExpressionKind::TableLiteral { fields, .. } =
+            &fixed_origins(&analysis).last().expect("an argument").kind
+        else {
+            panic!("table literal: {source}");
+        };
+        let kinds = fields.iter().map(|field| root_kind(&field.value));
+        kinds.collect::<Vec<_>>()
+    };
+    let replaced = "local t = {'old'} local u = {} u.x = t u.x = 42 t[1] = 'new' sink(u)";
+    assert_eq!(fields(replaced), ["literal"]);
+    let computed = "local t = {'old'} local n = #t local u = {n = n, t = t} t[1] = 'new' sink(u)";
+    assert_eq!(fields(computed), ["unary", "unknown"]);
+}
+
+#[test]
+fn many_ways_into_a_block_join_like_a_few() {
+    // The branches set the same value, two values, or more than a set of alternatives holds.
+    for (values, expected) in [(1, "literal"), (2, "alternatives"), (20, "unknown")] {
+        for count in [6, 7, 8, 9, 40, 2_000] {
+            let branches: String = (1..count)
+                .map(|index| format!("elseif a == {index} then r = {} ", index % values))
+                .collect();
+            let source = format!("local r if a == 0 then r = 0 {branches} else r = 0 end sink(r)");
+            let expected = if values == 20 && count <= 8 {
+                "alternatives"
+            } else {
+                expected
+            };
+            assert_eq!(kinds_at_sinks(&source), [expected], "{values} {count}");
+        }
+    }
+}
+
+#[test]
+fn a_full_table_still_takes_a_new_value_for_a_known_field() {
+    // One field more than luad describes, and then the first one again.
+    let fields: String = (0..65).map(|key| format!("t.k{key} = {key} ")).collect();
+    let source = format!("local t = {{}} {fields} t.k0 = p sink(t)");
+    let chunk = luad_oracle::compile_and_parse_lua51(&source, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    let OriginExpressionKind::TableLiteral { fields, incomplete } =
+        &fixed_origins(&analysis)[0].kind
+    else {
+        panic!("table literal");
+    };
+    assert!(incomplete);
+    assert_eq!(fields.len(), 64);
+    let globals = fields
+        .iter()
+        .filter(|field| root_kind(&field.value) == "global");
+    assert_eq!(globals.count(), 1);
+}
+
+#[test]
+fn a_long_run_of_calls_does_not_reach_a_limit() {
+    // Each call gets a value and a table from before the first call.
+    let calls = "f(p, t) ".repeat(6_000);
+    let source = format!("local f, p = ... local t = {{}} t.x = 'old' {calls}");
+    let chunk = luad_oracle::compile_and_parse_lua51(&source, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    let calls = &analysis.prototypes[0].calls;
+    assert_eq!(calls.len(), 6_000);
+    let kinds = |call: usize| match &calls[call].argument_window {
+        CallArgumentWindow::Fixed { arguments } => {
+            assert!(!format!("{arguments:?}").contains("Limit"), "{call}");
+            root_kind(&arguments[1].origin)
+        }
+        CallArgumentWindow::Open { .. } => panic!("fixed window"),
+    };
+    assert_eq!(kinds(0), "table-literal");
+    assert_eq!([kinds(1), kinds(5_999)], ["unknown", "unknown"]);
 }

@@ -364,8 +364,12 @@ pub fn render_disasm(
             };
             (name.to_string(), ops)
         } else {
-            let d_inst =
-                luad_dialect_lua54::disassemble_instruction_lua54(proto, inst.pc, inst.raw_word);
+            // This listing has no line column, so the line is not looked up.
+            let Some(d_inst) =
+                luad_dialect_lua54::disassemble_instruction_at_lua54(proto, inst.pc, 0)
+            else {
+                continue;
+            };
             let name = d_inst.mnemonic;
             let ops_str = d_inst
                 .operands
@@ -632,6 +636,16 @@ pub fn render_callees(
     Ok(())
 }
 
+/// The IDs separated by commas, ending in `...` when a limit left some out.
+fn evidence_list(evidence: &[luad_core::StableId], incomplete: bool) -> String {
+    evidence
+        .iter()
+        .map(ToString::to_string)
+        .chain(incomplete.then(|| "...".to_string()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Render one line per physical call with an exact relation or stop reason.
 pub fn render_callgraph(
     analysis: &luad_analysis::ChunkCallRelationAnalysis,
@@ -644,24 +658,19 @@ pub fn render_callgraph(
                     callee,
                     basis,
                     evidence,
+                    evidence_incomplete,
                 } => format!(
                     "proto:{callee} basis:{basis:?} [{}]",
-                    evidence
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    evidence_list(evidence, *evidence_incomplete)
                 ),
-                luad_analysis::CallRelationResolution::Unresolved { reason, evidence } => {
-                    format!(
-                        "unresolved:{reason:?} [{}]",
-                        evidence
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                }
+                luad_analysis::CallRelationResolution::Unresolved {
+                    reason,
+                    evidence,
+                    evidence_incomplete,
+                } => format!(
+                    "unresolved:{reason:?} [{}]",
+                    evidence_list(evidence, *evidence_incomplete)
+                ),
             };
             writeln!(
                 writer,
@@ -721,7 +730,11 @@ pub fn render_origins(
                         )?;
                     }
                 }
-                luad_analysis::CallArgumentWindow::Open { reason, arguments } => {
+                luad_analysis::CallArgumentWindow::Open {
+                    reason,
+                    arguments,
+                    argument_count,
+                } => {
                     // The determinable prefix prints first, in position order, and the open
                     // tail prints after it so the rendering cannot read as a complete
                     // argument list.
@@ -734,7 +747,14 @@ pub fn render_origins(
                             format_origin_expression(&argument.origin)
                         )?;
                     }
-                    writeln!(writer, "  arg[{}..] <- open:{reason:?}", arguments.len())?;
+                    match argument_count {
+                        Some(count) => {
+                            writeln!(writer, "  {count} arguments <- unknown:{reason:?}")?;
+                        }
+                        None => {
+                            writeln!(writer, "  arg[{}..] <- open:{reason:?}", arguments.len())?;
+                        }
+                    }
                 }
             }
         }
@@ -1123,15 +1143,20 @@ pub fn render_query(
 ) -> io::Result<()> {
     writeln!(writer, "{}", "=== Query Results ===".bold())?;
     writeln!(writer, "{:<18} {}", "Matches:".dimmed(), response.count)?;
-    if response.is_truncated {
+    if !response.limit_diagnostics.is_empty() {
+        writeln!(
+            writer,
+            "{:<18} an analysis limit may have left out matches",
+            "Incomplete:".yellow()
+        )?;
+    }
+    if let Some(cursor) = &response.next_cursor {
         writeln!(
             writer,
             "{:<18} yes (use --cursor to continue)",
             "Truncated:".yellow()
         )?;
-        if let Some(cursor) = &response.next_cursor {
-            writeln!(writer, "{:<18} {}", "Next Cursor:".dimmed(), cursor)?;
-        }
+        writeln!(writer, "{:<18} {}", "Next Cursor:".dimmed(), cursor)?;
     }
 
     if response.matches.is_empty() {

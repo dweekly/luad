@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use luad_core::diagnostic::Diagnostic;
 use luad_core::id::StableId;
 use luad_core::ir::{EffectTarget, SemanticInstruction};
 use luad_core::model::{Chunk, Constant, ConstantValue, Prototype};
@@ -75,8 +76,13 @@ pub struct QueryResponse {
     /// Continuation cursor if more results exist beyond the limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
-    /// Whether results were truncated by the limit ceiling.
+    /// Whether matches are missing: they are on a later page if there is a `next_cursor`, or
+    /// an analysis limit left out a fact that the filter asks for.
     pub is_truncated: bool,
+    /// The analysis limits that may have left out matches. Output carries them among the
+    /// document's diagnostics.
+    #[serde(skip)]
+    pub limit_diagnostics: Vec<Diagnostic>,
 }
 
 /// Query target fields.
@@ -924,6 +930,32 @@ fn expr_uses(expr: Option<&QueryExpr>, predicate: impl Fn(QueryField) -> bool + 
     }
 }
 
+/// Whether a fact that a limit left unknown can change the answer to a comparison on one of
+/// `fields`. It cannot if the comparison asks for the very value that such a fact has.
+fn limit_can_hide_matches(expr: &QueryExpr, fields: &[QueryField]) -> bool {
+    match expr {
+        QueryExpr::Comparison { field, op, value } => {
+            let asks_for_unknown = *op == QueryOp::Equals
+                && matches!(
+                    value.as_str(),
+                    "unresolved" | "unknown" | "path-limit" | "analysis-limit"
+                )
+                && matches!(
+                    field,
+                    QueryField::CalleeStatus
+                        | QueryField::CalleeReason
+                        | QueryField::CallReason
+                        | QueryField::OriginKind
+                );
+            fields.contains(field) && !asks_for_unknown
+        }
+        QueryExpr::And(left, right) | QueryExpr::Or(left, right) => {
+            limit_can_hide_matches(left, fields) || limit_can_hide_matches(right, fields)
+        }
+        QueryExpr::MnemonicDirect(_) => false,
+    }
+}
+
 /// Execute a structured query over a chunk with limit and cursor pagination.
 pub fn execute_query(
     chunk: &Chunk,
@@ -1022,6 +1054,35 @@ pub fn execute_query_with_total(
         }
     }
 
+    let limited = |fields: &[QueryField]| {
+        parsed_ast
+            .as_ref()
+            .is_some_and(|ast| limit_can_hide_matches(ast, fields))
+    };
+    let missing_targets = call_relation_analysis
+        .as_ref()
+        .filter(|_| limited(&[QueryField::CallReason, QueryField::CallTarget]))
+        .and_then(|analysis| analysis.limit_diagnostic())
+        .or_else(|| {
+            callee_analysis
+                .as_ref()
+                .filter(|_| {
+                    limited(&[
+                        QueryField::CalleeStatus,
+                        QueryField::CalleePath,
+                        QueryField::CalleeLookupKind,
+                        QueryField::CalleeLookupKey,
+                        QueryField::CalleeReason,
+                    ])
+                })
+                .and_then(|analysis| analysis.limit_diagnostic())
+        });
+    let missing_origins = origin_analysis
+        .as_ref()
+        .filter(|_| limited(&[QueryField::OriginKind]))
+        .and_then(|analysis| analysis.argument_limit_diagnostic());
+    let limit_diagnostics: Vec<_> = missing_targets.into_iter().chain(missing_origins).collect();
+
     let ctx = QueryContext {
         dialect: &chunk.dialect,
         callees,
@@ -1084,8 +1145,7 @@ pub fn execute_query_with_total(
 
     let returned_count = page_items.len();
     let next_index = start_index + returned_count;
-    let is_truncated = next_index < total_matches;
-    let next_cursor = if is_truncated {
+    let next_cursor = if next_index < total_matches {
         let next_sig = compute_cursor_context_checksum(chunk, where_expr, next_index);
         Some(format!("cur_{next_sig}_{next_index}"))
     } else {
@@ -1096,8 +1156,9 @@ pub fn execute_query_with_total(
         QueryResponse {
             matches: page_items,
             count: returned_count,
+            is_truncated: next_cursor.is_some() || !limit_diagnostics.is_empty(),
             next_cursor,
-            is_truncated,
+            limit_diagnostics,
         },
         total_matches,
     ))
@@ -1417,10 +1478,16 @@ fn eval_instruction_expr(
                 }
                 QueryField::OriginKind => {
                     if let Some(of) = origin {
-                        if let CallArgumentWindow::Fixed { arguments } = &of.argument_window {
-                            let has = arguments
-                                .iter()
-                                .any(|arg| origin_kind_str(&arg.origin.kind) == value.as_str());
+                        if let Some(count) = of.argument_window.argument_count() {
+                            // Arguments that a limit left unlisted are unknown ones.
+                            let has = match &of.argument_window {
+                                CallArgumentWindow::Fixed { arguments } => arguments
+                                    .iter()
+                                    .any(|arg| origin_kind_str(&arg.origin.kind) == value.as_str()),
+                                CallArgumentWindow::Open { .. } => {
+                                    count > 0 && value.as_str() == "unknown"
+                                }
+                            };
                             match op {
                                 QueryOp::Equals => has,
                                 QueryOp::NotEquals => !has,
@@ -1435,9 +1502,9 @@ fn eval_instruction_expr(
                 }
                 QueryField::OriginArgumentIndex => {
                     if let Some(of) = origin {
-                        if let CallArgumentWindow::Fixed { arguments } = &of.argument_window {
+                        if let Some(count) = of.argument_window.argument_count() {
                             if let Ok(idx) = value.as_str().parse::<usize>() {
-                                let has = arguments.iter().any(|arg| arg.argument_index == idx);
+                                let has = idx < count;
                                 match op {
                                     QueryOp::Equals => has,
                                     QueryOp::NotEquals => !has,

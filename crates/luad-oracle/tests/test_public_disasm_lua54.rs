@@ -818,3 +818,32 @@ fn only_matching_pairs_point_at_each_other() {
         assert_eq!(links, expected, "{names:?}");
     }
 }
+
+#[test]
+fn test_comments_cut_long_upvalue_names_that_operands_keep_whole() {
+    let (_, chunk, _) = load_fixture("tests/fixtures/precompiled/lua54/hello.luac");
+    for (length, comment) in [
+        (64, "x".repeat(64)),
+        (65, format!("\"{}...\" (65 bytes)", "x".repeat(64))),
+    ] {
+        let name = "x".repeat(length);
+        let mut proto = chunk.main_proto.clone();
+        let upvalue = proto.upvalues[0].name.as_mut().expect("_ENV");
+        upvalue.raw_bytes = name.as_bytes().into();
+        upvalue.display = name.as_str().into();
+        let disassembly = disassemble_proto_lua54(&proto);
+        let global = disassembly
+            .instructions
+            .iter()
+            .find(|instruction| instruction.mnemonic == "GETTABUP")
+            .expect("a global read");
+        assert_eq!(
+            global.comment.as_deref(),
+            Some(format!("{comment} \"print\"").as_str())
+        );
+        assert!(global.operands.iter().any(|operand| matches!(
+            &operand.resolved,
+            Some(ResolvedFact::Upvalue { name: Some(whole), .. }) if **whole == *name
+        )));
+    }
+}

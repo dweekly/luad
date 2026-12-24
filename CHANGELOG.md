@@ -34,6 +34,51 @@ is promoted to a supported tier and no interface carries a compatibility promise
   opcodes form a pair. It linked `LOADKX` or a metamethod instruction to any neighbor.
 - `disasm -f json` no longer labels the upvalue number of Lua 5.4 `GETUPVAL`, `SETUPVAL`,
   `GETTABUP` and `SETTABUP` as a register.
+- The commands that follow values through Lua 5.1 code (`callees`, `callgraph`, `origins`,
+  `xrefs`, `callers`, `query` and `export`) are faster. `export` takes 0.03 s on LuCI's
+  `util.lua`, where 0.6.0 took 0.2 s, and 0.1 s on a 166 KB file that took 3.4 s. The gain
+  grows with the number of functions: on a file of 4,000 small ones, `export` went from 24 s
+  to 0.3 s. `origins` on 250 loops in a row went from 17 s to 0.2 s, and on
+  12,800 `elseif` branches from 25 s to 0.3 s. Long runs of calls no longer make it slow either:
+  4,000 in a row took 69 s and now take 0.3 s.
+- The same commands need far less memory on small hostile files. On a 400 KB file of 100,000
+  tiny blocks, `origins` went from 2.6 GB to about 150 MB. On a 96 KB file that stores and
+  calls one global name 8,000 times, `export` went from 2 GB to about 60 MB.
+- They now stop at new limits instead of using ever more memory. Past a limit, a value that
+  luad could not follow is reported as `analysis-limit`. When a limit may have left something
+  out of a list, the command says so and exits 5: `ANA-LIMIT-003` for parameter fields,
+  `ANA-LIMIT-004` for calls with a known target, and `ANA-LIMIT-005` for `query` on
+  `origin.kind`. No limit was reached by the ordinary files we tried.
+- `origins` treats values that change inside a loop differently: it gives up on one register at
+  a time, and never because a loop passes one value around several variables.
+- luad no longer reports the old value of a local variable that an inner function may have
+  changed. After `local cmd = "ls"; local function set() cmd = x end; set()`, 0.6.0 said that
+  `os.execute(cmd)` runs `"ls"`. Any call made once such a function exists now makes the
+  variable `mutable-capture`, until it is assigned again. Targets of calls and links between
+  files had the same fault.
+- `origins` no longer shows what a table held before something else may have changed it: a call
+  that can reach it through a closure or another table, a write through a value loaded from
+  elsewhere, or a write under an unknown key. What was computed from the table earlier, such as
+  its length, stays described.
+- When a function starts with a loop, `origins` now covers the values that later passes bring,
+  not only those of the first.
+  A field that only the first pass reads from a parameter, because the loop then replaces the
+  variable, is no longer listed as a parameter field. That was already so for later loops.
+- Together, these changes to `origins` affect 731 of 87,320 arguments in 655 ordinary files. Of
+  these, 146 were unknown and now have at least part of a description, and 144 had one and are
+  now unknown, most of them because an inner function may have changed the value. The other 441
+  differ in detail, reason or evidence.
+- A chain of more than 24 field names, such as `p.a.b.c`, now gives `ANA-LIMIT-003` in `origins`
+  and `export` when it starts at a parameter. The rest of the chain was left out silently.
+- `require` of a name longer than 1,024 bytes, counted with its escapes, no longer gives its
+  module a name; functions called from it are reported as `path-limit`.
+- `export --link-convention` no longer writes ever longer evidence when many calls link to a name
+  that is defined many times. Past 500,000 copied IDs for one calling file, a link keeps its
+  status and target, cites only the calling site and has `evidence_incomplete: true`.
+- `disasm` on Lua 5.4 files with line numbers is faster: 0.9 s on a 3.8 MB file, where 0.6.0
+  took 4.6 s.
+- Comments in Lua 5.4 `disasm` cut upvalue names over 64 bytes and give the length, as they
+  do for strings. JSON operands keep the whole name.
 - `query --where 'effect.read.register == 4'` and its `write` counterpart now find
   instructions that use the register as part of a range, such as a call's arguments. They
   were left out without a word, and `!=` listed them by mistake.

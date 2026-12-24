@@ -1,6 +1,7 @@
 //! Lossless AST model representing parsed Lua chunks, headers, prototypes, constants,
 //! code, upvalues, and debug metadata.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use schemars::JsonSchema;
@@ -290,6 +291,50 @@ impl Prototype {
         }
 
         0
+    }
+
+    /// [`Self::get_line_for_pc`] for every instruction, in one pass over the line tables.
+    #[must_use]
+    pub fn line_numbers(&self) -> Vec<usize> {
+        let count = self.instructions.len();
+        if self.line_info.is_empty() || self.abs_line_info.len() == count {
+            return (0..count).map(|pc| self.get_line_for_pc(pc)).collect();
+        }
+        let mut absolute = HashMap::with_capacity(self.abs_line_info.len());
+        for entry in &self.abs_line_info {
+            absolute.entry(entry.pc).or_insert(entry.line);
+        }
+
+        // `sums[pc]` adds up the deltas before `pc`. `marker` is the last PC so far whose line
+        // the table states outright, which restarts the count from there.
+        let mut sums = Vec::with_capacity(self.line_info.len() + 1);
+        sums.push(0isize);
+        let mut marker: Option<(usize, isize)> = None;
+        let mut bases = self.abs_line_info.iter().peekable();
+        let (mut base_pc, mut base_line) = (0, self.line_defined as isize);
+        let mut lines = Vec::with_capacity(count);
+        for pc in 0..count {
+            if let Some(&delta) = self.line_info.get(pc) {
+                let delta = delta as i8;
+                let mut sum = sums[pc];
+                if delta != -128 {
+                    sum += delta as isize;
+                } else if let Some(&line) = absolute.get(&pc) {
+                    marker = Some((pc, line as isize));
+                }
+                sums.push(sum);
+            }
+            while let Some(entry) = bases.next_if(|entry| entry.pc <= pc) {
+                (base_pc, base_line) = (entry.pc, entry.line as isize);
+            }
+            let end = sums.len() - 1;
+            let line = match marker {
+                Some((at, line)) if at >= base_pc => line + sums[end] - sums[at],
+                _ => base_line + sums[end] - sums[base_pc.min(end)],
+            };
+            lines.push(line.max(0) as usize);
+        }
+        lines
     }
 }
 
