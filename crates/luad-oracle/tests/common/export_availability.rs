@@ -225,12 +225,17 @@ fn parsed_diagnostics(luad: &str, path: &Path) -> Vec<Value> {
         luad,
         &["inspect", path.to_str().unwrap(), "--format", "json"],
     );
-    assert!(output.status.success());
     let document: Value = serde_json::from_slice(&output.stdout).unwrap();
-    document["diagnostics"]
+    let diagnostics = document["diagnostics"]
         .as_array()
         .cloned()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    assert_eq!(
+        output.status.success(),
+        diagnostics.iter().all(|d| d["severity"] != "error"),
+        "inspect succeeds exactly when it reports no error"
+    );
+    diagnostics
 }
 
 fn assert_diagnostic_retention(luad: &str, directory: &Path) {
