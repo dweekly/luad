@@ -528,10 +528,11 @@ counts as covering every register from its start, and `!=` leaves the instructio
 of them.
 
 Capture xrefs support both parent register/upvalue to child upvalue and child upvalue
-back to its binding evidence. Each Lua 5.1 closure site emits its own closure-owner and
-descriptor-instruction `binds` edges. The descriptor's `reads` edge identifies the
-site-specific parent register or upvalue, including when one child prototype is
-instantiated more than once. A convenience `upvalues` rendering can be added, but it
+back to its binding evidence. A `local` ID there is the variable's position in the debug
+data, as everywhere else. A stripped function has no variables, so there the number is the
+register's. Each Lua 5.1 closure site emits its own closure-owner and descriptor-instruction
+`binds` edges. The descriptor's `reads` edge identifies the site-specific parent local or
+upvalue, including when one child prototype is instantiated more than once. A convenience `upvalues` rendering can be added, but it
 must be a view of the same capture facts rather than a second analysis implementation.
 
 ### `convert`

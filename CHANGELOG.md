@@ -35,6 +35,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - `query --where 'effect.read.register == 4'` and its `write` counterpart now find
   instructions that use the register as part of a range, such as a call's arguments. They
   were left out without a word, and `!=` listed them by mistake.
+- `xrefs` links a closure to the local variable that it captures. It used the variable's register
+  as its position in the debug data, which is wrong once a register has been reused: in
+  `do local a = 1 end local b = 2 return function() return b end`, it named `a`.
 
 ## 0.6.0 — 2026-12-24
 
