@@ -516,6 +516,10 @@ Closed members are discoverable from the corresponding schema. An operand that c
 be applied to its field is a usage error; it never degrades to an empty or unfiltered
 answer. Results use structural prototype order, then physical PC or constant order.
 
+A register field matches every register in a range, such as a call's arguments. When the
+range runs up to the stack top, as in `f(a, g())`, the file doesn't say where it ends, so
+the field matches every register from its start.
+
 Capture xrefs support both parent register/upvalue to child upvalue and child upvalue
 back to its binding evidence. Each Lua 5.1 closure site emits its own closure-owner and
 descriptor-instruction `binds` edges. The descriptor's `reads` edge identifies the
