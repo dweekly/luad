@@ -373,3 +373,31 @@ fn test_unknown_subcommand_names_the_command_for_each_question() {
     assert!(help_text.contains("Which command answers which question"));
     assert!(help_text.contains("has no decompiler"));
 }
+
+#[test]
+fn an_unknown_file_is_named_for_what_it_looks_like() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("input");
+    // A character of three bytes crosses the 256th byte, where the check stops reading.
+    let long_text = format!("local s = '{}'", "\u{6587}".repeat(100));
+    for (bytes, expected) in [
+        (&b""[..], "the file is empty"),
+        (b"\x1bLJ\x02\x00", "LuaJIT"),
+        (b"print('hi')\n", "plain text"),
+        (b"-- caf\xe9 in Latin-1\n", "plain text"),
+        (long_text.as_bytes(), "plain text"),
+        (b"\x7fELF\x01\x01\x01\x00\x00", "header did not match"),
+        (b"\x1bXYZ", "header did not match"),
+        (b"abc\xe6\x96", "header did not match"),
+    ] {
+        std::fs::write(&file, bytes).unwrap();
+        let output = std::process::Command::new(luad_oracle::luad_binary_path())
+            .arg("inspect")
+            .arg(&file)
+            .output()
+            .unwrap();
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(4), "{message}");
+        assert!(message.contains(expected), "{bytes:?}: {message}");
+    }
+}

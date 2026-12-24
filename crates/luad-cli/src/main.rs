@@ -11,17 +11,29 @@ use colored::Colorize;
 use schemars::schema_for;
 use sha2::{Digest, Sha256};
 
+/// The standard `eprintln!` panics when nothing reads stderr, as after `2>&1 | head`, and
+/// takes the command's work and exit code with it. Every message here is commentary, so a
+/// message that can't be written is dropped. Defined before the modules so they use it too.
+macro_rules! eprintln {
+    ($($message:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr(), $($message)*);
+    }};
+}
+
 mod args;
 mod callers;
 mod calls;
+mod convert;
 mod exit_codes;
+mod folder;
 mod listing;
 mod render;
 
 use args::{
     CalleesArgs, CallgraphArgs, CapabilitiesArgs, CfgArgs, Cli, Commands, CompletionsArgs,
-    DiagnosticsArgs, DiffArgs, DisasmArgs, ExplainArgs, ExportArgs, InspectArgs, OriginsArgs,
-    OutputFormat, QueryArgs, SchemaArgs, ValidateArgs, XrefsArgs,
+    ConvertArgs, DiagnosticsArgs, DiffArgs, DisasmArgs, ExplainArgs, ExportArgs, InspectArgs,
+    OriginsArgs, OutputFormat, QueryArgs, SchemaArgs, ValidateArgs, XrefsArgs,
 };
 use exit_codes::ExitCode;
 use listing::{ProtoListing, TreeListing};
@@ -239,6 +251,7 @@ fn is_resource_limit_code(code: &str) -> bool {
             | "CORE-LIMIT-002"
             | "CORE-LIMIT-003"
             | "CORE-LIMIT-004"
+            | "CORE-LIMIT-005"
             | "CORE-OVERFLOW-001"
             | "CORE-DEPTH-001"
             | "CORE-COUNT-001"
@@ -246,6 +259,7 @@ fn is_resource_limit_code(code: &str) -> bool {
             | "ANA-LIMIT-002"
             | "ANA-LIMIT-003"
             | "ANA-LIMIT-004"
+            | "ANA-LIMIT-005"
             | "L51-CODE-001"
             | "L51-CONST-001"
             | "L51-PROTO-001"
@@ -368,11 +382,29 @@ fn script_line_length(bytes: &[u8]) -> usize {
     }
 }
 
-/// Whether unreadable input looks like Lua source text rather than a compiled chunk.
-fn looks_like_lua_source(bytes: &[u8]) -> bool {
+/// Whether unreadable input looks like text, such as Lua source, rather than a compiled chunk.
+fn looks_like_text(bytes: &[u8]) -> bool {
     let bytes = &bytes[script_line_length(bytes)..];
-    !bytes.starts_with(b"\x1bLua")
-        && (bytes.starts_with(b"--") || bytes.iter().take(256).all(u8::is_ascii))
+    let start = &bytes[..bytes.len().min(256)];
+    let is_text = match std::str::from_utf8(start) {
+        Ok(_) => !start.is_empty(),
+        // The cut at 256 bytes may split a character, which leaves the error without a length.
+        Err(error) => error.error_len().is_none() && start.len() < bytes.len(),
+    };
+    !start.starts_with(b"\x1b") && (start.starts_with(b"--") || is_text && !start.contains(&0))
+}
+
+/// What a file with no known Lua header most likely is, to follow an error about its format.
+fn unknown_format_hint(bytes: &[u8]) -> &'static str {
+    if bytes.is_empty() {
+        ": the file is empty"
+    } else if bytes.starts_with(b"\x1bLJ") {
+        ": this is LuaJIT bytecode, which luad doesn't read"
+    } else if looks_like_text(bytes) {
+        ": this looks like plain text, such as Lua source, not compiled Lua"
+    } else {
+        " (header did not match known dialects)"
+    }
 }
 
 /// Exit code for a decoded chunk that did not pass validation, or `None` if it did.
@@ -567,8 +599,9 @@ fn parse_chunk_detailed(
     } else {
         if report_errors {
             eprintln!(
-                "{}: Unknown or unsupported bytecode format (header did not match known dialects)",
-                "error".red().bold()
+                "{}: Unknown or unsupported bytecode format{}",
+                "error".red().bold(),
+                unknown_format_hint(bytes)
             );
         }
         return Err((ExitCode::UnsupportedFormat, None));
@@ -604,7 +637,10 @@ fn parse_chunk_detailed(
                 }
             }
             if let Some(interp) = &mut chunk.interpretation {
-                interp.selection_mode = selection_mode;
+                // Naming the dialect doesn't settle a layout that the decoder had to infer.
+                if interp.selection_mode != SelectionMode::Inferred {
+                    interp.selection_mode = selection_mode;
+                }
                 if script_line > 0 {
                     interp.detection_evidence.push_str(&format!(
                         "; skipped a {script_line}-byte leading script line"
@@ -707,6 +743,7 @@ fn main() {
         Commands::Diagnostics(args) => handle_diagnostics(args, &mut writer),
         Commands::Schema(args) => handle_schema(args, &mut writer),
         Commands::Completions(args) => handle_completions(args, &mut writer),
+        Commands::Convert(args) => handle_convert(&args, &mut writer),
         Commands::Cfg(args) => handle_cfg(args, &mut writer),
         Commands::Callees(args) => handle_callees(args, &mut writer),
         Commands::Callgraph(args) => handle_callgraph(args, &mut writer),
@@ -722,10 +759,11 @@ fn main() {
 
     match result {
         Ok(code) => {
-            if let Err(err) = writer.flush() {
-                handle_write_error(&err);
+            match writer.flush() {
+                // A reader that stopped early doesn't hide that something failed.
+                Err(err) if err.kind() != io::ErrorKind::BrokenPipe => handle_write_error(&err),
+                _ => code.exit(),
             }
-            code.exit();
         }
         Err(err) => {
             handle_write_error(&err);
@@ -808,6 +846,22 @@ fn report_unavailable_disassembly(chunk: &Chunk) -> ExitCode {
     ExitCode::UnsupportedFormat
 }
 
+/// Refuse a command that would hold the effects of every instruction of a function, when
+/// repeated closures make that take gigabytes.
+fn refuse_repeated_captures(chunk: &Chunk, command: &str) -> Option<ExitCode> {
+    let diagnostic = chunk
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "CORE-LIMIT-005")?;
+    eprintln!(
+        "{}[{}]: {}; {command} is unavailable",
+        "error".red(),
+        diagnostic.code,
+        diagnostic.message
+    );
+    Some(ExitCode::LimitExceeded)
+}
+
 fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<ExitCode> {
     let bytes = match read_input_bytes(&args.file) {
         Ok(b) => b,
@@ -819,6 +873,12 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
             Ok(c) => c,
             Err(code) => return Ok(code),
         };
+
+    if args.effects {
+        if let Some(code) = refuse_repeated_captures(&chunk, "disasm --effects") {
+            return Ok(code);
+        }
+    }
 
     let target_proto = if let Some(path_str) = &args.proto {
         let path: StableId = match path_str.parse() {
@@ -1300,6 +1360,9 @@ fn handle_explain(args: ExplainArgs, writer: &mut impl io::Write) -> io::Result<
         }
     };
 
+    if let Some(code) = refuse_repeated_captures(&chunk, "explain") {
+        return Ok(code);
+    }
     if !has_structured_disassembly(&chunk.dialect) {
         return Ok(report_unavailable_disassembly(&chunk));
     }
@@ -1360,10 +1423,13 @@ fn handle_analysis_validation_failure(
     prefix: &str,
     diags: &[luad_core::diagnostic::Diagnostic],
 ) -> ExitCode {
-    eprintln!(
-        "{}: Analysis refused: {prefix} failed validation checks",
-        "error".red()
-    );
+    // Analysis reports an unsupported Lua version only for a file that validates.
+    let reason = if diags.iter().any(|d| d.code == "ANA-PRECOND-001") {
+        "uses a Lua version that this command doesn't support"
+    } else {
+        "failed validation checks"
+    };
+    eprintln!("{}: Analysis refused: {prefix} {reason}", "error".red());
     let mut is_unsupported_format = false;
     let mut is_limit_exceeded = false;
     for d in diags {
@@ -1723,8 +1789,8 @@ fn handle_origins(args: OriginsArgs, writer: &mut impl io::Write) -> io::Result<
 }
 
 /// Says on stderr that a limit left facts out of the output, which repeats it as a diagnostic.
-fn warn_missing_facts(file: &str, limit: Option<&Diagnostic>) {
-    if let Some(diagnostic) = limit {
+fn warn_missing_facts<'a>(file: &str, limits: impl IntoIterator<Item = &'a Diagnostic>) {
+    for diagnostic in limits {
         eprintln!(
             "{}: {file}: {}",
             "warning".yellow().bold(),
@@ -1941,10 +2007,10 @@ fn handle_query(args: QueryArgs, writer: &mut impl io::Write) -> io::Result<Exit
                 }
             };
 
-            let limit = response.limit_diagnostic.clone();
-            warn_missing_facts(file, limit.as_ref());
+            let limits = &response.limit_diagnostics;
+            warn_missing_facts(file, limits);
             let mut diagnostics = chunk.diagnostics.clone();
-            diagnostics.extend(limit.clone());
+            diagnostics.extend(limits.iter().cloned());
 
             match format {
                 OutputFormat::Text => render::render_query(&response, writer)?,
@@ -1976,7 +2042,7 @@ fn handle_query(args: QueryArgs, writer: &mut impl io::Write) -> io::Result<Exit
                         record_type: "summary".to_string(),
                         total_records: response.matches.len(),
                         diagnostic_count: diagnostics.len(),
-                        is_truncated: response.is_truncated || limit.is_some(),
+                        is_truncated: response.is_truncated,
                     };
                     render::print_json_line(&summary, writer)?;
                 }
@@ -1986,7 +2052,7 @@ fn handle_query(args: QueryArgs, writer: &mut impl io::Write) -> io::Result<Exit
                 }
             }
 
-            Ok(limit_exit(limit.as_ref()))
+            Ok(limit_exit(limits.first()))
         }
         (false, true) => {
             let input_list = args.input_list.clone().unwrap();
@@ -2131,9 +2197,9 @@ fn handle_batch_query(
                     interpretation: None,
                 };
                 render::print_json_line(&start_rec, writer)?;
-                let is_source = looks_like_lua_source(&bytes);
+                let is_source = looks_like_text(&bytes);
                 let (diag, msg) = if is_source {
-                    let msg = format!("Plain Lua source text is unsupported for bytecode query; compile with luac first: '{path_str}'");
+                    let msg = format!("'{path_str}' looks like plain text, such as Lua source, not compiled Lua; compile Lua source with luac first");
                     let diag = Diagnostic::error(
                         "PARSE-SOURCE-001",
                         DiagnosticCategory::Parse,
@@ -2175,7 +2241,9 @@ fn handle_batch_query(
                     (diag, msg)
                 };
                 let stderr_reason = match diag.code.as_str() {
-                    "PARSE-SOURCE-001" => "plain Lua source text is unsupported",
+                    "PARSE-SOURCE-001" => {
+                        "looks like plain text, such as Lua source, not compiled Lua"
+                    }
                     "PARSE-UNKNOWN-001" => "unknown or unsupported bytecode format",
                     _ => "failed to parse Lua bytecode chunk",
                 };
@@ -2312,8 +2380,8 @@ fn handle_batch_query(
             render::print_json_line(&rec, writer)?;
         }
 
-        any_limit_exceeded |= response.limit_diagnostic.is_some();
-        for diag in chunk.diagnostics.iter().chain(&response.limit_diagnostic) {
+        any_limit_exceeded |= !response.limit_diagnostics.is_empty();
+        for diag in chunk.diagnostics.iter().chain(&response.limit_diagnostics) {
             let rec = JsonlDataRecord {
                 record_type: "diagnostic".to_string(),
                 context: context.clone(),
@@ -2331,9 +2399,8 @@ fn handle_batch_query(
             status: "succeeded".to_string(),
             error: None,
             instruction_count: 0,
-            diagnostic_count: chunk.diagnostics.len()
-                + usize::from(response.limit_diagnostic.is_some()),
-            is_truncated: response.is_truncated || response.limit_diagnostic.is_some(),
+            diagnostic_count: chunk.diagnostics.len() + response.limit_diagnostics.len(),
+            is_truncated: response.is_truncated,
             emitted_fact_count: response.matches.len(),
             available_fact_count,
         };
@@ -2363,6 +2430,65 @@ fn handle_batch_query(
     } else {
         Ok(ExitCode::Success)
     }
+}
+
+/// Creates `path` and writes `bytes` to it. Anything already at `path` is an error and stays
+/// as it is. If writing fails, the unfinished file is removed.
+fn write_new_file(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(bytes).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
+}
+
+fn handle_convert(args: &ConvertArgs, writer: &mut impl io::Write) -> io::Result<ExitCode> {
+    if !matches!(args.size_t, 4 | 8) {
+        eprintln!("{}: --size-t must be 4 or 8", "error".red());
+        return Ok(ExitCode::UsageError);
+    }
+    if std::path::Path::new(&args.file).is_dir() {
+        return convert::convert_folder(args, writer);
+    }
+    let bytes = match read_input_bytes(&args.file) {
+        Ok(bytes) => bytes,
+        Err(code) => return Ok(code),
+    };
+    let (chunk, ..) = match parse_chunk(&args.file, &bytes, false, args.dialect.as_deref()) {
+        Ok(parsed) => parsed,
+        Err(code) => return Ok(code),
+    };
+    if let Err(diagnostics) = validate_for_analysis(&chunk) {
+        return Ok(handle_analysis_validation_failure("chunk", &diagnostics));
+    }
+    let dialect = chunk.dialect.clone();
+    let has_trailing_bytes = chunk.trailing_bytes.is_some();
+    let copy = match luad_dialect_lua51::write_stock_chunk_lua51(chunk, args.size_t) {
+        Ok(copy) => copy,
+        Err(error) => {
+            eprintln!("{}: {error}", "error".red());
+            return Ok(ExitCode::UnsupportedFormat);
+        }
+    };
+    if let Err(error) = write_new_file(std::path::Path::new(&args.output), &copy) {
+        eprintln!(
+            "{}: could not write '{}': {error}",
+            "error".red(),
+            args.output
+        );
+        return Ok(ExitCode::IoError);
+    }
+    writeln!(
+        writer,
+        "Wrote {} ({} to lua5.1, {}-byte size_t). Instructions, constants and debug data match the original.",
+        args.output, dialect, args.size_t
+    )?;
+    if has_trailing_bytes {
+        writeln!(writer, "Left out the bytes after the end of the chunk.")?;
+    }
+    Ok(ExitCode::Success)
 }
 
 fn handle_diff(args: DiffArgs, writer: &mut impl io::Write) -> io::Result<ExitCode> {
@@ -2937,6 +3063,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
     let mut failed_count = 0;
     let mut other_numbering: Option<(usize, String)> = None;
     let mut inferred: BTreeMap<String, usize> = BTreeMap::new();
+    let mut inferred_opentx = 0usize;
     let (mut lnum32_fit, mut lnum32_unfit, mut lnum32_undecided) = (0_usize, 0_usize, 0_usize);
     let mut total_instructions = 0;
 
@@ -3013,9 +3140,9 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     interpretation: None,
                 };
                 render::print_json_line(&start_rec, writer)?;
-                let is_source = looks_like_lua_source(&bytes);
+                let is_source = looks_like_text(&bytes);
                 let (diag, msg) = if is_source {
-                    let msg = format!("Plain Lua source text is unsupported for bytecode export; compile with luac first: '{path_str}'");
+                    let msg = format!("'{path_str}' looks like plain text, such as Lua source, not compiled Lua; compile Lua source with luac first");
                     let diag = Diagnostic::error(
                         "PARSE-SOURCE-001",
                         DiagnosticCategory::Parse,
@@ -3057,7 +3184,9 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     (diag, msg)
                 };
                 let stderr_reason = match diag.code.as_str() {
-                    "PARSE-SOURCE-001" => "plain Lua source text is unsupported",
+                    "PARSE-SOURCE-001" => {
+                        "looks like plain text, such as Lua source, not compiled Lua"
+                    }
                     "PARSE-UNKNOWN-001" => "unknown or unsupported bytecode format",
                     _ => "failed to parse Lua bytecode chunk",
                 };
@@ -3105,7 +3234,11 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
         )?;
 
         if interp.selection_mode == SelectionMode::Inferred {
-            *inferred.entry(chunk.dialect.clone()).or_default() += 1;
+            if chunk.dialect == "lua5.2" {
+                inferred_opentx += 1;
+            } else {
+                *inferred.entry(chunk.dialect.clone()).or_default() += 1;
+            }
         }
         // Under --dialect, a failure says nothing about the numberings that weren't tried.
         if args.dialect.is_none() && chunk.dialect.starts_with("lua5.1-lnum32") {
@@ -3430,12 +3563,14 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
         let limit = origin_analysis
             .as_ref()
             .and_then(luad_analysis::ChunkOriginAnalysis::limit_diagnostic);
-        let facts_missing = limit.is_some() || xref_limit.is_some();
         for diag in link_diagnostics.into_iter().chain(limit).chain(xref_limit) {
             if !file_diagnostics.iter().any(|d| d.code == diag.code) {
                 file_diagnostics.push(diag);
             }
         }
+        let facts_missing = file_diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code.starts_with("ANA-LIMIT-"));
 
         for diag in &file_diagnostics {
             if classify_diagnostic(diag) == ExitCode::LimitExceeded {
@@ -3482,6 +3617,12 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
     for (profile, count) in inferred {
         eprintln!(
             "{}: {count} files read as '{profile}', the only known profile with their header that fits",
+            "note".cyan().bold()
+        );
+    }
+    if inferred_opentx > 0 {
+        eprintln!(
+            "{}: {inferred_opentx} files read with OpenTX's constant type numbers, which their header does not show",
             "note".cyan().bold()
         );
     }

@@ -362,8 +362,9 @@ pub(crate) fn handle_callers(
             )?);
         }
         let mut file_diagnostics = chunk.diagnostics.clone();
-        if let Some((result, _)) = &links {
-            file_diagnostics.extend(result.diagnostics.iter().cloned());
+        match &links {
+            Some((result, _)) => file_diagnostics.extend(result.diagnostics.iter().cloned()),
+            None => file_diagnostics.extend(callees.limit_diagnostic()),
         }
         Ok((attribution.counts, file_diagnostics))
     };
@@ -462,12 +463,18 @@ pub(crate) fn handle_callers(
     callers.truncate(args.max_callers);
 
     let count = |status| files.iter().filter(|f| f.status == status).count();
-    let limit_class = index.export_limit_exceeded
+    let calls_missing = files
+        .iter()
+        .flat_map(|file| &file.diagnostics)
+        .any(|diagnostic| diagnostic.code == "ANA-LIMIT-004");
+    let limit_class = calls_missing
+        || index.export_limit_exceeded
         || files
             .iter()
             .filter_map(|f| f.counts.as_ref())
             .any(|counts| counts.degraded.keys().any(|reason| is_limit_reason(reason)));
-    let degraded = !index.dynamic_artifacts.is_empty()
+    let degraded = calls_missing
+        || !index.dynamic_artifacts.is_empty()
         || index.export_limit_exceeded
         || files
             .iter()

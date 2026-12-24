@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Recover a call argument after a Lua loop · luad</title>
   <meta name="description" content="Use the call site and its inputs to decide which parts of a stripped function you can reconstruct.">
+  <meta name="ai-disclosure" content="ai-assisted">
   <meta name="color-scheme" content="dark">
   <link rel="canonical" href="https://dweekly.github.io/luad/blog/0.3.1/">
   <link rel="icon" href="../../favicon.ico" sizes="any">
@@ -25,13 +26,14 @@
     <article class="release-post">
       <p class="blog-meta">luad 0.3.1 · Released <time datetime="2026-09-19T18:21:04Z">September 19, 2026</time></p>
       <h1>Recover a call argument after a Lua loop</h1>
+      <p class="blog-byline" ai-disclosure="ai-autonomous">AI wrote this post, and a person reviewed it before it was published.</p>
       <p>A loop updates a running total. Afterward, one call receives that total and another builds a string from a fixed directory and a field of the function’s first argument. If you’re reconstructing those two calls, the second one can be useful even when the final total is unknown.</p>
       <p>Here’s how to inspect the small example that shipped with 0.3.1. From that release’s source tree, compile it with stock Lua 5.1.5 and drop the debug names.</p>
       <pre><code>luac5.1 -s -o loop.luac tests/fixtures/origins_loop_widening.lua
 luad origins loop.luac -f json</code></pre>
       <p>In function <code>proto:0/1</code>, instruction 9 passes the total. Its origin is marked <code>control-flow-conflict</code>. At instruction 15, luad can still identify the string construction, including <code>/tmp/widen/</code> and the field <code>opcode</code> from the parameter. If you’re checking a decompiler’s rendering of that call, those are concrete pieces of the argument you can compare.</p>
       <p>Before this fix, tracking a changing value around a loop could consume the whole function’s analysis budget. Across a 260-file firmware collection, results marked <code>analysis-limit</code> fell from 144 to 17. Those figures count individual answers. A loop may still leave some of its values unresolved. <a href="https://github.com/dweekly/luad/blob/v0.3.1/tests/fixtures/origins_loop_widening.lua">Read the fixture source</a>.</p>
-      <p><strong>Update, December 2026:</strong> this version can print wrong listings for TP-Link Archer firmware without an overall warning. <a href="../0.5.0/">Use 0.5.0 or later for those files</a>.</p>
+      <p ai-disclosure="ai-autonomous"><strong>Update, December 2026:</strong> this version can print wrong listings for TP-Link Archer firmware without an overall warning. <a href="../0.5.0/">Use 0.5.0 or later for those files</a>.</p>
       <p class="blog-links"><a href="https://github.com/dweekly/luad/releases/tag/v0.3.1">Full release notes and downloads for 0.3.1</a></p>
     </article>
     <nav class="blog-links" aria-label="Release archive"><a href="../">All release posts</a></nav>

@@ -118,8 +118,8 @@ fn test_trusted_init_makes_visibly_unsettled_stores_dynamic() {
         format!("{require}module('luci.sys'); local f = function() end; if flag then f = u.g end; exec = f"),
         // Path-insensitive transfer sees the branch's closure last; the store is not proved.
         format!("{require}module('luci.sys'); local f = u.g; if flag then f = function() end end; exec = f"),
-        // A closure replaces the captured function before it is stored.
-        format!("{require}module('luci.sys'); local f = function() end; local function swap() f = u.g end; swap(); exec = f"),
+        // The call runs a closure that replaces the function before it is stored.
+        format!("{require}module('luci.sys'); local f = function() end; pcall(function() f = u.g end); exec = f"),
         // Options receive the module table and may change its metatable.
         format!("{require}module('luci.sys', function(m) end); function exec() end"),
     ] {

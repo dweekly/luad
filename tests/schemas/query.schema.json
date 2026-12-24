@@ -307,7 +307,7 @@
           "minimum": 0.0
         },
         "is_truncated": {
-          "description": "Whether results were truncated by the limit ceiling.",
+          "description": "Whether matches are missing: they are on a later page if there is a `next_cursor`, or an analysis limit left out a fact that the filter asks for.",
           "type": "boolean"
         },
         "matches": {
@@ -466,7 +466,7 @@
           ]
         },
         {
-          "description": "Several known profiles share the header, and only this one passed validation.",
+          "description": "The header leaves the format open, and the rest of the file points to this one.",
           "type": "string",
           "enum": [
             "inferred"

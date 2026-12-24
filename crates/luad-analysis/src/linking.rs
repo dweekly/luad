@@ -849,6 +849,9 @@ fn resolve_links(
         }
     }
 
+    // A call that has no target because of a limit has no link fact to say so.
+    diagnostics.extend(callee_analysis.limit_diagnostic());
+
     'outer: for proto_callees in &callee_analysis.prototypes {
         for call in &proto_callees.calls {
             match &call.resolution {

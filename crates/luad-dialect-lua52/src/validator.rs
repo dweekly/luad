@@ -102,20 +102,21 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
 
         // Companion pairing validation
         match op {
-            Opcode52::LoadKx => {
-                let has_extra = if pc + 1 < num_insts {
-                    let next_raw = RawInstruction52::decode(proto.instructions[pc + 1].raw_word);
-                    next_raw.opcode == Some(Opcode52::ExtraArg)
-                } else {
-                    false
-                };
+            Opcode52::LoadKx | Opcode52::SetList if op == Opcode52::LoadKx || raw.c == 0 => {
+                let next = proto.instructions.get(pc + 1);
+                let has_extra = next.is_some_and(|word| {
+                    RawInstruction52::decode(word.raw_word).opcode == Some(Opcode52::ExtraArg)
+                });
                 if !has_extra {
                     diags.push(
                         Diagnostic::error(
                             "L52-COMPANION-001",
                             DiagnosticCategory::Instruction,
                             inst_id.clone(),
-                            format!("LOADKX at PC {pc} must be followed immediately by EXTRAARG"),
+                            format!(
+                                "{} at PC {pc} must be followed immediately by EXTRAARG",
+                                op.name()
+                            ),
                         )
                         .with_source(inst.source.clone()),
                     );
@@ -212,7 +213,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
         match op {
             // SETUPVAL's B is an upvalue index (checked below); its source register is A.
             Opcode52::Move | Opcode52::Unm | Opcode52::Not | Opcode52::Len | Opcode52::TestSet => {
-                if (raw.b as u8) >= proto.maxstacksize {
+                if raw.b >= u16::from(proto.maxstacksize) {
                     diags.push(
                         Diagnostic::error(
                             "L52-REG-002",
@@ -228,7 +229,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 }
             }
             Opcode52::GetTable | Opcode52::SelfOp => {
-                if (raw.b as u8) >= proto.maxstacksize {
+                if raw.b >= u16::from(proto.maxstacksize) {
                     diags.push(
                         Diagnostic::error(
                             "L52-REG-002",
@@ -244,7 +245,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 }
             }
             Opcode52::Concat => {
-                if (raw.b as u8) >= proto.maxstacksize {
+                if raw.b >= u16::from(proto.maxstacksize) {
                     diags.push(
                         Diagnostic::error(
                             "L52-REG-002",
@@ -258,7 +259,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                         .with_source(inst.source.clone()),
                     );
                 }
-                if (raw.c as u8) >= proto.maxstacksize {
+                if raw.c >= u16::from(proto.maxstacksize) {
                     diags.push(
                         Diagnostic::error(
                             "L52-REG-003",
@@ -311,7 +312,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                             .with_source(inst.source.clone()),
                         );
                     }
-                } else if (raw.b as u8) >= proto.maxstacksize {
+                } else if raw.b >= u16::from(proto.maxstacksize) {
                     diags.push(
                         Diagnostic::error(
                             "L52-REG-002",
@@ -391,7 +392,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                             .with_source(inst.source.clone()),
                         );
                     }
-                } else if (raw.c as u8) >= proto.maxstacksize {
+                } else if raw.c >= u16::from(proto.maxstacksize) {
                     diags.push(
                         Diagnostic::error(
                             "L52-REG-003",
@@ -451,6 +452,24 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
             );
         }
 
+        if op == Opcode52::Closure {
+            if let Some(fault) = proto
+                .protos
+                .get(raw.bx as usize)
+                .and_then(|child| proto.missing_capture(child))
+            {
+                diags.push(
+                    Diagnostic::error(
+                        "L52-UPVAL-002",
+                        DiagnosticCategory::Instruction,
+                        inst_id.clone(),
+                        format!("{fault} (PC {pc})"),
+                    )
+                    .with_source(inst.source.clone()),
+                );
+            }
+        }
+
         // Fixed register span checks
         match op {
             Opcode52::LoadNil => {
@@ -463,7 +482,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                             format!(
                                 "LOADNIL register span R({})..R({}) exceeds maxstacksize {}",
                                 raw.a,
-                                raw.a + raw.b as u8,
+                                raw.a as u16 + raw.b,
                                 proto.maxstacksize
                             ),
                         )
@@ -481,7 +500,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                             format!(
                                 "SELF target register window R({})..R({}) exceeds maxstacksize {}",
                                 raw.a,
-                                raw.a + 1,
+                                raw.a as u16 + 1,
                                 proto.maxstacksize
                             ),
                         )
@@ -490,7 +509,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 }
             }
             Opcode52::Call => {
-                if raw.b > 1 && (raw.a as u16 + raw.b - 1) > proto.maxstacksize as u16 {
+                if raw.b > 1 && (raw.a as u16 + raw.b - 1) >= proto.maxstacksize as u16 {
                     diags.push(
                         Diagnostic::error(
                             "L52-REG-SPAN-001",
@@ -520,7 +539,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 }
             }
             Opcode52::TailCall => {
-                if raw.b > 1 && (raw.a as u16 + raw.b - 1) > proto.maxstacksize as u16 {
+                if raw.b > 1 && (raw.a as u16 + raw.b - 1) >= proto.maxstacksize as u16 {
                     diags.push(
                         Diagnostic::error(
                             "L52-REG-SPAN-001",
@@ -558,7 +577,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                             format!(
                                 "FORLOOP internal registers R({})..R({}) exceed maxstacksize {}",
                                 raw.a,
-                                raw.a + 3,
+                                raw.a as u16 + 3,
                                 proto.maxstacksize
                             ),
                         )
@@ -576,7 +595,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                             format!(
                                 "FORPREP internal registers R({})..R({}) exceed maxstacksize {}",
                                 raw.a,
-                                raw.a + 2,
+                                raw.a as u16 + 2,
                                 proto.maxstacksize
                             ),
                         )
@@ -585,7 +604,8 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 }
             }
             Opcode52::TForCall => {
-                if (raw.a as u16 + 2 + raw.c) > proto.maxstacksize as u16 {
+                // The call's three values are copied to A+3 and up, where its C results land.
+                if (raw.a as u16 + 2 + raw.c.max(3)) >= proto.maxstacksize as u16 {
                     diags.push(
                         Diagnostic::error(
                             "L52-REG-SPAN-001",
@@ -617,7 +637,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 }
             }
             Opcode52::SetList => {
-                if raw.b > 0 && (raw.a as u16 + raw.b) > proto.maxstacksize as u16 {
+                if raw.b > 0 && (raw.a as u16 + raw.b) >= proto.maxstacksize as u16 {
                     diags.push(
                         Diagnostic::error(
                             "L52-REG-SPAN-001",

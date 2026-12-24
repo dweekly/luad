@@ -34,7 +34,7 @@ const LUA54_FIXTURES: [&str; 10] = [
 ];
 
 const PINNED_DISASM_SCHEMA_SHA256: &str =
-    "8d8ff7488b06cc23278b69bff5ac7dd03042fed8825c8e18b94872816682dbf7";
+    "80722fa75acd491f67bfc53a5935e5ec892083a27f4f1ee2bc78a6029be6fa01";
 
 fn load_fixture(rel_path: &str) -> (Vec<u8>, Chunk, LuacDump) {
     let root = find_workspace_root();
@@ -199,12 +199,12 @@ fn test_exact_signed_immediate_and_control_flow_goldens() {
         OperandKind::ImmediateSigned { value: 0 }
     );
 
-    // PC 18: JMP 5 ; to 25
+    // PC 18: JMP 5 ; to 24
     let pc18 = &prod.instructions[18];
     assert_eq!(pc18.mnemonic, "JMP");
     assert_eq!(pc18.encoded_operands.sj, 5);
     assert_eq!(pc18.jump_target, Some(24));
-    assert_eq!(pc18.comment.as_deref(), Some("to 25"));
+    assert_eq!(pc18.comment.as_deref(), Some("to 24"));
 
     // PC 19: ADDI 1 1 -5
     let pc19 = &prod.instructions[19];
@@ -767,5 +767,83 @@ fn test_cli_explain_never_reports_static_effects_as_fact() {
                 "luad explain at PC {pc} for {fixture} must report reviewed confidence: got {confidence}"
             );
         }
+    }
+}
+
+#[test]
+fn test_comments_cut_long_upvalue_names_that_operands_keep_whole() {
+    let (_, chunk, _) = load_fixture("tests/fixtures/precompiled/lua54/hello.luac");
+    for (length, comment) in [
+        (64, "x".repeat(64)),
+        (65, format!("\"{}...\" (65 bytes)", "x".repeat(64))),
+    ] {
+        let name = "x".repeat(length);
+        let mut proto = chunk.main_proto.clone();
+        let upvalue = proto.upvalues[0].name.as_mut().expect("_ENV");
+        upvalue.raw_bytes = name.as_bytes().into();
+        upvalue.display = name.as_str().into();
+        let disassembly = disassemble_proto_lua54(&proto);
+        let global = disassembly
+            .instructions
+            .iter()
+            .find(|instruction| instruction.mnemonic == "GETTABUP")
+            .expect("a global read");
+        assert_eq!(
+            global.comment.as_deref(),
+            Some(format!("{comment} \"print\"").as_str())
+        );
+        assert!(global.operands.iter().any(|operand| matches!(
+            &operand.resolved,
+            Some(ResolvedFact::Upvalue { name: Some(whole), .. }) if **whole == *name
+        )));
+    }
+}
+
+#[test]
+fn only_matching_pairs_point_at_each_other() {
+    use luad_dialect_lua54::{Opcode54, RawInstruction54};
+    let iabc = |op, k| RawInstruction54::encode_iabc(op, 0, 0, 6, k);
+    let bytes = luad_oracle::compile_source_lua54("local a = 1; return a", true).unwrap();
+    let mut reader = SafeReader::new(&bytes);
+    let mut proto = luad_dialect_lua54::decode_chunk_lua54(&mut reader)
+        .unwrap()
+        .main_proto;
+    let cases = [
+        (iabc(Opcode54::Loadkx, 0), iabc(Opcode54::Extraarg, 0), true),
+        (
+            iabc(Opcode54::Newtable, 0),
+            iabc(Opcode54::Extraarg, 0),
+            true,
+        ),
+        (
+            iabc(Opcode54::Setlist, 1),
+            iabc(Opcode54::Extraarg, 0),
+            true,
+        ),
+        (iabc(Opcode54::Add, 0), iabc(Opcode54::Mmbin, 0), true),
+        (iabc(Opcode54::Addk, 0), iabc(Opcode54::Mmbink, 0), true),
+        // None of these is a pair.
+        (iabc(Opcode54::Loadkx, 0), iabc(Opcode54::Move, 0), false),
+        (
+            iabc(Opcode54::Setlist, 0),
+            iabc(Opcode54::Extraarg, 0),
+            false,
+        ),
+        (iabc(Opcode54::Move, 0), iabc(Opcode54::Extraarg, 0), false),
+        (iabc(Opcode54::Add, 0), iabc(Opcode54::Mmbini, 0), false),
+        (iabc(Opcode54::Move, 0), iabc(Opcode54::Mmbin, 0), false),
+    ];
+    for (first, second, paired) in cases {
+        proto.instructions[0].raw_word = first;
+        proto.instructions[1].raw_word = second;
+        let listed = disassemble_proto_lua54(&proto).instructions;
+        let links = (listed[0].companion_pc, listed[1].companion_pc);
+        let expected = if paired {
+            (Some(1), Some(0))
+        } else {
+            (None, None)
+        };
+        let names = (&listed[0].mnemonic, &listed[1].mnemonic);
+        assert_eq!(links, expected, "{names:?}");
     }
 }

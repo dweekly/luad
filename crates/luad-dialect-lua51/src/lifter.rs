@@ -161,7 +161,6 @@ fn lift_instruction_51(
     let mut metamethods = Vec::new();
     let mut implicit_effects = Vec::new();
     let mut operands = Vec::new();
-    let mut citations = Vec::new();
     let mut jump_target = None;
     let mut always_transfers = false;
     let mut companion_pc = None;
@@ -196,7 +195,6 @@ fn lift_instruction_51(
             reads.push(EffectTarget::Register { index: raw.b as u8 });
             writes.push(EffectTarget::Register { index: raw.a });
             explanation = format!("Copy R({}) := R({})", raw.a, raw.b);
-            citations.push("lua-5.1.5:src/lvm.c:OP_MOVE".to_string());
         }
         Opcode51::LoadK => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -209,7 +207,6 @@ fn lift_instruction_51(
             });
             writes.push(EffectTarget::Register { index: raw.a });
             explanation = format!("Load constant K[{}] into R({})", raw.bx, raw.a);
-            citations.push("lua-5.1.5:src/lvm.c:OP_LOADK".to_string());
         }
         Opcode51::LoadBool => {
             always_transfers = raw.c != 0;
@@ -229,7 +226,6 @@ fn lift_instruction_51(
             } else {
                 format!("Load boolean {} into R({})", val, raw.a)
             };
-            citations.push("lua-5.1.5:src/lvm.c:OP_LOADBOOL".to_string());
         }
         Opcode51::LoadNil => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -242,7 +238,6 @@ fn lift_instruction_51(
                 end: raw.b as u8,
             });
             explanation = format!("Set nil into R({}..{})", raw.a, raw.b as u8);
-            citations.push("lua-5.1.5:src/lvm.c:OP_LOADNIL".to_string());
         }
         Opcode51::GetUpval => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -262,7 +257,6 @@ fn lift_instruction_51(
             });
             writes.push(EffectTarget::Register { index: raw.a });
             explanation = format!("Load Upvalue[{}] into R({})", raw.b, raw.a);
-            citations.push("lua-5.1.5:src/lvm.c:OP_GETUPVAL".to_string());
         }
         Opcode51::GetGlobal => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -276,7 +270,6 @@ fn lift_instruction_51(
             writes.push(EffectTarget::Register { index: raw.a });
             metamethods.push("__index".to_string());
             explanation = format!("Get global K[{}] into R({})", raw.bx, raw.a);
-            citations.push("lua-5.1.5:src/lvm.c:OP_GETGLOBAL".to_string());
         }
         Opcode51::GetTable => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -286,7 +279,6 @@ fn lift_instruction_51(
             writes.push(EffectTarget::Register { index: raw.a });
             metamethods.push("__index".to_string());
             explanation = format!("Load table field R({})[C] into R({})", raw.b, raw.a);
-            citations.push("lua-5.1.5:src/lvm.c:OP_GETTABLE".to_string());
         }
         Opcode51::SetGlobal => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -300,7 +292,6 @@ fn lift_instruction_51(
             });
             metamethods.push("__newindex".to_string());
             explanation = format!("Set global K[{}] := R({})", raw.bx, raw.a);
-            citations.push("lua-5.1.5:src/lvm.c:OP_SETGLOBAL".to_string());
         }
         Opcode51::SetUpval => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -320,7 +311,6 @@ fn lift_instruction_51(
                     .and_then(|u| u.name.as_ref().map(|s| s.display.clone())),
             });
             explanation = format!("Store R({}) into Upvalue[{}]", raw.a, raw.b);
-            citations.push("lua-5.1.5:src/lvm.c:OP_SETUPVAL".to_string());
         }
         Opcode51::SetTable => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -329,7 +319,6 @@ fn lift_instruction_51(
             parse_rk(raw.is_c_k(), raw.c_index_k(), &mut reads, &mut operands);
             metamethods.push("__newindex".to_string());
             explanation = format!("Store into table R({})[B] := C", raw.a);
-            citations.push("lua-5.1.5:src/lvm.c:OP_SETTABLE".to_string());
         }
         Opcode51::NewTable => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -343,7 +332,6 @@ fn lift_instruction_51(
             });
             writes.push(EffectTarget::Register { index: raw.a });
             explanation = format!("Create new table in R({})", raw.a);
-            citations.push("lua-5.1.5:src/lvm.c:OP_NEWTABLE".to_string());
         }
         Opcode51::SelfOp => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -359,7 +347,6 @@ fn lift_instruction_51(
                 "Method lookup: R({}+1) := R({}), R({}) := R({})[C]",
                 raw.a, raw.b, raw.a, raw.b
             );
-            citations.push("lua-5.1.5:src/lvm.c:OP_SELF".to_string());
         }
         Opcode51::Add
         | Opcode51::Sub
@@ -382,15 +369,19 @@ fn lift_instruction_51(
             };
             metamethods.push(mm.to_string());
             explanation = format!("Binary op {}: R({}) := B op C", op.name(), raw.a);
-            citations.push(format!("lua-5.1.5:src/lvm.c:OP_{}", op.name()));
         }
         Opcode51::Unm | Opcode51::Not | Opcode51::Len => {
             operands.push(TypedOperand::Register { index: raw.a });
             operands.push(TypedOperand::Register { index: raw.b as u8 });
             reads.push(EffectTarget::Register { index: raw.b as u8 });
             writes.push(EffectTarget::Register { index: raw.a });
+            match op {
+                Opcode51::Unm => metamethods.push("__unm".to_string()),
+                // Lua 5.1 never calls `__len` for a table, but does for other values.
+                Opcode51::Len => metamethods.push("__len".to_string()),
+                _ => {}
+            }
             explanation = format!("Unary op {}: R({}) := op R({})", op.name(), raw.a, raw.b);
-            citations.push(format!("lua-5.1.5:src/lvm.c:OP_{}", op.name()));
         }
         Opcode51::Concat => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -403,7 +394,6 @@ fn lift_instruction_51(
             writes.push(EffectTarget::Register { index: raw.a });
             metamethods.push("__concat".to_string());
             explanation = format!("Concatenate R({}..{}) into R({})", raw.b, raw.c, raw.a);
-            citations.push("lua-5.1.5:src/lvm.c:OP_CONCAT".to_string());
         }
         Opcode51::Jmp => {
             let target = (pc as i32 + 1 + raw.sbx) as usize;
@@ -414,7 +404,6 @@ fn lift_instruction_51(
             });
             jump_target = Some(target);
             explanation = format!("Jump to PC {target}");
-            citations.push("lua-5.1.5:src/lvm.c:OP_JMP".to_string());
         }
         Opcode51::Eq | Opcode51::Lt | Opcode51::Le => {
             operands.push(TypedOperand::Flag { value: raw.a != 0 });
@@ -424,12 +413,43 @@ fn lift_instruction_51(
             implicit_effects.push(ImplicitEffect::ConditionalSkip {
                 skip_target_pc: skip_pc,
             });
+            // Both operands must have the same type for a metamethod to be called. `__eq` is only
+            // for tables and userdata, and the VM orders numbers and strings itself. That leaves
+            // nil and booleans, which can have a metatable from `debug.setmetatable`.
+            let constant = |is_constant: bool, index: usize| {
+                is_constant.then(|| proto.constants.get(index).map(|constant| &constant.value))
+            };
+            let compared = [
+                constant(raw.is_b_k(), raw.b_index_k()),
+                constant(raw.is_c_k(), raw.c_index_k()),
+            ];
+            let mut constants = compared.iter().flatten();
+            let all_nil = constants
+                .clone()
+                .all(|value| matches!(value, Some(ConstantValue::Nil)));
+            let all_boolean =
+                constants.all(|value| matches!(value, Some(ConstantValue::Boolean(_))));
+            let may_call = match op {
+                Opcode51::Eq => compared == [None, None],
+                _ => all_nil || all_boolean,
+            };
+            if may_call {
+                metamethods.extend(
+                    match op {
+                        Opcode51::Eq => &["__eq"][..],
+                        Opcode51::Lt => &["__lt"],
+                        // Without `__le`, Lua 5.1 tries `not (C < B)`.
+                        _ => &["__le", "__lt"],
+                    }
+                    .iter()
+                    .map(ToString::to_string),
+                );
+            }
             explanation = format!(
                 "Comparison {}: if (B op C) != {} skip next instruction",
                 op.name(),
                 raw.a
             );
-            citations.push(format!("lua-5.1.5:src/lvm.c:OP_{}", op.name()));
         }
         Opcode51::Test => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -440,7 +460,6 @@ fn lift_instruction_51(
                 skip_target_pc: skip_pc,
             });
             explanation = format!("Test boolean R({}) <=> {}", raw.a, raw.c);
-            citations.push("lua-5.1.5:src/lvm.c:OP_TEST".to_string());
         }
         Opcode51::TestSet => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -453,7 +472,6 @@ fn lift_instruction_51(
                 skip_target_pc: skip_pc,
             });
             explanation = format!("Test R({}) <=> {} and copy to R({})", raw.b, raw.c, raw.a);
-            citations.push("lua-5.1.5:src/lvm.c:OP_TESTSET".to_string());
         }
         Opcode51::Call => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -466,27 +484,26 @@ fn lift_instruction_51(
                 is_variable: raw.c == 0,
             });
             reads.push(EffectTarget::Register { index: raw.a });
-            if raw.b == 0 {
-                reads.push(EffectTarget::RegisterRangeToTop {
-                    start: raw.a.saturating_add(1),
-                });
-            } else if raw.b > 1 {
+            if raw.b > 1 {
                 reads.push(EffectTarget::RegisterRange {
                     start: raw.a.saturating_add(1),
                     end: raw.a.saturating_add(raw.b as u8).saturating_sub(1),
                 });
+            } else if raw.b == 0 {
+                reads.push(EffectTarget::RegisterRangeToTop {
+                    start: raw.a.saturating_add(1),
+                });
             }
-            if raw.c == 0 {
-                writes.push(EffectTarget::RegisterRangeToTop { start: raw.a });
-            } else if raw.c > 1 {
+            if raw.c > 1 {
                 writes.push(EffectTarget::RegisterRange {
                     start: raw.a,
                     end: raw.a.saturating_add(raw.c as u8).saturating_sub(2),
                 });
+            } else if raw.c == 0 {
+                writes.push(EffectTarget::RegisterRangeToTop { start: raw.a });
             }
             metamethods.push("__call".to_string());
             explanation = format!("Call function in R({})", raw.a);
-            citations.push("lua-5.1.5:src/lvm.c:OP_CALL".to_string());
         }
         Opcode51::TailCall => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -495,19 +512,18 @@ fn lift_instruction_51(
                 is_variable: raw.b == 0,
             });
             reads.push(EffectTarget::Register { index: raw.a });
-            if raw.b == 0 {
-                reads.push(EffectTarget::RegisterRangeToTop {
-                    start: raw.a.saturating_add(1),
-                });
-            } else if raw.b > 1 {
+            if raw.b > 1 {
                 reads.push(EffectTarget::RegisterRange {
                     start: raw.a.saturating_add(1),
                     end: raw.a.saturating_add(raw.b as u8).saturating_sub(1),
                 });
+            } else if raw.b == 0 {
+                reads.push(EffectTarget::RegisterRangeToTop {
+                    start: raw.a.saturating_add(1),
+                });
             }
             metamethods.push("__call".to_string());
             explanation = format!("Tail call function in R({})", raw.a);
-            citations.push("lua-5.1.5:src/lvm.c:OP_TAILCALL".to_string());
         }
         Opcode51::Return => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -515,16 +531,15 @@ fn lift_instruction_51(
                 value: raw.b as usize,
                 is_variable: raw.b == 0,
             });
-            if raw.b == 0 {
-                reads.push(EffectTarget::RegisterRangeToTop { start: raw.a });
-            } else if raw.b > 1 {
+            if raw.b > 1 {
                 reads.push(EffectTarget::RegisterRange {
                     start: raw.a,
                     end: raw.a.saturating_add(raw.b as u8).saturating_sub(2),
                 });
+            } else if raw.b == 0 {
+                reads.push(EffectTarget::RegisterRangeToTop { start: raw.a });
             }
             explanation = format!("Return values starting from R({})", raw.a);
-            citations.push("lua-5.1.5:src/lvm.c:OP_RETURN".to_string());
         }
         Opcode51::ForLoop => {
             let target = (pc as i32 + 1 + raw.sbx) as usize;
@@ -544,7 +559,6 @@ fn lift_instruction_51(
                 index: raw.a.saturating_add(3),
             });
             explanation = format!("Numeric for-loop step; if not limit, jump to PC {target}");
-            citations.push("lua-5.1.5:src/lvm.c:OP_FORLOOP".to_string());
         }
         Opcode51::ForPrep => {
             always_transfers = true;
@@ -562,7 +576,6 @@ fn lift_instruction_51(
             });
             writes.push(EffectTarget::Register { index: raw.a });
             explanation = format!("Prepare numeric for-loop and jump to PC {target}");
-            citations.push("lua-5.1.5:src/lvm.c:OP_FORPREP".to_string());
         }
         Opcode51::TForLoop => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -574,7 +587,7 @@ fn lift_instruction_51(
                 start: raw.a,
                 end: raw.a.saturating_add(2),
             });
-            // The first result also becomes the control variable at A+2.
+            // The first result also becomes the control variable, R(A+2), unless it is nil.
             writes.push(EffectTarget::RegisterRange {
                 start: raw.a.saturating_add(2),
                 end: raw.a.saturating_add(2).saturating_add(raw.c as u8),
@@ -582,8 +595,8 @@ fn lift_instruction_51(
             implicit_effects.push(ImplicitEffect::ConditionalSkip {
                 skip_target_pc: pc + 2,
             });
+            metamethods.push("__call".to_string());
             explanation = format!("Generic for-loop call iterator in R({})", raw.a);
-            citations.push("lua-5.1.5:src/lvm.c:OP_TFORLOOP".to_string());
         }
         Opcode51::SetList => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -595,17 +608,17 @@ fn lift_instruction_51(
                 value: raw.c as usize,
                 is_variable: false,
             });
+            // The elements go into the table that R(A) refers to; R(A) itself stays the same.
             reads.push(EffectTarget::Register { index: raw.a });
-            if raw.b == 0 {
-                reads.push(EffectTarget::RegisterRangeToTop {
-                    start: raw.a.saturating_add(1),
-                });
+            let start = raw.a.saturating_add(1);
+            reads.push(if raw.b == 0 {
+                EffectTarget::RegisterRangeToTop { start }
             } else {
-                reads.push(EffectTarget::RegisterRange {
-                    start: raw.a.saturating_add(1),
+                EffectTarget::RegisterRange {
+                    start,
                     end: raw.a.saturating_add(raw.b as u8),
-                });
-            }
+                }
+            });
             if raw.c == 0 && pc + 1 < proto.instructions.len() {
                 companion_pc = Some(pc + 1);
                 implicit_effects.push(ImplicitEffect::CompanionPair {
@@ -614,7 +627,6 @@ fn lift_instruction_51(
                 });
             }
             explanation = format!("Set list elements into table R({})", raw.a);
-            citations.push("lua-5.1.5:src/lvm.c:OP_SETLIST".to_string());
         }
         Opcode51::Close => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -622,7 +634,6 @@ fn lift_instruction_51(
                 min_register: raw.a,
             });
             explanation = format!("Close upvalues up to R({})", raw.a);
-            citations.push("lua-5.1.5:src/lvm.c:OP_CLOSE".to_string());
         }
         Opcode51::Closure => {
             let child_bx = raw.bx as usize;
@@ -664,7 +675,6 @@ fn lift_instruction_51(
                 "Instantiate closure proto:{child_path} into R({}) with {nups} upvalue capture(s)",
                 raw.a
             );
-            citations.push("lua-5.1.5:src/lvm.c:OP_CLOSURE".to_string());
         }
         Opcode51::VarArg => {
             operands.push(TypedOperand::Register { index: raw.a });
@@ -672,16 +682,15 @@ fn lift_instruction_51(
                 value: raw.b as usize,
                 is_variable: raw.b == 0,
             });
-            if raw.b == 0 {
-                writes.push(EffectTarget::RegisterRangeToTop { start: raw.a });
-            } else if raw.b > 1 {
+            if raw.b > 1 {
                 writes.push(EffectTarget::RegisterRange {
                     start: raw.a,
                     end: raw.a.saturating_add(raw.b as u8).saturating_sub(2),
                 });
+            } else if raw.b == 0 {
+                writes.push(EffectTarget::RegisterRangeToTop { start: raw.a });
             }
             explanation = format!("Load vararg into R({})", raw.a);
-            citations.push("lua-5.1.5:src/lvm.c:OP_VARARG".to_string());
         }
     }
 
@@ -700,7 +709,7 @@ fn lift_instruction_51(
         jump_target,
         companion_pc,
         always_transfers,
-        source_citations: citations,
+        source_citations: vec![format!("lua-5.1.5:src/lvm.c:OP_{}", op.name())],
         confidence: Confidence::Reviewed,
         source,
     }

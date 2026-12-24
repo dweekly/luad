@@ -52,6 +52,14 @@ pub enum CallRelationUnresolvedReason {
     LookupLabelOnly,
 }
 
+impl CallRelationUnresolvedReason {
+    /// True for a target that is unknown only because a limit stopped the analysis.
+    #[must_use]
+    pub const fn is_limit(self) -> bool {
+        matches!(self, Self::PathLimit | Self::AnalysisLimit)
+    }
+}
+
 impl From<CalleeUnresolvedReason> for CallRelationUnresolvedReason {
     fn from(reason: CalleeUnresolvedReason) -> Self {
         match reason {
@@ -114,10 +122,14 @@ pub struct CallRelationAnalysis {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ChunkCallRelationAnalysis {
     pub prototypes: Vec<CallRelationAnalysis>,
+    /// True when a limit on the work for a function or the file was reached, so that any call
+    /// without a target could have one.
+    #[serde(skip)]
+    pub stopped: bool,
 }
 
 impl ChunkCallRelationAnalysis {
-    /// Says that call targets are missing because of a limit, for output that lists only the
+    /// Says that call targets may be missing because of a limit, for output that lists only the
     /// calls whose target is known and so has nowhere to give the reason.
     #[must_use]
     pub fn limit_diagnostic(&self) -> Option<Diagnostic> {
@@ -128,6 +140,20 @@ impl ChunkCallRelationAnalysis {
     #[must_use]
     pub fn limit_diagnostic_for(&self, call_id: &StableId) -> Option<Diagnostic> {
         self.limit_diagnostic_where(|call| &call.call_id == call_id)
+    }
+
+    /// [`Self::limit_diagnostic`] for the calls whose target is not known to be a path that is
+    /// too long.
+    pub(crate) fn work_limit_diagnostic(&self) -> Option<Diagnostic> {
+        self.limit_diagnostic_where(|call| {
+            !matches!(
+                call.resolution,
+                CallRelationResolution::Unresolved {
+                    reason: CallRelationUnresolvedReason::PathLimit,
+                    ..
+                }
+            )
+        })
     }
 
     fn limit_diagnostic_where(
@@ -142,10 +168,8 @@ impl ChunkCallRelationAnalysis {
                 .filter(|call| {
                     matches!(
                         call.resolution,
-                        CallRelationResolution::Unresolved {
-                            reason: CallRelationUnresolvedReason::AnalysisLimit,
-                            ..
-                        }
+                        CallRelationResolution::Unresolved { reason, .. }
+                            if self.stopped || reason.is_limit()
                     )
                 })
                 .map(|call| &call.call_id),
@@ -153,7 +177,7 @@ impl ChunkCallRelationAnalysis {
     }
 }
 
-/// The diagnostic for these calls, whose target is unknown because of a limit.
+/// The diagnostic for these calls, whose target may be unknown because of a limit.
 pub(crate) fn missing_targets<'a>(
     mut calls: impl Iterator<Item = &'a StableId>,
 ) -> Option<Diagnostic> {
@@ -163,7 +187,7 @@ pub(crate) fn missing_targets<'a>(
         "ANA-LIMIT-004",
         DiagnosticCategory::Analysis,
         first.clone(),
-        format!("Call targets are missing: {count} call(s) reached an analysis limit"),
+        format!("Call targets may be missing: an analysis limit may have affected {count} call(s)"),
     ))
 }
 
@@ -194,6 +218,7 @@ const MAX_STORE_EVIDENCE: usize = 500_000;
 
 fn call_relations(callees: ChunkCalleeAnalysis, globals: GlobalFacts) -> ChunkCallRelationAnalysis {
     let stores = index_global_stores(globals.stores);
+    let stopped = callees.stopped;
     let mut store_evidence = MAX_STORE_EVIDENCE;
     let prototypes = callees
         .prototypes
@@ -218,7 +243,10 @@ fn call_relations(callees: ChunkCalleeAnalysis, globals: GlobalFacts) -> ChunkCa
                 .collect(),
         })
         .collect();
-    ChunkCallRelationAnalysis { prototypes }
+    ChunkCallRelationAnalysis {
+        prototypes,
+        stopped,
+    }
 }
 
 fn index_global_stores(stores: Vec<GlobalStoreFact>) -> BTreeMap<Arc<[u8]>, Vec<GlobalStoreFact>> {
@@ -344,11 +372,10 @@ fn resolve_global(
             evidence_incomplete,
         },
         GlobalStoreValue::Unknown { reason } => unresolved(
-            match reason {
-                CalleeUnresolvedReason::AnalysisLimit => {
-                    CallRelationUnresolvedReason::AnalysisLimit
-                }
-                _ => CallRelationUnresolvedReason::AmbiguousStoreValue,
+            if reason.is_limit() {
+                (*reason).into()
+            } else {
+                CallRelationUnresolvedReason::AmbiguousStoreValue
             },
             lookup_evidence
                 .into_iter()

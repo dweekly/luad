@@ -76,12 +76,13 @@ pub struct QueryResponse {
     /// Continuation cursor if more results exist beyond the limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
-    /// Whether results were truncated by the limit ceiling.
+    /// Whether matches are missing: they are on a later page if there is a `next_cursor`, or
+    /// an analysis limit left out a fact that the filter asks for.
     pub is_truncated: bool,
-    /// Set when the filter asks for call targets and an analysis limit left some unknown, so
-    /// matches may be missing. Output carries it as one of the document's diagnostics.
+    /// The analysis limits that may have left out matches. Output carries them among the
+    /// document's diagnostics.
     #[serde(skip)]
-    pub limit_diagnostic: Option<Diagnostic>,
+    pub limit_diagnostics: Vec<Diagnostic>,
 }
 
 /// Query target fields.
@@ -930,6 +931,38 @@ fn expr_uses(expr: Option<&QueryExpr>, predicate: impl Fn(QueryField) -> bool + 
     }
 }
 
+/// Which facts that a limit left unknown can change the answer to a query.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LimitEffect {
+    /// None: the query asks for the calls that reached the limit on work.
+    Nothing,
+    /// All but the paths that are too long: the query asks for those, and an analysis that
+    /// stops before it finds one hides it.
+    AllButLongPaths,
+    All,
+}
+
+/// How far limits can change the answer to the comparisons on one of `fields`.
+fn limit_effect(expr: &QueryExpr, fields: &[QueryField]) -> LimitEffect {
+    match expr {
+        QueryExpr::Comparison { field, .. } if !fields.contains(field) => LimitEffect::Nothing,
+        QueryExpr::Comparison {
+            field: QueryField::CalleeReason | QueryField::CallReason,
+            op: QueryOp::Equals,
+            value,
+        } => match value.as_str() {
+            "analysis-limit" => LimitEffect::Nothing,
+            "path-limit" => LimitEffect::AllButLongPaths,
+            _ => LimitEffect::All,
+        },
+        QueryExpr::Comparison { .. } => LimitEffect::All,
+        QueryExpr::And(left, right) | QueryExpr::Or(left, right) => {
+            limit_effect(left, fields).max(limit_effect(right, fields))
+        }
+        QueryExpr::MnemonicDirect(_) => LimitEffect::Nothing,
+    }
+}
+
 /// Execute a structured query over a chunk with limit and cursor pagination.
 pub fn execute_query(
     chunk: &Chunk,
@@ -1028,25 +1061,39 @@ pub fn execute_query_with_total(
         }
     }
 
-    let limit_diagnostic = call_relation_analysis
+    let effect = |fields: &[QueryField]| {
+        parsed_ast
+            .as_ref()
+            .map_or(LimitEffect::Nothing, |ast| limit_effect(ast, fields))
+    };
+    let missing_targets = call_relation_analysis
         .as_ref()
-        .filter(|_| expr_uses(parsed_ast.as_ref(), |field| field == QueryField::CallTarget))
-        .and_then(|analysis| analysis.limit_diagnostic())
+        .and_then(
+            |analysis| match effect(&[QueryField::CallReason, QueryField::CallTarget]) {
+                LimitEffect::Nothing => None,
+                LimitEffect::AllButLongPaths => analysis.work_limit_diagnostic(),
+                LimitEffect::All => analysis.limit_diagnostic(),
+            },
+        )
         .or_else(|| {
-            callee_analysis
-                .as_ref()
-                .filter(|_| {
-                    expr_uses(parsed_ast.as_ref(), |field| {
-                        matches!(
-                            field,
-                            QueryField::CalleePath
-                                | QueryField::CalleeLookupKind
-                                | QueryField::CalleeLookupKey
-                        )
-                    })
-                })
-                .and_then(|analysis| analysis.limit_diagnostic())
+            let analysis = callee_analysis.as_ref()?;
+            match effect(&[
+                QueryField::CalleeStatus,
+                QueryField::CalleePath,
+                QueryField::CalleeLookupKind,
+                QueryField::CalleeLookupKey,
+                QueryField::CalleeReason,
+            ]) {
+                LimitEffect::Nothing => None,
+                LimitEffect::AllButLongPaths => analysis.work_limit_diagnostic(),
+                LimitEffect::All => analysis.limit_diagnostic(),
+            }
         });
+    let missing_origins = origin_analysis
+        .as_ref()
+        .filter(|_| effect(&[QueryField::OriginKind]) != LimitEffect::Nothing)
+        .and_then(|analysis| analysis.argument_limit_diagnostic());
+    let limit_diagnostics: Vec<_> = missing_targets.into_iter().chain(missing_origins).collect();
 
     let ctx = QueryContext {
         dialect: &chunk.dialect,
@@ -1110,8 +1157,7 @@ pub fn execute_query_with_total(
 
     let returned_count = page_items.len();
     let next_index = start_index + returned_count;
-    let is_truncated = next_index < total_matches;
-    let next_cursor = if is_truncated {
+    let next_cursor = if next_index < total_matches {
         let next_sig = compute_cursor_context_checksum(chunk, where_expr, next_index);
         Some(format!("cur_{next_sig}_{next_index}"))
     } else {
@@ -1122,9 +1168,9 @@ pub fn execute_query_with_total(
         QueryResponse {
             matches: page_items,
             count: returned_count,
+            is_truncated: next_cursor.is_some() || !limit_diagnostics.is_empty(),
             next_cursor,
-            is_truncated,
-            limit_diagnostic,
+            limit_diagnostics,
         },
         total_matches,
     ))
@@ -1244,6 +1290,20 @@ fn eval_instruction(
     eval_instruction_expr(sem, callee, call_relation, origin, expr)
 }
 
+/// Whether an effect touches R(reg). A range up to the stack top has no recorded end, so it
+/// counts for every register from its start: missing a register would hide a use of it.
+fn covers_register(target: &EffectTarget, reg: u8) -> bool {
+    match target {
+        EffectTarget::Register { index } => *index == reg,
+        EffectTarget::RegisterRange { start, end } => (*start..=*end).contains(&reg),
+        EffectTarget::RegisterRangeToTop { start } => *start <= reg,
+        EffectTarget::Upvalue { .. }
+        | EffectTarget::Constant { .. }
+        | EffectTarget::Prototype { .. }
+        | EffectTarget::JumpTarget { .. } => false,
+    }
+}
+
 fn eval_instruction_expr(
     sem: &SemanticInstruction,
     callee: Option<&CalleeFact>,
@@ -1295,9 +1355,7 @@ fn eval_instruction_expr(
                 }
                 QueryField::EffectWriteRegister => {
                     if let Ok(reg) = value.as_str().parse::<u8>() {
-                        let has = sem.writes.iter().any(
-                            |w| matches!(w, EffectTarget::Register { index: r, .. } if *r == reg),
-                        );
+                        let has = sem.writes.iter().any(|target| covers_register(target, reg));
                         match op {
                             QueryOp::Equals => has,
                             QueryOp::NotEquals => !has,
@@ -1309,9 +1367,7 @@ fn eval_instruction_expr(
                 }
                 QueryField::EffectReadRegister => {
                     if let Ok(reg) = value.as_str().parse::<u8>() {
-                        let has = sem.reads.iter().any(
-                            |r| matches!(r, EffectTarget::Register { index: r, .. } if *r == reg),
-                        );
+                        let has = sem.reads.iter().any(|target| covers_register(target, reg));
                         match op {
                             QueryOp::Equals => has,
                             QueryOp::NotEquals => !has,

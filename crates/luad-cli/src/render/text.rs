@@ -297,36 +297,9 @@ pub fn render_disasm(
         } else if dialect.starts_with("lua5.5") {
             let raw_info = luad_dialect_lua55::RawInstruction55::decode(inst.raw_word);
             let name = raw_info.opcode.map(|op| op.name()).unwrap_or("UNKNOWN_OP");
-            let ops = if let Some(op) = raw_info.opcode {
-                match op.mode() {
-                    luad_dialect_lua55::OpMode55::IABC => {
-                        if raw_info.k != 0 {
-                            format!(
-                                "{} {} {} (k={})",
-                                raw_info.a, raw_info.b, raw_info.c, raw_info.k
-                            )
-                        } else {
-                            format!("{} {} {}", raw_info.a, raw_info.b, raw_info.c)
-                        }
-                    }
-                    luad_dialect_lua55::OpMode55::IvABC => {
-                        format!(
-                            "{} {} {} (k={})",
-                            raw_info.a, raw_info.vb, raw_info.vc, raw_info.k
-                        )
-                    }
-                    luad_dialect_lua55::OpMode55::IABx => {
-                        format!("{} {}", raw_info.a, raw_info.bx)
-                    }
-                    luad_dialect_lua55::OpMode55::IAsBx => {
-                        format!("{} {}", raw_info.a, raw_info.sbx)
-                    }
-                    luad_dialect_lua55::OpMode55::IAx => format!("{}", raw_info.ax),
-                    luad_dialect_lua55::OpMode55::IsJ => format!("{}", raw_info.sj),
-                }
-            } else {
-                format!("(raw=0x{:08x})", inst.raw_word)
-            };
+            let ops = raw_info
+                .listing_operands()
+                .unwrap_or_else(|| format!("(raw=0x{:08x})", inst.raw_word));
             (name.to_string(), ops)
         } else if dialect.starts_with("lua5.3") {
             let raw_info = luad_dialect_lua53::RawInstruction53::decode(inst.raw_word);
@@ -389,8 +362,12 @@ pub fn render_disasm(
             };
             (name.to_string(), ops)
         } else {
-            let d_inst =
-                luad_dialect_lua54::disassemble_instruction_lua54(proto, inst.pc, inst.raw_word);
+            // This listing has no line column, so the line is not looked up.
+            let Some(d_inst) =
+                luad_dialect_lua54::disassemble_instruction_at_lua54(proto, inst.pc, 0)
+            else {
+                continue;
+            };
             let name = d_inst.mnemonic;
             let ops_str = d_inst
                 .operands
@@ -934,7 +911,7 @@ pub fn render_explain_instruction(
                                 format!("{}={formatted_preview}", op.name)
                             }
                             luad_core::ResolvedFact::Upvalue { name, .. } => {
-                                format!("{}={}", op.name, name.as_deref().unwrap_or("_ENV"))
+                                format!("{}={}", op.name, name.as_deref().unwrap_or(&op.display))
                             }
                             luad_core::ResolvedFact::Prototype { id, .. } => {
                                 format!("{}={id}", op.name)
@@ -1135,15 +1112,20 @@ pub fn render_query(
 ) -> io::Result<()> {
     writeln!(writer, "{}", "=== Query Results ===".bold())?;
     writeln!(writer, "{:<18} {}", "Matches:".dimmed(), response.count)?;
-    if response.is_truncated {
+    if !response.limit_diagnostics.is_empty() {
+        writeln!(
+            writer,
+            "{:<18} an analysis limit may have left out matches",
+            "Incomplete:".yellow()
+        )?;
+    }
+    if let Some(cursor) = &response.next_cursor {
         writeln!(
             writer,
             "{:<18} yes (use --cursor to continue)",
             "Truncated:".yellow()
         )?;
-        if let Some(cursor) = &response.next_cursor {
-            writeln!(writer, "{:<18} {}", "Next Cursor:".dimmed(), cursor)?;
-        }
+        writeln!(writer, "{:<18} {}", "Next Cursor:".dimmed(), cursor)?;
     }
 
     if response.matches.is_empty() {

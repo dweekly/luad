@@ -1,7 +1,7 @@
 //! Bounded symbolic callee analysis over the normalized instruction and CFG facts.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 use std::sync::Arc;
 
@@ -12,13 +12,15 @@ use luad_core::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::cfg::reverse_postorder;
+use crate::closure_writes::{Captures, ClosureWrites};
 use crate::later_writes::LaterWrites;
-use crate::merge_tree::MergeTree;
+use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
+use crate::private_tables::PrivateTables;
 use crate::ControlFlowGraph;
 
 const MAX_PATH_SEGMENTS: usize = 32;
-/// Longest module name split into a path. Every `require` of a name copies its segments.
+/// Longest module name split into a path, in bytes of its escaped form. Every `require` of a
+/// name copies its segments.
 const MAX_MODULE_NAME_BYTES: usize = 1024;
 const MAX_TRANSFER_STEPS: usize = 1_000_000;
 /// Most register values kept for one function: one per register at the start of every block.
@@ -58,6 +60,8 @@ const MAX_KEPT_EVIDENCE: usize = 2_000_000;
 pub(crate) struct EvidenceBudget {
     values: Cell<usize>,
     stores: Cell<usize>,
+    /// Whether any limit on the work for a function or the file was reached.
+    stopped: Cell<bool>,
 }
 
 impl EvidenceBudget {
@@ -65,24 +69,26 @@ impl EvidenceBudget {
         Self {
             values: Cell::new(MAX_KEPT_EVIDENCE),
             stores: Cell::new(MAX_KEPT_EVIDENCE),
+            stopped: Cell::new(false),
         }
     }
 
     /// Whether `count` more IDs fit for a call or a capture.
     fn keep(&self, count: usize) -> bool {
-        Self::charge(&self.values, count)
+        self.charge(&self.values, count)
     }
 
     /// Whether `count` more IDs fit for a global store.
     fn keep_store(&self, count: usize) -> bool {
-        Self::charge(&self.stores, count)
+        self.charge(&self.stores, count)
     }
 
     /// Once something does not fit, nothing later does, so a result does not depend on the
     /// sizes of what follows.
-    fn charge(remaining: &Cell<usize>, count: usize) -> bool {
+    fn charge(&self, remaining: &Cell<usize>, count: usize) -> bool {
         let left = remaining.get().checked_sub(count);
         remaining.set(left.unwrap_or(0));
+        self.stopped.set(self.stopped.get() || left.is_none());
         left.is_some()
     }
 }
@@ -139,6 +145,18 @@ pub enum CalleeUnresolvedReason {
     Unreachable,
 }
 
+impl CalleeUnresolvedReason {
+    /// True for a value that is unknown only because a limit stopped the analysis.
+    ///
+    /// Whatever is computed from such a value is unknown for the same reason: a join, a
+    /// lookup, a `require` or a capture keeps the limit instead of giving a reason of its own.
+    /// That is what lets a list of known targets tell whether it is complete.
+    #[must_use]
+    pub const fn is_limit(self) -> bool {
+        matches!(self, Self::PathLimit | Self::AnalysisLimit)
+    }
+}
+
 /// Resolution attached to one physical call instruction.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "kebab-case")]
@@ -186,23 +204,43 @@ pub struct CalleeAnalysis {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ChunkCalleeAnalysis {
     pub prototypes: Vec<CalleeAnalysis>,
+    /// True when a limit on the work for a function or the file was reached, so that any call
+    /// without a target could have one.
+    #[serde(skip)]
+    pub stopped: bool,
 }
 
 impl ChunkCalleeAnalysis {
-    /// Says that call targets are missing because of a limit, for output that lists only the
-    /// calls whose target is known.
-    pub(crate) fn limit_diagnostic(&self) -> Option<Diagnostic> {
+    /// Says that call targets may be missing because of a limit, for output that lists only
+    /// the calls whose target is known.
+    #[must_use]
+    pub fn limit_diagnostic(&self) -> Option<Diagnostic> {
+        self.limit_diagnostic_where(|_| true)
+    }
+
+    /// [`Self::limit_diagnostic`] for the calls whose target is not known to be a path that is
+    /// too long.
+    pub(crate) fn work_limit_diagnostic(&self) -> Option<Diagnostic> {
+        self.limit_diagnostic_where(|call| {
+            !matches!(
+                call.resolution,
+                CalleeResolution::Unresolved {
+                    reason: CalleeUnresolvedReason::PathLimit
+                }
+            )
+        })
+    }
+
+    fn limit_diagnostic_where(&self, selected: impl Fn(&CalleeFact) -> bool) -> Option<Diagnostic> {
         crate::callgraph::missing_targets(
             self.prototypes
                 .iter()
                 .flat_map(|prototype| &prototype.calls)
-                .filter(|call| {
-                    matches!(
-                        call.resolution,
-                        CalleeResolution::Unresolved {
-                            reason: CalleeUnresolvedReason::AnalysisLimit
-                        }
-                    )
+                .filter(|call| selected(call))
+                .filter(|call| match call.resolution {
+                    CalleeResolution::Unresolved { reason } => self.stopped || reason.is_limit(),
+                    CalleeResolution::LookupLabel { .. } => self.stopped,
+                    _ => false,
                 })
                 .map(|call| &call.call_id),
         )
@@ -345,6 +383,14 @@ pub fn analyze_callees(
     cfg: &ControlFlowGraph,
     captures: &CaptureEnvironment,
 ) -> CalleeAnalysis {
+    // Nothing tells which captured registers the closures write, so all of them may be.
+    let closure_writes = ClosureWrites::new(instructions, cfg, is_closure_binding, |_, _| true);
+    let captures = Captures {
+        upvalues: captures,
+        closure_writes: &closure_writes,
+        private_tables: &PrivateTables::default(),
+        limited: false,
+    };
     let dataflow = run_dataflow(maxstacksize, instructions, cfg, captures);
     let calls = if dataflow.exhausted {
         enumerate_with_reason(
@@ -374,7 +420,7 @@ fn run_dataflow(
     maxstacksize: u8,
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
-    captures: &CaptureEnvironment,
+    captures: Captures<CaptureValue>,
 ) -> DataflowResult {
     let frame_size = maxstacksize as usize;
     if exceeds_state_slots(cfg, frame_size) {
@@ -392,14 +438,20 @@ fn run_dataflow(
         in_states[entry] = unknown_entry;
     }
 
-    let mut worklist: VecDeque<usize> = reverse_postorder(cfg).into();
-    let mut queued: BTreeSet<usize> = worklist.iter().copied().collect();
+    // The lowest block goes first. Compiled code puts a loop body before what follows the
+    // loop, so each loop settles before its results travel on. In any other order a chain of
+    // loops is walked again for every loop in it.
+    let mut worklist: BTreeSet<usize> = cfg
+        .blocks
+        .iter()
+        .position(|block| block.is_entry)
+        .into_iter()
+        .collect();
     let mut steps = 0usize;
     let mut exhausted = false;
     let mut work = ValueWork::default();
 
-    while let Some(block_idx) = worklist.pop_front() {
-        queued.remove(&block_idx);
+    while let Some(block_idx) = worklist.pop_first() {
         let block = &cfg.blocks[block_idx];
         if !block.is_reachable {
             continue;
@@ -442,8 +494,8 @@ fn run_dataflow(
         if !register_states_equal(&state, &out_states[block_idx]) {
             out_states[block_idx] = state;
             for edge in &block.successors {
-                if cfg.blocks[edge.to_block].is_reachable && queued.insert(edge.to_block) {
-                    worklist.push_back(edge.to_block);
+                if cfg.blocks[edge.to_block].is_reachable {
+                    worklist.insert(edge.to_block);
                 }
             }
         }
@@ -479,6 +531,20 @@ fn meet_predecessors(
     frame_size: usize,
 ) -> RegisterState {
     let mut result = vec![FlowValue::Bottom; frame_size];
+    let states = || {
+        let predecessors = block.predecessors.iter();
+        predecessors.filter_map(|predecessor| out_states.get(*predecessor))
+    };
+    if block.predecessors.len() >= MANY_PREDECESSORS {
+        for (index, slot) in result.iter_mut().enumerate() {
+            let mut joined = MergeTree::default();
+            for value in states().filter_map(|state| state.get(index)) {
+                joined.push(value.clone(), meet_value);
+            }
+            *slot = joined.finish(meet_value).unwrap_or(FlowValue::Bottom);
+        }
+        return result;
+    }
     for predecessor in &block.predecessors {
         if let Some(state) = out_states.get(*predecessor) {
             for (slot, incoming) in result.iter_mut().zip(state) {
@@ -690,14 +756,25 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
             })
         }
         (FlowValue::Unknown(a), FlowValue::Unknown(b)) if a == b => FlowValue::Unknown(*a),
+        _ if flow_limit(left).max(flow_limit(right)).is_some() => {
+            FlowValue::Unknown(flow_limit(left).max(flow_limit(right)).expect("a limit"))
+        }
         _ => FlowValue::Unknown(CalleeUnresolvedReason::ControlFlowConflict),
+    }
+}
+
+/// The limit that left this value unknown, if one did.
+fn flow_limit(value: &FlowValue) -> Option<CalleeUnresolvedReason> {
+    match value {
+        FlowValue::Unknown(reason) if reason.is_limit() => Some(*reason),
+        _ => None,
     }
 }
 
 fn transfer(
     inst: &SemanticInstruction,
     state: &mut RegisterState,
-    captures: &CaptureEnvironment,
+    captures: Captures<CaptureValue>,
     frame_size: usize,
 ) {
     if is_closure_binding(inst) {
@@ -713,6 +790,15 @@ fn transfer(
             frame_size,
             CalleeUnresolvedReason::Overwritten,
         );
+        let reason = if captures.limited {
+            CalleeUnresolvedReason::AnalysisLimit
+        } else {
+            CalleeUnresolvedReason::MutableCapture
+        };
+        let changed = captures.closure_writes.registers_changed_by(inst.pc);
+        for register in changed.below(start).iter() {
+            set_register(state, register, FlowValue::Unknown(reason));
+        }
     }
 
     match inst.mnemonic.as_str() {
@@ -755,6 +841,7 @@ fn transfer(
                     state,
                     dest,
                     captures
+                        .upvalues
                         .get(&index)
                         .map(flow_from_capture)
                         .unwrap_or(FlowValue::Unknown(CalleeUnresolvedReason::AmbiguousCapture)),
@@ -839,6 +926,10 @@ fn transfer_table_lookup(
                 );
             }
         }
+        // The receiver could have been a path or a module, so the key alone is not the answer.
+        (UnsharedValue::Unknown(reason), _) if reason.is_limit() => {
+            set_register(state, dest, FlowValue::Unknown(reason));
+        }
         _ => {
             set_register(
                 state,
@@ -884,7 +975,11 @@ fn transfer_require(
         }) if matches!(segments.as_slice(), [name] if &**name == "require")
     );
     let argument = get_register(before, base.saturating_add(1));
-    if exact_shape && is_require {
+    let limit = flow_limit(&get_register(before, base))
+        .or_else(|| flow_limit(&argument).filter(|_| is_require));
+    if let (true, Some(reason)) = (exact_shape, limit) {
+        set_register(state, base, FlowValue::Unknown(reason));
+    } else if exact_shape && is_require {
         if let UnsharedValue::Known(KnownValue {
             kind: ValueKind::LiteralString(module),
             mut evidence,
@@ -904,7 +999,11 @@ fn transfer_require(
                     }
                 })
                 .collect();
-            if segments.is_empty() || segments.len() > MAX_PATH_SEGMENTS {
+            if segments.is_empty() && !too_long {
+                // A name such as "" or "." has no path, which is not a limit.
+                let reason = CalleeUnresolvedReason::UnsupportedValue;
+                set_register(state, base, FlowValue::Unknown(reason));
+            } else if too_long || segments.len() > MAX_PATH_SEGMENTS {
                 set_register(
                     state,
                     base,
@@ -1058,7 +1157,7 @@ fn collect_final_calls(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     in_states: &[RegisterState],
-    captures: &CaptureEnvironment,
+    captures: Captures<CaptureValue>,
     frame_size: usize,
     budget: &EvidenceBudget,
 ) -> Vec<CalleeFact> {
@@ -1362,16 +1461,20 @@ pub fn analyze_chunk_callees_with_mutation_budget(
 ) -> ChunkCalleeAnalysis {
     let summary = crate::capture_mutation::CaptureMutationSummary::build(chunk, budget);
     let mut prototypes = Vec::new();
+    let evidence = EvidenceBudget::new();
     analyze_proto_tree(
         &chunk.dialect,
         &chunk.main_proto,
         &CaptureEnvironment::new(),
         &summary,
-        &EvidenceBudget::new(),
+        &evidence,
         &mut prototypes,
         None,
     );
-    ChunkCalleeAnalysis { prototypes }
+    ChunkCalleeAnalysis {
+        prototypes,
+        stopped: evidence.stopped.get(),
+    }
 }
 
 /// The global names one chunk loads and stores, found while its callees are analyzed.
@@ -1392,19 +1495,24 @@ pub(crate) fn analyze_chunk_callees_and_globals(
     );
     let mut prototypes = Vec::new();
     let mut globals = GlobalFacts::default();
+    let evidence = EvidenceBudget::new();
     analyze_proto_tree(
         &chunk.dialect,
         &chunk.main_proto,
         &CaptureEnvironment::new(),
         &summary,
-        &EvidenceBudget::new(),
+        &evidence,
         &mut prototypes,
         Some(&mut globals),
     );
     globals
         .stores
         .sort_by(|left, right| left.store_id.cmp(&right.store_id));
-    (ChunkCalleeAnalysis { prototypes }, globals)
+    let callees = ChunkCalleeAnalysis {
+        prototypes,
+        stopped: evidence.stopped.get(),
+    };
+    (callees, globals)
 }
 
 /// Analyze every prototype in structural order with conservative closure captures.
@@ -1419,14 +1527,22 @@ pub(crate) fn analyze_root_global_stores(
     chunk: &luad_core::model::Chunk,
 ) -> Result<Vec<GlobalStoreFact>, CalleeUnresolvedReason> {
     let proto = &chunk.main_proto;
-    let mut instructions = crate::lift_proto_for_dialect(&chunk.dialect, proto);
+    let instructions = crate::lift_proto_for_dialect(&chunk.dialect, proto);
+    let cfg = ControlFlowGraph::build(proto, &instructions);
     let summary = crate::capture_mutation::CaptureMutationSummary::build(
         chunk,
         DEFAULT_CAPTURE_MUTATION_BUDGET,
     );
-    let cfg = ControlFlowGraph::build(proto, &instructions);
-    summary.add_captured_local_writes(proto, &cfg, &mut instructions);
-    let captures = CaptureEnvironment::new();
+    let closure_writes =
+        ClosureWrites::new(&instructions, &cfg, is_closure_binding, |child, slot| {
+            summary.assigns_slot(child, slot)
+        });
+    let captures = Captures {
+        upvalues: &CaptureEnvironment::new(),
+        closure_writes: &closure_writes,
+        private_tables: &PrivateTables::default(),
+        limited: summary.exhausted,
+    };
     let frame_size = proto.maxstacksize as usize;
     let mut state = vec![FlowValue::Bottom; frame_size];
     let mut stores = Vec::new();
@@ -1458,7 +1574,7 @@ pub(crate) fn analyze_root_global_stores(
                 });
             }
         }
-        transfer(instruction, &mut state, &captures, frame_size);
+        transfer(instruction, &mut state, captures, frame_size);
         // Callee analysis need not retain the type of a non-callable overwrite.
         // Root export absence does: these two instructions prove non-closures.
         if matches!(instruction.mnemonic.as_str(), "LOADNIL" | "LOADBOOL") {
@@ -1487,7 +1603,7 @@ fn collect_global_facts(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     dataflow: &DataflowResult,
-    captures: &CaptureEnvironment,
+    captures: Captures<CaptureValue>,
     budget: &EvidenceBudget,
     globals: &mut GlobalFacts,
 ) {
@@ -1501,9 +1617,11 @@ fn collect_global_facts(
         }
     }
     if dataflow.exhausted {
+        let reachable = cfg.blocks.iter().filter(|block| block.is_reachable);
         globals.stores.extend(
-            instructions
-                .iter()
+            reachable
+                .flat_map(|block| &block.instruction_pcs)
+                .filter_map(|&pc| instructions.get(pc))
                 .filter(|instruction| instruction.mnemonic == "SETGLOBAL")
                 .filter_map(|instruction| {
                     lua_string_operand(instruction).map(|name| GlobalStoreFact {
@@ -1533,7 +1651,7 @@ fn collect_reachable_global_stores(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     in_states: &[RegisterState],
-    captures: &CaptureEnvironment,
+    captures: Captures<CaptureValue>,
     budget: &EvidenceBudget,
     stores: &mut Vec<GlobalStoreFact>,
 ) {
@@ -1625,10 +1743,22 @@ fn analyze_proto_tree(
     results: &mut Vec<CalleeAnalysis>,
     mut globals: Option<&mut GlobalFacts>,
 ) {
-    let mut instructions = crate::lift_proto_for_dialect(dialect, proto);
+    let instructions = crate::lift_proto_for_dialect(dialect, proto);
     let cfg = ControlFlowGraph::build(proto, &instructions);
-    summary.add_captured_local_writes(proto, &cfg, &mut instructions);
+    let closure_writes =
+        ClosureWrites::new(&instructions, &cfg, is_closure_binding, |child, slot| {
+            summary.assigns_slot(child, slot)
+        });
+    let captures = Captures {
+        upvalues: captures,
+        closure_writes: &closure_writes,
+        private_tables: &PrivateTables::default(),
+        limited: summary.exhausted,
+    };
     let dataflow = run_dataflow(proto.maxstacksize, &instructions, &cfg, captures);
+    if summary.exhausted || dataflow.exhausted {
+        budget.stopped.set(true);
+    }
     let analysis = if summary.exhausted || dataflow.exhausted {
         CalleeAnalysis {
             proto_id: proto.id.clone(),
@@ -1674,13 +1804,19 @@ fn analyze_proto_tree(
         summary,
         budget,
     );
+    // Without the registers of this function, nothing is known of what its children capture.
+    let missing_capture = if dataflow.exhausted {
+        CalleeUnresolvedReason::AnalysisLimit
+    } else {
+        CalleeUnresolvedReason::AmbiguousCapture
+    };
     // Freed before going deeper, so nesting does not hold one function's registers per level.
     drop((instructions, cfg, dataflow));
     for (index, child) in proto.protos.iter().enumerate() {
         let environment = child_captures
             .get(&index)
             .cloned()
-            .unwrap_or_else(|| unknown_capture_environment(child));
+            .unwrap_or_else(|| unknown_capture_environment(child, missing_capture));
         analyze_proto_tree(
             dialect,
             child,
@@ -1698,7 +1834,7 @@ fn derive_child_captures(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     dataflow: &DataflowResult,
-    parent_captures: &CaptureEnvironment,
+    parent_captures: Captures<CaptureValue>,
     summary: &crate::capture_mutation::CaptureMutationSummary,
     budget: &EvidenceBudget,
 ) -> BTreeMap<usize, CaptureEnvironment> {
@@ -1798,7 +1934,7 @@ struct StateCursor<'a> {
     cfg: &'a ControlFlowGraph,
     in_states: &'a [RegisterState],
     instructions: &'a [SemanticInstruction],
-    captures: &'a CaptureEnvironment,
+    captures: Captures<'a, CaptureValue>,
     frame_size: usize,
     block: usize,
     /// How many instructions of `block` have been applied to `state`.
@@ -1811,7 +1947,7 @@ impl<'a> StateCursor<'a> {
         cfg: &'a ControlFlowGraph,
         in_states: &'a [RegisterState],
         instructions: &'a [SemanticInstruction],
-        captures: &'a CaptureEnvironment,
+        captures: Captures<'a, CaptureValue>,
         frame_size: usize,
     ) -> Self {
         Self {
@@ -1848,7 +1984,7 @@ struct CaptureDerivation<'a> {
     closure_dest: Option<u8>,
     state: &'a RegisterState,
     later_writes: &'a LaterWrites,
-    parent_captures: &'a CaptureEnvironment,
+    parent_captures: Captures<'a, CaptureValue>,
 }
 
 fn capture_from_descriptor(
@@ -1890,6 +2026,7 @@ fn capture_from_descriptor(
             } else {
                 context
                     .parent_captures
+                    .upvalues
                     .get(index)
                     .cloned()
                     .unwrap_or(CaptureValue::Unknown {
@@ -2021,8 +2158,17 @@ fn join_capture(left: &CaptureValue, right: &CaptureValue) -> CaptureValue {
             CaptureValue::Unknown { reason: *left }
         }
         _ => CaptureValue::Unknown {
-            reason: CalleeUnresolvedReason::AmbiguousCapture,
+            reason: capture_limit(left)
+                .max(capture_limit(right))
+                .unwrap_or(CalleeUnresolvedReason::AmbiguousCapture),
         },
+    }
+}
+
+fn capture_limit(value: &CaptureValue) -> Option<CalleeUnresolvedReason> {
+    match value {
+        CaptureValue::Unknown { reason } if reason.is_limit() => Some(*reason),
+        _ => None,
     }
 }
 
@@ -2050,16 +2196,12 @@ fn add_capture_evidence(value: &mut CaptureValue, id: &StableId) {
     }
 }
 
-fn unknown_capture_environment(proto: &luad_core::model::Prototype) -> CaptureEnvironment {
+fn unknown_capture_environment(
+    proto: &luad_core::model::Prototype,
+    reason: CalleeUnresolvedReason,
+) -> CaptureEnvironment {
     (0..proto.upvalues.len())
-        .map(|index| {
-            (
-                index as u8,
-                CaptureValue::Unknown {
-                    reason: CalleeUnresolvedReason::AmbiguousCapture,
-                },
-            )
-        })
+        .map(|index| (index as u8, CaptureValue::Unknown { reason }))
         .collect()
 }
 

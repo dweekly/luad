@@ -44,6 +44,8 @@ fn arguments_are_described_in_lua_terms() {
         ("sink(1, ...)", "sink(1.0, ...)"),
         ("sink({x, 'b', f(1)})", r#"sink({x, "b", f(1.0)})"#),
         ("sink({f(1), g(2), ...})", "sink({f(1.0), g(2.0), ...})"),
+        ("sink({}, {'a'})", r#"sink({}, {"a"})"#),
+        ("sink({{'a'}, {'b'}})", r#"sink({{"a"}, {"b"}})"#),
         ("sink({cmd = x})", "sink({cmd = x})"),
         (
             "local s = require 'os'.execute sink(s)",
@@ -135,11 +137,13 @@ fn tables_that_a_call_could_change_are_not_described() {
         panic!()
     };
     assert!(kept.starts_with(r#"sink({"a", 1.0"#) && kept.ends_with("f()})"));
-    assert_eq!(
-        sinks(&format!(
-            "local i = {{'a'}} G = i sink({{i, {rest} (f())}})"
-        )),
-        ["sink(<unsupported-value>)"]
+    let source = format!("local i = {{'a'}} G = i sink({{i, {rest} (f())}})");
+    let [changed] = &sinks(&source)[..] else {
+        panic!()
+    };
+    assert!(
+        changed.starts_with("sink({<unsupported-value>, 1.0"),
+        "{changed}"
     );
 }
 
@@ -526,10 +530,7 @@ fn an_open_argument_list_keeps_its_fixed_arguments() {
             Raw::encode_iabc(Op::Return, 0, 1, 0),
         ]
     });
-    assert_eq!(
-        expressions(&chunk),
-        ["f()", r#"sink("x", <open-result-window>)"#]
-    );
+    assert_eq!(expressions(&chunk), ["f()", r#"sink("x", <overwritten>)"#]);
 
     // A jump reaches the call without running the instruction before it.
     let chunk = chunk_with(&["sink", "f"], |k| {
@@ -629,13 +630,66 @@ fn a_table_stored_by_unusual_code_is_not_private() {
             abc(Op::Return, 0, 1, 0),
         ]
     });
-    for chunk in [stored, captured, copied, rewritten, late] {
+    // A second register holds the list while it is written, and then changes it.
+    let held = chunk_with(&["a", "b", "sink"], |k| {
+        vec![
+            abc(Op::NewTable, 0, 1, 0),
+            abc(Op::Move, 2, 0, 0),
+            abx(Op::LoadK, 1, k("a")),
+            abc(Op::SetList, 0, 1, 1),
+            abc(Op::SetTable, 2, 256 + k("a") as u16, 256 + k("b") as u16),
+            abx(Op::GetGlobal, 1, k("sink")),
+            abc(Op::Move, 2, 0, 0),
+            abc(Op::Call, 1, 2, 1),
+            abc(Op::Return, 0, 1, 0),
+        ]
+    });
+    // `f` is a C function that changes its argument. Lua goes on after such a tail call.
+    let tail = chunk_with(&["a", "f", "sink"], |k| {
+        vec![
+            abc(Op::NewTable, 0, 1, 0),
+            abx(Op::LoadK, 1, k("a")),
+            abc(Op::SetList, 0, 1, 1),
+            abx(Op::GetGlobal, 2, k("f")),
+            abc(Op::Move, 3, 0, 0),
+            abc(Op::TailCall, 2, 2, 0),
+            abc(Op::NewTable, 1, 0, 0),
+            abc(Op::SetList, 1, 0, 1),
+            abx(Op::GetGlobal, 1, k("sink")),
+            abc(Op::Move, 2, 0, 0),
+            abc(Op::Call, 1, 2, 1),
+            abc(Op::Return, 0, 1, 0),
+        ]
+    });
+    for chunk in [stored, captured, copied, rewritten, late, held, tail] {
         let last = expressions(&chunk).pop().unwrap();
         assert!(
             last.starts_with("sink(") && !last.contains("\"a\""),
             "{last}"
         );
     }
+}
+
+/// A table inside itself has no finite description, so the inner one is not described.
+#[test]
+fn a_table_that_holds_itself_is_not_described_inside() {
+    assert_eq!(
+        sinks("local t = {} local o = {t} t.k = o t.x = 'a' sink(t)"),
+        [r#"sink({k = {<unsupported-value>}, x = "a", <more>})"#]
+    );
+    assert_eq!(
+        sinks("local i = {} local t = {i, 'a'} local function g() return t end i.k = 1 sink(t)"),
+        [r#"sink({<unsupported-value>, "a"})"#]
+    );
+    assert_eq!(
+        sinks("local i = {} local t = {i, x and 'v' or 'q', 'a'} i.k = 1 sink(t)"),
+        [r#"sink({<unsupported-value>, <"v" | "q">, "a"})"#]
+    );
+    // Writing one table leaves another that nothing else refers to as it was.
+    assert_eq!(
+        sinks("local t = {'a', x or y} local o = {} o.k = 1 o.l = 2 sink(t, o)"),
+        [r#"sink({"a", <x | y>}, {k = 1.0, l = 2.0})"#]
+    );
 }
 
 /// `0` and `-0` are the same key, so the second write replaces the first.
@@ -688,7 +742,7 @@ fn results_left_behind_by_a_table_are_single_values() {
             abc(Op::Return, 0, 1, 0),
         ]
     });
-    assert_eq!(expressions(&chunk), ["f()", "sink(<open-result-window>)"]);
+    assert_eq!(expressions(&chunk), ["f()", "sink(<overwritten>)"]);
 }
 
 /// Without a name for its function, a call has to be in the count of those that could match.

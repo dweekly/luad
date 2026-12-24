@@ -6,8 +6,30 @@ use std::sync::{Arc, OnceLock};
 use crate::diagnostic::{Diagnostic, DiagnosticCategory};
 use crate::id::{ProtoPath, StableId};
 use crate::limits::{ParseMode, ResourceLimits};
+use crate::model::ConstantValue;
 use crate::provenance::SourceLocation;
 use crate::raw_hex::RawHex;
+
+/// The order of the bytes in a chunk's integers, numbers and instruction words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ByteOrder {
+    /// Least significant byte first, as on x86 and ARM.
+    #[default]
+    Little,
+    /// Most significant byte first, as on s390x and many MIPS and PowerPC systems.
+    Big,
+}
+
+impl ByteOrder {
+    /// The value Lua 5.1 and 5.2 headers give this order, and `validated_layout` shows.
+    #[must_use]
+    pub fn header_byte(self) -> u8 {
+        match self {
+            Self::Little => 1,
+            Self::Big => 0,
+        }
+    }
+}
 
 /// A bounds-checked cursor reading over input bytes.
 pub struct SafeReader<'a> {
@@ -16,6 +38,7 @@ pub struct SafeReader<'a> {
     shared_data: OnceLock<Arc<[u8]>>,
     cursor: usize,
     base_offset: usize,
+    byte_order: ByteOrder,
     limits: ResourceLimits,
     mode: ParseMode,
     current_proto_path: ProtoPath,
@@ -44,6 +67,7 @@ impl<'a> SafeReader<'a> {
             shared_data: OnceLock::new(),
             cursor: 0,
             base_offset,
+            byte_order: ByteOrder::Little,
             limits,
             mode,
             current_proto_path: ProtoPath::root(),
@@ -251,46 +275,100 @@ impl<'a> SafeReader<'a> {
         Ok(bytes[0])
     }
 
-    /// Read 2 bytes as little-endian u16.
-    pub fn read_u16_le(&mut self) -> Result<u16, Diagnostic> {
-        let bytes = self.read_exact(2)?;
-        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    /// The location of the last `len` bytes read.
+    pub fn last_read(&self, len: usize) -> Result<SourceLocation, Diagnostic> {
+        self.source_since(self.cursor.saturating_sub(len))
     }
 
-    /// Read 4 bytes as little-endian u32.
-    pub fn read_u32_le(&mut self) -> Result<u32, Diagnostic> {
-        let bytes = self.read_exact(4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    /// The order in which multi-byte values are read. Little-endian until a header says otherwise.
+    #[must_use]
+    pub fn byte_order(&self) -> ByteOrder {
+        self.byte_order
     }
 
-    /// Read 8 bytes as little-endian u64.
-    pub fn read_u64_le(&mut self) -> Result<u64, Diagnostic> {
-        let bytes = self.read_exact(8)?;
-        Ok(u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]))
+    /// Read every following multi-byte value in `order`.
+    pub fn set_byte_order(&mut self, order: ByteOrder) {
+        self.byte_order = order;
     }
 
-    /// Read 4 bytes as little-endian i32.
-    pub fn read_i32_le(&mut self) -> Result<i32, Diagnostic> {
-        let bytes = self.read_exact(4)?;
-        Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    /// Read big-endian from here on if the next bytes are `big`, the big-endian form of a
+    /// number that the header stores to show its byte order.
+    pub fn detect_big_endian(&mut self, big: &[u8]) {
+        if self.remaining_bytes().starts_with(big) {
+            self.byte_order = ByteOrder::Big;
+        }
     }
 
-    /// Read 8 bytes as little-endian i64.
-    pub fn read_i64_le(&mut self) -> Result<i64, Diagnostic> {
-        let bytes = self.read_exact(8)?;
-        Ok(i64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]))
+    /// Read `N` bytes, returned least significant first.
+    fn read_ordered<const N: usize>(&mut self) -> Result<[u8; N], Diagnostic> {
+        let mut bytes = [0; N];
+        bytes.copy_from_slice(self.read_exact(N)?);
+        if self.byte_order == ByteOrder::Big {
+            bytes.reverse();
+        }
+        Ok(bytes)
     }
 
-    /// Read 8 bytes as little-endian f64.
-    pub fn read_f64_le(&mut self) -> Result<f64, Diagnostic> {
-        let bytes = self.read_exact(8)?;
-        Ok(f64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]))
+    /// Read 2 bytes in the chunk's byte order as u16.
+    pub fn read_u16(&mut self) -> Result<u16, Diagnostic> {
+        Ok(u16::from_le_bytes(self.read_ordered()?))
+    }
+
+    /// Read 4 bytes in the chunk's byte order as u32.
+    pub fn read_u32(&mut self) -> Result<u32, Diagnostic> {
+        Ok(u32::from_le_bytes(self.read_ordered()?))
+    }
+
+    /// Read 8 bytes in the chunk's byte order as u64.
+    pub fn read_u64(&mut self) -> Result<u64, Diagnostic> {
+        Ok(u64::from_le_bytes(self.read_ordered()?))
+    }
+
+    /// Read 4 bytes in the chunk's byte order as i32.
+    pub fn read_i32(&mut self) -> Result<i32, Diagnostic> {
+        Ok(i32::from_le_bytes(self.read_ordered()?))
+    }
+
+    /// Read 8 bytes in the chunk's byte order as i64.
+    pub fn read_i64(&mut self) -> Result<i64, Diagnostic> {
+        Ok(i64::from_le_bytes(self.read_ordered()?))
+    }
+
+    /// Read 8 bytes in the chunk's byte order as f64.
+    pub fn read_f64(&mut self) -> Result<f64, Diagnostic> {
+        Ok(f64::from_le_bytes(self.read_ordered()?))
+    }
+
+    /// Read a 4- or 8-byte `lua_Integer` constant.
+    pub fn read_integer_constant(&mut self, width: u8) -> Result<ConstantValue, Diagnostic> {
+        let (val, raw_hex) = if width == 4 {
+            let value = self.read_i32()?;
+            (i64::from(value), hex::encode(value.to_le_bytes()))
+        } else {
+            let value = self.read_i64()?;
+            (value, hex::encode(value.to_le_bytes()))
+        };
+        Ok(ConstantValue::Integer { val, raw_hex })
+    }
+
+    /// Read a 4- or 8-byte IEEE-754 `lua_Number` constant.
+    pub fn read_float_constant(&mut self, width: u8) -> Result<ConstantValue, Diagnostic> {
+        let (val, raw_hex) = if width == 4 {
+            let bits = self.read_u32()?;
+            (
+                f64::from(f32::from_bits(bits)),
+                hex::encode(bits.to_le_bytes()),
+            )
+        } else {
+            let value = self.read_f64()?;
+            (value, hex::encode(value.to_le_bytes()))
+        };
+        Ok(ConstantValue::Float {
+            val,
+            raw_hex,
+            is_nan: val.is_nan(),
+            is_inf: val.is_infinite(),
+        })
     }
 
     /// Read Lua 5.4 variable-length integer (`loadUnsigned` / MSB-first 7-bit chunks terminated by bit 7 set).

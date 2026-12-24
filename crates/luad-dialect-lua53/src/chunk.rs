@@ -2,7 +2,9 @@
 
 use sha2::{Digest, Sha256};
 
+use luad_core::check_values::CheckValues;
 use luad_core::diagnostic::{Diagnostic, DiagnosticCategory, Verdict};
+use luad_core::dialect::SelectionMode;
 use luad_core::id::{ProtoPath, StableId};
 use luad_core::model::{
     AbsLineInfo, Chunk, Constant, ConstantValue, InstructionWord, LocalVar, LuaString, Prototype,
@@ -11,21 +13,39 @@ use luad_core::model::{
 use luad_core::provenance::SourceLocation;
 use luad_core::reader::SafeReader;
 
-use crate::header::parse_header_lua53;
+use crate::header::{parse_header_with, CHECK_VALUES_OFFSET};
 use crate::validator::validate_chunk_lua53;
 
 /// Decode an entire Lua 5.3 binary chunk.
 pub fn decode_chunk_lua53(reader: &mut SafeReader) -> Result<Chunk, Diagnostic> {
+    CheckValues::decode_either(reader, CHECK_VALUES_OFFSET, decode_with)
+}
+
+fn decode_with(reader: &mut SafeReader, prefer_byte_order: bool) -> Result<Chunk, Diagnostic> {
     let raw_input = reader.raw_data();
     let sha256 = hex::encode(Sha256::digest(raw_input));
     let byte_length = raw_input.len();
 
-    let header = parse_header_lua53(reader)?;
+    let header = parse_header_with(reader, prefer_byte_order)?;
+    let widths = Widths {
+        size_t: header.sizeof_sizet,
+        integer: header.lua_integer_size,
+        number: header.lua_number_size,
+    };
 
-    // Top-level closure sizeupvalues (usually 1 for _ENV)
-    let _closure_upvals = reader.read_u8()?;
-
-    let main_proto = load_proto_53(reader, &ProtoPath::root(), None, header.sizeof_sizet)?;
+    let closure_upvalues = usize::from(reader.read_u8()?);
+    let main_proto = load_proto_53(reader, &ProtoPath::root(), None, widths)?;
+    if header.luac_int == 0 && !fits_byte_order_header(closure_upvalues, &main_proto) {
+        let diag = Diagnostic::error(
+            "L53-HEADER-010",
+            DiagnosticCategory::Structure,
+            StableId::Chunk,
+            "Damaged header: it has no check values, and what follows is not a main function",
+        )
+        .with_source(header.source);
+        reader.record_diagnostic(diag.clone())?;
+        return Err(diag);
+    }
 
     // Check for trailing unparsed bytes
     let trailing_bytes = if reader.has_remaining() {
@@ -61,20 +81,27 @@ pub fn decode_chunk_lua53(reader: &mut SafeReader) -> Result<Chunk, Diagnostic> 
         Verdict::ValidForParser
     };
 
+    let mut layout = format!(
+        "int=4,sizet={},inst=4,lua_int={},num={},endian={}",
+        header.sizeof_sizet,
+        header.lua_integer_size,
+        header.lua_number_size,
+        reader.byte_order().header_byte()
+    );
+    if header.luac_int == 0 {
+        layout.push_str(",byte_order_byte=0");
+    }
     let interpretation = luad_core::dialect::ResolvedInterpretation {
         base_dialect: "lua5.3".to_string(),
         patch_or_oracle_version: Some("5.3.6".to_string()),
         profile: "lua5.3".to_string(),
         profile_version_or_hash: None,
-        validated_layout: Some(format!(
-            "int=4,sizet={},inst=4,lua_int=8,num=8,endian=1",
-            header.sizeof_sizet
-        )),
+        validated_layout: Some(layout),
         parse_mode: match reader.mode() {
             luad_core::limits::ParseMode::Strict => "strict".to_string(),
             luad_core::limits::ParseMode::Permissive => "permissive".to_string(),
         },
-        selection_mode: luad_core::dialect::SelectionMode::Detected,
+        selection_mode: SelectionMode::Detected,
         detection_evidence: "Lua 5.3 signature matched (0x1bLua, version 0x53)".to_string(),
     };
 
@@ -97,6 +124,46 @@ pub fn decode_chunk_lua53(reader: &mut SafeReader) -> Result<Chunk, Diagnostic> 
     Ok(chunk)
 }
 
+/// Byte widths that vary between Lua 5.3 builds.
+#[derive(Clone, Copy)]
+struct Widths {
+    size_t: u8,
+    integer: u8,
+    number: u8,
+}
+
+/// Whether what follows a byte-order byte is a main function as Lua writes it.
+///
+/// Without the check values, this is what tells a vendor's header from a damaged one: the
+/// upvalue count is stored twice, and a file name has no zero bytes.
+fn fits_byte_order_header(closure_upvalues: usize, main: &Prototype) -> bool {
+    let name = main.source_name.as_ref();
+    closure_upvalues == main.upvalues.len() && !name.is_some_and(|n| n.raw_bytes.contains(&0))
+}
+
+/// Read a string constant. The compiler never writes one without a value, and Lua would
+/// follow a null pointer when it uses it.
+fn load_constant_string_53(
+    reader: &mut SafeReader,
+    sizeof_sizet: u8,
+    path: &ProtoPath,
+    index: usize,
+) -> Result<LuaString, Diagnostic> {
+    let start = reader.cursor_offset();
+    if let Some(text) = load_string_53(reader, sizeof_sizet)? {
+        return Ok(text);
+    }
+    let diag = Diagnostic::error(
+        "L53-CONST-004",
+        DiagnosticCategory::Parse,
+        StableId::constant(path.clone(), index),
+        "String constant has no value",
+    )
+    .with_source(reader.source_since(start)?);
+    reader.record_diagnostic(diag.clone())?;
+    Err(diag)
+}
+
 fn load_string_53(
     reader: &mut SafeReader,
     sizeof_sizet: u8,
@@ -106,9 +173,9 @@ fn load_string_53(
     let size_byte = reader.read_u8()?;
     let size = if size_byte == 0xFF {
         if sizeof_sizet == 4 {
-            reader.read_u32_le()? as usize
+            reader.read_u32()? as usize
         } else {
-            reader.read_u64_le()? as usize
+            reader.read_u64()? as usize
         }
     } else {
         size_byte as usize
@@ -133,8 +200,9 @@ fn load_proto_53(
     reader: &mut SafeReader,
     path: &ProtoPath,
     parent_source: Option<&LuaString>,
-    sizeof_sizet: u8,
+    widths: Widths,
 ) -> Result<Prototype, Diagnostic> {
+    let sizeof_sizet = widths.size_t;
     let start_cursor = reader.cursor_offset();
 
     // 1. Source name
@@ -142,8 +210,8 @@ fn load_proto_53(
     let source_name = source_name_opt.or_else(|| parent_source.cloned());
 
     // 2. Lines & parameters
-    let linedefined = reader.read_i32_le()? as usize;
-    let lastlinedefined = reader.read_i32_le()? as usize;
+    let linedefined = reader.read_i32()? as usize;
+    let lastlinedefined = reader.read_i32()? as usize;
     let numparams = reader.read_u8()?;
     let is_vararg = reader.read_u8()?;
     let maxstacksize = reader.read_u8()?;
@@ -151,7 +219,7 @@ fn load_proto_53(
     // 3. Instructions
     let sizecode_pos = reader.position();
     let sizecode_cursor = reader.cursor_offset();
-    let sizecode = reader.read_i32_le()? as usize;
+    let sizecode = reader.read_i32()? as usize;
     let sizecode_raw = reader.slice_from_cursor(sizecode_cursor)?;
     let sizecode_loc = SourceLocation::new(sizecode_pos, sizecode_raw);
     if sizecode > reader.limits().max_instructions_per_proto {
@@ -169,7 +237,7 @@ fn load_proto_53(
     let mut instructions = Vec::with_capacity(reader.safe_capacity(sizecode, 4));
     for pc in 0..sizecode {
         let inst_cursor = reader.cursor_offset();
-        let word = reader.read_u32_le()?;
+        let word = reader.read_u32()?;
         let source = reader.source_since(inst_cursor)?;
         instructions.push(InstructionWord {
             id: StableId::instruction(path.clone(), pc),
@@ -184,7 +252,7 @@ fn load_proto_53(
     // 4. Constants
     let sizek_pos = reader.position();
     let sizek_cursor = reader.cursor_offset();
-    let sizek = reader.read_i32_le()? as usize;
+    let sizek = reader.read_i32()? as usize;
     let sizek_raw = reader.slice_from_cursor(sizek_cursor)?;
     let sizek_loc = SourceLocation::new(sizek_pos, sizek_raw);
     if sizek > reader.limits().max_constants_per_proto {
@@ -210,34 +278,16 @@ fn load_proto_53(
                 let b = reader.read_u8()?;
                 ConstantValue::Boolean(b != 0)
             }
-            3 => {
-                let f_val = reader.read_f64_le()?;
-                ConstantValue::Float {
-                    val: f_val,
-                    raw_hex: hex::encode(f_val.to_le_bytes()),
-                    is_nan: f_val.is_nan(),
-                    is_inf: f_val.is_infinite(),
-                }
-            }
-            19 => {
-                let ival = reader.read_i64_le()?;
-                ConstantValue::Integer {
-                    val: ival,
-                    raw_hex: hex::encode(ival.to_le_bytes()),
-                }
-            }
-
-            4 => {
-                let s_opt = load_string_53(reader, sizeof_sizet)?;
-                s_opt
-                    .map(ConstantValue::ShortString)
-                    .unwrap_or(ConstantValue::Nil)
-            }
+            3 => reader.read_float_constant(widths.number)?,
+            19 => reader.read_integer_constant(widths.integer)?,
+            4 => ConstantValue::ShortString(load_constant_string_53(
+                reader,
+                sizeof_sizet,
+                path,
+                idx,
+            )?),
             20 => {
-                let s_opt = load_string_53(reader, sizeof_sizet)?;
-                s_opt
-                    .map(ConstantValue::LongString)
-                    .unwrap_or(ConstantValue::Nil)
+                ConstantValue::LongString(load_constant_string_53(reader, sizeof_sizet, path, idx)?)
             }
             other => {
                 let diag = Diagnostic::error(
@@ -264,7 +314,7 @@ fn load_proto_53(
     // 5. Upvalues
     let sizeupvalues_pos = reader.position();
     let sizeupvalues_cursor = reader.cursor_offset();
-    let sizeupvalues = reader.read_i32_le()? as usize;
+    let sizeupvalues = reader.read_i32()? as usize;
     let sizeupvalues_raw = reader.slice_from_cursor(sizeupvalues_cursor)?;
     let sizeupvalues_loc = SourceLocation::new(sizeupvalues_pos, sizeupvalues_raw);
     if sizeupvalues > reader.limits().max_upvalues_per_proto {
@@ -299,7 +349,7 @@ fn load_proto_53(
     // 6. Child Prototypes
     let sizep_pos = reader.position();
     let sizep_cursor = reader.cursor_offset();
-    let sizep = reader.read_i32_le()? as usize;
+    let sizep = reader.read_i32()? as usize;
     let sizep_raw = reader.slice_from_cursor(sizep_cursor)?;
     let sizep_loc = SourceLocation::new(sizep_pos, sizep_raw);
     if sizep > reader.limits().max_total_prototypes {
@@ -317,36 +367,32 @@ fn load_proto_53(
     for child_idx in 0..sizep {
         let child_path = path.child(child_idx);
         let mut child_guard = reader.enter_proto(child_idx)?;
-        let child_proto = load_proto_53(
-            &mut child_guard,
-            &child_path,
-            source_name.as_ref(),
-            sizeof_sizet,
-        )?;
+        let child_proto =
+            load_proto_53(&mut child_guard, &child_path, source_name.as_ref(), widths)?;
         protos.push(child_proto);
     }
 
     // 7. Debug line info (each entry is an i32)
-    let sizelineinfo = reader.read_i32_le()? as usize;
+    let sizelineinfo = reader.read_i32()? as usize;
     let mut line_info = Vec::with_capacity(reader.safe_capacity(sizelineinfo, 4) * 4);
     let mut abs_line_info = Vec::with_capacity(reader.safe_capacity(sizelineinfo, 4));
     for pc in 0..sizelineinfo {
         let line_cursor = reader.cursor_offset();
-        let line = reader.read_i32_le()? as usize;
+        let line = reader.read_i32()? as usize;
         line_info.extend_from_slice(&(line as u32).to_le_bytes());
         let source = reader.source_since(line_cursor)?;
         abs_line_info.push(AbsLineInfo { pc, line, source });
     }
 
     // 8. Local variables
-    let sizelocvars = reader.read_i32_le()? as usize;
+    let sizelocvars = reader.read_i32()? as usize;
     let mut loc_vars = Vec::with_capacity(reader.safe_capacity(sizelocvars, 8));
     for idx in 0..sizelocvars {
         let loc_cursor = reader.cursor_offset();
         let varname =
             load_string_53(reader, sizeof_sizet)?.unwrap_or_else(|| LuaString::from_bytes(b"?"));
-        let startpc = reader.read_i32_le()? as usize;
-        let endpc = reader.read_i32_le()? as usize;
+        let startpc = reader.read_i32()? as usize;
+        let endpc = reader.read_i32()? as usize;
         let source = reader.source_since(loc_cursor)?;
 
         loc_vars.push(LocalVar {
@@ -360,7 +406,7 @@ fn load_proto_53(
     }
 
     // 9. Upvalue Names
-    let sizeupvalnames = reader.read_i32_le()? as usize;
+    let sizeupvalnames = reader.read_i32()? as usize;
     let mut upvalue_names = Vec::with_capacity(reader.safe_capacity(sizeupvalnames, 1));
     for idx in 0..sizeupvalnames {
         let name = load_string_53(reader, sizeof_sizet)?;

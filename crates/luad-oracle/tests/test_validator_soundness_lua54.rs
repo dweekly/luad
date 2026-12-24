@@ -1,6 +1,6 @@
 //! Validator soundness and complete diagnostic test coverage for Lua 5.4 (Gate V1).
 
-use luad_core::diagnostic::{Severity, Verdict};
+use luad_core::diagnostic::{Diagnostic, DiagnosticCategory, Severity, Verdict};
 use luad_core::id::{ProtoPath, StableId};
 use luad_core::limits::ParseMode;
 use luad_core::model::InstructionWord;
@@ -13,6 +13,227 @@ fn create_valid_dummy_chunk() -> luad_core::model::Chunk {
     let raw_bytes = get_fixture_bytes("lua5.4", "hello", false).expect("fixture failed");
     let mut reader = SafeReader::new(&raw_bytes);
     luad_dialect_lua54::decode_chunk_lua54(&mut reader).expect("clean decode")
+}
+
+fn word_at((pc, raw_word): (usize, u32)) -> InstructionWord {
+    InstructionWord {
+        id: StableId::instruction(ProtoPath::root(), pc),
+        pc,
+        raw_word,
+        standard_opcode: None,
+        raw_hex: hex::encode(raw_word.to_le_bytes()),
+        source: SourceLocation::new(pc * 4, &raw_word.to_le_bytes()),
+    }
+}
+
+/// Validates a function with 3 registers, 3 constants and these instructions.
+fn diagnostics(words: &[u32]) -> Vec<Diagnostic> {
+    let mut chunk = create_valid_dummy_chunk();
+    chunk.main_proto.maxstacksize = 3;
+    let constant = chunk.main_proto.constants[0].clone();
+    chunk.main_proto.constants = vec![constant; 3];
+    chunk.main_proto.instructions = words.iter().copied().enumerate().map(word_at).collect();
+    validate_chunk_lua54(&chunk).1
+}
+
+/// Distinct warnings, as decoding could have left them on a chunk.
+fn warnings(count: usize) -> Vec<Diagnostic> {
+    let warning = |pc| {
+        let target = StableId::instruction(ProtoPath::root(), pc);
+        Diagnostic::warning("L54-CHUNK-001", DiagnosticCategory::Structure, target, "w")
+    };
+    (0..count).map(warning).collect()
+}
+
+fn error_codes(words: &[u32]) -> Vec<String> {
+    diagnostics(words)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.code)
+        .collect()
+}
+
+#[test]
+fn empty_return_may_start_one_past_the_last_register_and_no_further() {
+    for (a, b, reported) in [(3, 1, false), (4, 1, true), (255, 1, true), (3, 2, true)] {
+        let word = RawInstruction54::encode_iabc(Opcode54::Return, a, b, 1, 0);
+        let found = error_codes(&[word]) == ["L54-VAL-REG-001"];
+        assert_eq!(found, reported, "RETURN {a} {b}");
+    }
+}
+
+#[test]
+fn companion_words_must_be_paired() {
+    use Opcode54 as Op;
+    let abc = RawInstruction54::encode_iabc;
+    let extra = RawInstruction54::encode_iax(Op::Extraarg, 1);
+    let add = abc(Op::Add, 0, 1, 2, 0);
+    let addk = abc(Op::Addk, 0, 1, 2, 0);
+    let mmbin = abc(Op::Mmbin, 1, 2, 6, 0);
+    let other = abc(Op::Move, 0, 1, 0, 0);
+    let long_list = abc(Op::Setlist, 0, 2, 44, 1);
+    let short_list = abc(Op::Setlist, 0, 2, 44, 0);
+    for paired in [[add, mmbin], [long_list, extra]] {
+        assert!(error_codes(&paired).is_empty());
+    }
+    // In [ADDK, MMBIN] both words are wrong: ADDK is completed by MMBINK.
+    let event = |c| abc(Op::Mmbin, 1, 2, c, 0);
+    for c in [6, 17] {
+        assert!(error_codes(&[add, event(c)]).is_empty(), "event {c}");
+    }
+    for (unpaired, faults) in [
+        ([add, event(5)], 1),
+        ([add, event(18)], 1),
+        ([add, event(255)], 1),
+        ([add, other], 1),
+        ([other, mmbin], 1),
+        ([addk, mmbin], 2),
+        ([long_list, other], 1),
+        ([short_list, extra], 1),
+        ([abc(Op::Newtable, 0, 0, 0, 0), other], 1),
+    ] {
+        let expected = vec!["L54-VAL-COMPANION-001"; faults];
+        assert_eq!(error_codes(&unpaired), expected);
+    }
+}
+
+#[test]
+fn loops_and_table_sizes_must_be_possible() {
+    let abc = RawInstruction54::encode_iabc;
+    let abx = RawInstruction54::encode_iabx;
+    let ret = abc(Opcode54::Return0, 0, 0, 0, 0);
+    // A loop needs more than the 3 registers here, which is reported apart.
+    let jumps = |words: &[u32]| {
+        let mut codes = error_codes(words);
+        codes.retain(|code| code != "L54-VAL-REG-001");
+        codes
+    };
+    for op in [
+        Opcode54::Forloop,
+        Opcode54::Forprep,
+        Opcode54::Tforprep,
+        Opcode54::Tforloop,
+    ] {
+        assert_eq!(jumps(&[abx(op, 0, 9), ret]), ["L54-VAL-JUMP-001"]);
+        assert!(jumps(&[ret, abx(op, 0, 0), ret, ret]).is_empty());
+    }
+    let table = |b| {
+        let extension = RawInstruction54::encode_iax(Opcode54::Extraarg, 0);
+        error_codes(&[abc(Opcode54::Newtable, 0, b, 0, 0), extension, ret])
+    };
+    assert!(table(31).is_empty());
+    assert_eq!(table(32), ["L54-VAL-TABLE-001"]);
+    let array = |high| {
+        let extension = RawInstruction54::encode_iax(Opcode54::Extraarg, high);
+        error_codes(&[abc(Opcode54::Newtable, 0, 0, 255, 1), extension, ret])
+    };
+    assert!(array(0x7f_ffff).is_empty());
+    assert_eq!(array(0x80_0000), ["L54-VAL-TABLE-001"]);
+}
+
+#[test]
+fn a_child_function_may_only_capture_variables_that_exist() {
+    let source = "local a; return function() return a, print end";
+    let mut chunk = luad_oracle::compile_and_parse_lua54(source, false).unwrap();
+    let codes = |chunk: &luad_core::model::Chunk| {
+        let (_, diagnostics) = validate_chunk_lua54(chunk);
+        diagnostics
+            .iter()
+            .map(|d| d.code.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(codes(&chunk).is_empty());
+    let captures: Vec<u8> = chunk.main_proto.protos[0]
+        .upvalues
+        .iter()
+        .map(|upvalue| upvalue.instack)
+        .collect();
+    assert_eq!(captures, [1, 0]);
+    for (index, missing) in [(0, chunk.main_proto.maxstacksize), (1, 1)] {
+        let upvalue = &mut chunk.main_proto.protos[0].upvalues[index];
+        let original = std::mem::replace(&mut upvalue.idx, missing);
+        assert_eq!(codes(&chunk), ["L54-VAL-UPVAL-001"]);
+        chunk.main_proto.protos[0].upvalues[index].idx = original;
+    }
+}
+
+#[test]
+fn impossible_instructions_are_listed_without_invented_facts() {
+    let abc = RawInstruction54::encode_iabc;
+    let abx = RawInstruction54::encode_iabx;
+    let mut chunk = create_valid_dummy_chunk();
+    let words = [
+        abc(Opcode54::Mmbin, 0, 0, 255, 0),
+        abx(Opcode54::Forprep, 0, 9),
+        abx(Opcode54::Tforprep, 0, 9),
+        abx(Opcode54::Forloop, 0, 9),
+        abc(Opcode54::Newtable, 0, 1, 44, 1),
+        abc(Opcode54::Return0, 0, 0, 0, 0),
+    ];
+    chunk.main_proto.instructions = words.into_iter().enumerate().map(word_at).collect();
+    let listing = luad_dialect_lua54::disassemble_proto_lua54(&chunk.main_proto);
+    for instruction in listing.instructions {
+        let facts = (
+            instruction.comment.as_deref().unwrap_or(""),
+            instruction.jump_target,
+            instruction.metamethod,
+        );
+        assert_eq!(facts, ("", None, None), "{}", instruction.mnemonic);
+    }
+    // An event that exists keeps its name, although no compiler pairs it with MMBIN.
+    chunk.main_proto.instructions[0].raw_word = abc(Opcode54::Mmbin, 0, 0, 22, 0);
+    let listing = luad_dialect_lua54::disassemble_proto_lua54(&chunk.main_proto);
+    assert_eq!(
+        listing.instructions[0].metamethod.as_deref(),
+        Some("__concat")
+    );
+}
+
+#[test]
+fn a_string_constant_needs_a_value() {
+    let bytes = luad_oracle::compile_source_lua54("return 'abcdefgh'", true).unwrap();
+    let at = bytes
+        .windows(8)
+        .position(|part| part == b"abcdefgh")
+        .unwrap();
+    let mut without_value = bytes[..at].to_vec();
+    without_value[at - 1] = 0x80;
+    without_value.extend(&bytes[at + 8..]);
+    let mut reader = SafeReader::new(&without_value);
+    let codes: Vec<String> = match luad_dialect_lua54::decode_chunk_lua54(&mut reader) {
+        Ok(chunk) => chunk
+            .diagnostics
+            .iter()
+            .map(|d| d.code.to_string())
+            .collect(),
+        Err(diagnostic) => vec![diagnostic.code.to_string()],
+    };
+    assert_eq!(codes, ["L54-CONST-003"]);
+}
+
+#[test]
+fn constant_operands_must_exist() {
+    use Opcode54 as Op;
+    let abc = RawInstruction54::encode_iabc;
+    for (good, bad) in [
+        (abc(Op::Gettabup, 0, 0, 2, 0), abc(Op::Gettabup, 0, 0, 3, 0)),
+        (abc(Op::Getfield, 0, 0, 2, 0), abc(Op::Getfield, 0, 0, 3, 0)),
+        (abc(Op::Setfield, 0, 2, 0, 0), abc(Op::Setfield, 0, 3, 0, 0)),
+        (abc(Op::Setfield, 0, 0, 2, 1), abc(Op::Setfield, 0, 0, 3, 1)),
+        (abc(Op::Settabup, 0, 0, 2, 1), abc(Op::Settabup, 0, 0, 3, 1)),
+        (abc(Op::Eqk, 0, 2, 0, 0), abc(Op::Eqk, 0, 3, 0, 0)),
+    ] {
+        assert!(error_codes(&[good]).is_empty());
+        assert_eq!(error_codes(&[bad]), ["L54-VAL-CONST-001"]);
+    }
+    let loadkx = |ax| {
+        error_codes(&[
+            RawInstruction54::encode_iabx(Op::Loadkx, 0, 0),
+            RawInstruction54::encode_iax(Op::Extraarg, ax),
+        ])
+    };
+    assert!(loadkx(2).is_empty());
+    assert_eq!(loadkx(3), ["L54-VAL-CONST-001"]);
 }
 
 #[test]
@@ -43,26 +264,35 @@ fn test_all_83_opcodes_parse_and_validate_without_false_positives() {
     child.protos = vec![];
     chunk.main_proto.protos = vec![child];
 
-    let mut insts = Vec::new();
+    // Companion words only mean something next to their owner, so each owner brings its own.
+    let mut words = Vec::new();
     for op_num in 0..=82 {
         let op = Opcode54::from_u8(op_num).unwrap_or_else(|| panic!("Opcode {op_num} must exist"));
         assert!(!op.name().is_empty());
-        let raw_word = match op.mode() {
+        let companion = match op {
+            Opcode54::Mmbin | Opcode54::Mmbini | Opcode54::Mmbink | Opcode54::Extraarg => continue,
+            Opcode54::Loadkx | Opcode54::Newtable => Some(Opcode54::Extraarg),
+            _ => op.metamethod_companion(),
+        };
+        words.push(match op.mode() {
             luad_dialect_lua54::OpMode54::IsJ => RawInstruction54::encode_isj(op, 0),
             luad_dialect_lua54::OpMode54::IAx => RawInstruction54::encode_iax(op, 0),
             luad_dialect_lua54::OpMode54::IABx => RawInstruction54::encode_iabx(op, 0, 0),
             luad_dialect_lua54::OpMode54::IAsBx => RawInstruction54::encode_iasbx(op, 0, 0),
             luad_dialect_lua54::OpMode54::IABC => RawInstruction54::encode_iabc(op, 0, 0, 0, 0),
-        };
-        insts.push(InstructionWord {
-            id: StableId::instruction(ProtoPath::root(), op_num as usize),
-            pc: op_num as usize,
-            raw_word,
-            standard_opcode: None,
-            raw_hex: hex::encode(raw_word.to_le_bytes()),
-            source: SourceLocation::new(0, &raw_word.to_le_bytes()),
         });
+        words.extend(companion.map(|c| match c {
+            Opcode54::Extraarg => RawInstruction54::encode_iax(c, 0),
+            _ => RawInstruction54::encode_iabc(c, 0, 0, 6, 0),
+        }));
     }
+    let present: std::collections::BTreeSet<_> = words
+        .iter()
+        .filter_map(|word| RawInstruction54::decode(*word).opcode)
+        .map(|op| op as u8)
+        .collect();
+    assert_eq!(present.len(), 83);
+    let insts = words.into_iter().enumerate().map(word_at).collect();
 
     chunk.main_proto.instructions = insts;
     let (verdict, diags) = validate_chunk_lua54(&chunk);
@@ -254,37 +484,9 @@ fn test_strict_mode_halts_early_permissive_accumulates_all() {
 #[test]
 fn test_diagnostic_exhaustion_must_never_authorize_invalid_bytecode() {
     let mut chunk = create_valid_dummy_chunk();
-    // maxstacksize = 2, so raw.a = 10 produces L54-VAL-REG-001 (Warning)
-    chunk.main_proto.maxstacksize = 2;
-
-    // 1. Exactly 10,000 warnings followed by an invalid opcode:
-    let mut insts = Vec::with_capacity(10_001);
-    let move_op = Opcode54::Move;
-    let raw_warn = RawInstruction54::encode_iabc(move_op, 10, 0, 0, 0);
-
-    for pc in 0..10_000 {
-        insts.push(InstructionWord {
-            id: StableId::instruction(ProtoPath::root(), pc),
-            pc,
-            raw_word: raw_warn,
-            standard_opcode: None,
-            raw_hex: hex::encode(raw_warn.to_le_bytes()),
-            source: SourceLocation::new(0, &raw_warn.to_le_bytes()),
-        });
-    }
-
-    // Invalid opcode at PC 10000:
-    let bad_raw = 0xFE; // opcode 254 (invalid)
-    insts.push(InstructionWord {
-        id: StableId::instruction(ProtoPath::root(), 10_000),
-        pc: 10_000,
-        raw_word: bad_raw,
-        standard_opcode: None,
-        raw_hex: hex::encode(bad_raw.to_le_bytes()),
-        source: SourceLocation::new(0, &bad_raw.to_le_bytes()),
-    });
-
-    chunk.main_proto.instructions = insts;
+    // 1. Exactly 10,000 warnings, and then an invalid opcode:
+    chunk.diagnostics = warnings(10_000);
+    chunk.main_proto.instructions = vec![word_at((0, 0xFE))];
 
     // Validation must return Verdict::Incomplete and CORE-LIMIT-003
     let (verdict, diags) = validate_chunk_lua54(&chunk);
@@ -313,12 +515,7 @@ fn test_diagnostic_exhaustion_must_never_authorize_invalid_bytecode() {
     // Negative Control: 9,999 warnings followed by invalid opcode
     // Validation finishes before limit and catches the invalid opcode as Invalid
     let mut neg_chunk = chunk.clone();
-    neg_chunk.main_proto.instructions.remove(0); // 9,999 warnings + 1 invalid opcode
-                                                 // Re-index PCs
-    for (i, inst) in neg_chunk.main_proto.instructions.iter_mut().enumerate() {
-        inst.pc = i;
-        inst.id = StableId::instruction(ProtoPath::root(), i);
-    }
+    neg_chunk.diagnostics = warnings(9_999);
 
     let (neg_verdict, neg_diags) = validate_chunk_lua54(&neg_chunk);
     assert_eq!(
@@ -339,36 +536,14 @@ fn test_diagnostic_exhaustion_must_never_authorize_invalid_bytecode() {
 #[test]
 fn test_diagnostic_truncation_preserves_error_and_rejects() {
     let mut chunk = create_valid_dummy_chunk();
-    chunk.main_proto.maxstacksize = 2;
     chunk.main_proto.constants = vec![]; // 0 constants
 
-    // 9,999 warning-producing instructions (R(10) >= maxstacksize 2)
-    let mut insts = Vec::with_capacity(10_000);
-    let raw_warn = RawInstruction54::encode_iabc(Opcode54::Move, 10, 0, 0, 0);
-
-    for pc in 0..9_999 {
-        insts.push(InstructionWord {
-            id: StableId::instruction(ProtoPath::root(), pc),
-            pc,
-            raw_word: raw_warn,
-            standard_opcode: None,
-            raw_hex: hex::encode(raw_warn.to_le_bytes()),
-            source: SourceLocation::new(0, &raw_warn.to_le_bytes()),
-        });
-    }
-
-    // 10,000th instruction produces BOTH a warning (R(10) >= 2) AND an error (LOADK K(999) with 0 constants)
-    let raw_both = RawInstruction54::encode_iabx(Opcode54::Loadk, 10, 999);
-    insts.push(InstructionWord {
-        id: StableId::instruction(ProtoPath::root(), 9_999),
-        pc: 9_999,
-        raw_word: raw_both,
-        standard_opcode: None,
-        raw_hex: hex::encode(raw_both.to_le_bytes()),
-        source: SourceLocation::new(0, &raw_both.to_le_bytes()),
-    });
-
-    chunk.main_proto.instructions = insts;
+    // 9,999 warnings, and then a LOADK whose register and constant are both missing, so the
+    // second of its errors is one more than the limit.
+    chunk.diagnostics = warnings(9_999);
+    chunk.main_proto.maxstacksize = 2;
+    let load = RawInstruction54::encode_iabx(Opcode54::Loadk, 10, 999);
+    chunk.main_proto.instructions = vec![word_at((0, load))];
 
     let (verdict, diags) = validate_chunk_lua54(&chunk);
 
@@ -376,7 +551,7 @@ fn test_diagnostic_truncation_preserves_error_and_rejects() {
     assert_eq!(
         verdict,
         Verdict::Invalid,
-        "Chunk with 9,999 warnings and 1 invalid-constant error must be Invalid, not ValidForAnalysis"
+        "Chunk with 9,999 warnings and an invalid-constant error must be Invalid, not ValidForAnalysis"
     );
 
     // The error L54-VAL-CONST-001 must NOT be discarded by diagnostic truncation!

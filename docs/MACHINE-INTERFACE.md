@@ -116,9 +116,9 @@ header is refused even though a nonfinite constant remains readable.
 
 ### Stream lifecycle and early termination
 
-Output writes to stdout are checked across all CLI output formats (incremental text, JSON, streaming JSONL, Graphviz DOT, schema dumps, diagnostic catalogs, and shell completions). When downstream consumers close the receiving pipe early (e.g. `head -n 1`, `grep -q`, or an early-exiting subscriber process), `luad` handles `io::ErrorKind::BrokenPipe` (`EPIPE`) by terminating quietly with exit code 0 (`ExitCode::Success`) without printing backtraces or diagnostics to stderr. Non-pipe output write errors (such as disk full or permission errors) return exit code 3 (`ExitCode::IoError`).
+Output writes to stdout are checked across all CLI output formats (incremental text, JSON, streaming JSONL, Graphviz DOT, schema dumps, diagnostic catalogs, and shell completions). When downstream consumers close the receiving pipe early (e.g. `head -n 1`, `grep -q`, or an early-exiting subscriber process), `luad` handles `io::ErrorKind::BrokenPipe` (`EPIPE`) by terminating quietly with exit code 0 (`ExitCode::Success`) without printing backtraces or diagnostics to stderr. The exception is a command that had finished its work and had only buffered output left to write: it exits with the code for its result. `convert` finishes its work first, so its exit code always says whether a file failed. Non-pipe output write errors (such as disk full or permission errors) return exit code 3 (`ExitCode::IoError`).
 
-Callers consuming streaming JSONL output (e.g. `luad export --format jsonl`) must note that an early-closed or abandoned stream will lack its terminal completion records (`file_end` and/or `export_end`), even though the process terminated cleanly with exit code 0. Consumers that require complete batch verification must assert the presence of terminal records in the stream.
+Callers consuming streaming JSONL output (e.g. `luad export --format jsonl`) must note that an early-closed or abandoned stream will lack its terminal completion records (`file_end` and/or `export_end`), even if the process exited 0. Consumers that require complete batch verification must assert the presence of terminal records in the stream.
 
 Structured disassembly, instruction effects and explanation are available only for the
 known Lua 5.1 profiles and Lua 5.4. On Lua 5.2/5.3/5.5, plain text disassembly without
@@ -139,7 +139,7 @@ corpus immutable during capture.
 
 | Code | Meaning |
 |---:|---|
-| 0 | Command completed successfully, or downstream consumer closed output pipe early |
+| 0 | Command completed successfully, or downstream consumer closed the output pipe before the command had finished |
 | 1 | Input was parsed but failed the requested validity condition |
 | 2 | Usage, selector, schema, or option error |
 | 3 | Input/output failure (file read failure, storage write failure, permission, etc.; non-pipe I/O) |
@@ -157,20 +157,20 @@ The following outcome rules apply at the process boundary:
 | Outcome | Exit | Stdout |
 |---|---:|---|
 | Successful command, including a query with zero matches | 0 | Complete output in the requested format |
-| Downstream closed output pipe early (`BrokenPipe`) | 0 | Truncated output up to pipe close point; no stderr commentary |
+| Downstream closed output pipe before the command had finished (`BrokenPipe`) | 0 | Truncated output up to pipe close point; no stderr commentary |
 | Parsed input with validation findings | 1 | Complete validation result |
 | `inspect`, `disasm` or `explain` on a chunk that fails validation | 1 | Complete output, which may be wrong; one explanatory line on stderr |
 | Parse failure after a format has been recognized, such as a truncated chunk body | 1 | Empty for single-input analysis commands |
 | Invalid predicate, selector, option, schema major, or command | 2 | Empty |
 | Input/output failure | 3 | Empty, except a framed batch export described below |
 | Unsupported, unrecognized, or ambiguous input format | 4 | Empty, except a framed batch export described below |
-| Resource ceiling reached | 5 | Empty, except a bounded export that reports truncation, and `inspect`, `disasm`, `explain` or `validate` when only validation hit its diagnostic limit |
+| Analysis limit that may have left something out (`ANA-LIMIT-003` to `ANA-LIMIT-005`) | 5 | Complete output of what was found, with a warning on stderr |
+| Resource ceiling reached | 5 | Empty, except a bounded export that reports truncation, and `inspect`, `disasm`, `explain` or `validate` when only validation hit its diagnostic limit. After `CORE-LIMIT-005`, `explain` and `disasm --effects` print nothing |
 | Internal defect | 6 | No result may be trusted |
 
 A chunk fails validation when it has an error-severity diagnostic. `inspect`, `disasm` and
 `explain` still print what they decoded, because a damaged file is often worth looking at,
-but they exit 1, or 5 if a limit stopped validation. `disasm` also exits 1 for an error
-that only disassembly finds, such as a Lua 5.4 constant index outside the pool. JSON
+but they exit 1, or 5 if a limit stopped validation. JSON
 `inspect` and `disasm` documents carry the errors in `diagnostics`, and text disassembly
 opens with a `; WARNING:` line. A common cause is vendor firmware that renumbers opcodes
 behind an ordinary header: the constants are right and the instructions are not.
@@ -209,6 +209,34 @@ the only values the decoder reads. A boolean stored as something other than 0 or
 (`L51-CONST-009`) and a string that doesn't end in a zero byte (`L51-STR-002`) are warnings,
 because Lua loads both; luad reports the values Lua would use.
 
+Lua 5.2 to 5.4 files in a vendor's layout keep the stock dialect and profile names, because
+their instructions are stock. `interpretation.validated_layout` records what differs:
+
+| In `validated_layout` | Meaning | Seen in |
+|---|---|---|
+| `lua_int=4,num=4` | 4-byte integers and floats (`LUA_32BITS`), 5.3 only | EdgeTX |
+| `number_tag=5,string_tag=6` | Constants use OpenTX's type numbers, 5.2 only | OpenTX |
+| `byte_order_byte=0` | One byte replaces `LUAC_INT` and `LUAC_NUM`, which read as 0 in `header`; 5.3 and 5.4 | GL.iNet |
+
+OpenTX's header doesn't show its type numbers, so `selection_mode` is `inferred` for those
+files, even with `--dialect lua5.2`, and `detection_evidence` says why. Stock Lua never writes
+those numbers and would load such a constant as nil, but a damaged stock file can look like
+an OpenTX one.
+
+EdgeTX's desktop compiler declares a 4-byte `size_t` but writes 8-byte lengths for strings of
+254 bytes or more. luad reads the width that the header declares, so it normally refuses a
+file with such a string. In rare cases the bytes also fit the declared width, and luad then
+reports wrong constants. Files compiled on the radio aren't affected.
+
+Big-endian files are read like little-endian ones, and `validated_layout` says `endian=0`
+instead of `endian=1`. The two builds of one program decode to the same content:
+`raw_word` is the instruction as a number, `disasm` repeats that number in hexadecimal as the
+instruction's `raw_hex`, and every other `raw_hex` of an instruction or constant lists the bytes
+least significant first. A `source` holds the bytes as they are in the file. The one big-endian
+form that is refused is a header with a byte-order byte of 1.
+
+A 4-byte float decodes to the exact value it stores, so 0.1 prints as `0.10000000149011612`.
+
 Under `lua5.1-lnum32-tplink`, `raw_word`, `raw_hex` and `opcode_num` keep the stored values,
 instruction words in chunk JSON add `standard_opcode`, and
 `interpretation.profile_version_or_hash` identifies the mapping.
@@ -226,7 +254,7 @@ offsets still describe the whole file, and `detection_evidence` records the skip
 
 `--strict` requests fail-fast parsing or stricter validation where exposed. Without `--strict`, parsing is permissive where recovery is implemented. Strict and permissive interpretations can produce different object trees; persistent references must therefore include parse interpretation, not only input SHA-256.
 
-Default resource ceilings are part of `ResourceLimits` and may evolve before 1.0. Limit failures return exit code 5 rather than attempting an unbounded allocation or traversal. Besides per-prototype bounds, `max_total_instructions` (default 2,000,000) charges every prototype's declared code size to one chunk-wide budget before allocation; crossing it is `CORE-LIMIT-004`.
+Default resource ceilings are part of `ResourceLimits` and may evolve before 1.0. Limit failures return exit code 5 rather than attempting an unbounded allocation or traversal. Besides per-prototype bounds, `max_total_instructions` (default 2,000,000) charges every prototype's declared code size to one chunk-wide budget before allocation; crossing it is `CORE-LIMIT-004`. On Lua 5.4, repeated `CLOSURE` instructions may add at most 100,000 captures to the analysis of one file; past that it is `CORE-LIMIT-005`.
 
 ## Stable IDs
 
@@ -382,6 +410,14 @@ Owner instructions link forward to their companions; companion records link back
 to their owner. CFG block bounds remain physical while `instruction_pcs` lists only
 executable PCs.
 
+On Lua 5.4, an arithmetic or bitwise instruction and the `MMBIN`, `MMBINI` or `MMBINK`
+after it are one operation. Both report a write to the same register, but at most one of
+them makes it. The arithmetic instruction skips its companion when it can compute the
+result; otherwise the companion calls the metamethod with the values the registers held
+before the pair. If either raises an error, the pair stores no result. Control-flow
+blocks keep the two together rather than splitting at every operation, so count the pair
+as one definition.
+
 For Lua 5.1 `CLOSURE`, the structured operand's `resolved.id`, instruction `comment`,
 text suffix, and `instantiates` xref identify the same owner-relative child prototype.
 `Proto(i)` is the encoded child index within the owning prototype; it is not an
@@ -488,12 +524,57 @@ Closed members are discoverable from the corresponding schema. An operand that c
 be applied to its field is a usage error; it never degrades to an empty or unfiltered
 answer. Results use structural prototype order, then physical PC or constant order.
 
-Capture xrefs support both parent register/upvalue to child upvalue and child upvalue
-back to its binding evidence. Each Lua 5.1 closure site emits its own closure-owner and
-descriptor-instruction `binds` edges. The descriptor's `reads` edge identifies the
-site-specific parent register or upvalue, including when one child prototype is
-instantiated more than once. A convenience `upvalues` rendering can be added, but it
-must be a view of the same capture facts rather than a second analysis implementation.
+`==` matches every register in a reported range, such as a call's arguments. A range
+can run up to the stack top, as in `f(a, g())`. The file doesn't say where it ends, so it
+counts as covering every register from its start, and `!=` leaves the instruction out for all
+of them.
+
+Capture xrefs support both parent local/upvalue to child upvalue and child upvalue back to
+its binding evidence. A `local` ID there is the variable's position in the debug data, as
+everywhere else. A stripped function has no variables, so there the number is the register's.
+If the debug data has variables but none at the captured position, the parent's entries are
+left out. A record missing from damaged debug data can shift the variables after it. Each Lua 5.1 closure site emits its own closure-owner and descriptor-instruction `binds`
+edges. The descriptor's `reads` edge identifies the site-specific parent local or upvalue,
+including when one child prototype is instantiated more than once. A convenience `upvalues`
+rendering can be added, but it must be a view of the same capture facts rather than a second
+analysis implementation.
+
+### `convert`
+
+`luad convert FILE -o COPY [--size-t 4|8]` writes a Lua 5.1 chunk in the layout an unmodified
+little-endian `luac` uses: 8-byte floating-point numbers, standard opcode numbers and, by
+default, an 8-byte `size_t`. `--size-t 4` suits a 32-bit `luac`. The input can be any Lua 5.1
+profile luad reads, in either byte order, within the limits below.
+
+Function order, instructions, registers, constants and debug data are kept, so every
+`proto:…:pc:…` ID means the same thing in both files. Byte offsets and hashes can differ. A
+script line before the chunk and bytes after it are left out. Before writing, luad decodes
+the copy, compares it with the original, and applies the checks that Lua 5.1.5 makes when it
+loads a compiled file. Loading is all those checks cover: `luac -l` also prints upvalue names,
+and crashes on a loadable file that lists only some of them. Compilers don't write such files.
+
+Whole numbers that OpenWrt's compiler stored as integers become floating-point numbers of
+the same value. A file has no faithful copy, and `convert` exits 4, when it holds an integer
+beyond 2^53, uses numbers that aren't 8 bytes wide, or was built for integer-only
+arithmetic. It also exits 4 when Lua 5.1.5 would refuse to load the copy, which can happen to
+a file that `validate` passes: Lua's loader has rules about code that never runs. An existing
+output file is never overwritten: that exits 3. Other failures use the exit codes of every
+command that reads a chunk, such as 1 for an invalid chunk and 5 for a resource limit.
+None of these creates `COPY`, with three exceptions. If the copy was made and only the message
+on stdout couldn't be written, the complete copy stays, and the exit code is 3, or 0 for a
+closed pipe. If luad is killed while it writes, `COPY` can be incomplete. The same goes for a
+failed write, exit code 3, if luad can't delete what it wrote. Delete an incomplete `COPY`
+before trying again, because luad won't overwrite it. The copy gets your default file
+permissions, not those of `FILE`. There is no JSON
+output.
+
+`luad convert FOLDER -o COPIES` does the same for every compiled Lua 5.1 file below `FOLDER`
+and writes each copy to the same place below `COPIES`, which must not exist yet. Files are
+found by how they start, whatever their name, without following links inside the folder. Each file's format is worked out separately unless `--dialect` names one.
+A file that can't be converted is reported on stderr, the others are still written, and the
+exit code is that of the first failure. `COPIES` then stays, with the copies that were made.
+A folder without compiled Lua exits 1 and creates nothing. Nothing else should change either
+folder while luad runs: it doesn't guard against files or links swapped in meanwhile.
 
 ### `callees`
 
@@ -534,10 +615,29 @@ Relations through global stores share a budget for the evidence they copy from t
 A relation past the budget keeps its result and is marked `evidence_incomplete: true`; it cites
 the one store without the instructions behind the stored value, or none of several stores.
 
-`xrefs`, `call.target` and `callee` queries, and the `xref` export family list only calls whose
-target is known. If an analysis limit left the target of any call unknown, they carry an
-`ANA-LIMIT-004` diagnostic, set `is_truncated: true` where the format has it, and exit 5. A
-lookup that calls cannot answer, such as `xrefs --to-string`, is not affected.
+When a limit stops an analysis, what depends on it is unknown for the same reason, also in the
+functions nested inside. `callees`, `callgraph` and `origins` give the reason with each call: it
+is `analysis-limit`, `path-limit` or another that ends in `-limit`. (`path-limit` is a path of
+more than 32 names, or a module name of more than 1,024 bytes with its escapes.) Output that
+lists only what is known has no place for the reason. If a limit may have changed it, it carries
+a diagnostic, sets `is_truncated: true` where the format has it, and exits 5. For one file,
+`-f jsonl` gives the number of diagnostics in its summary, and the warning is on stderr; use
+`-f json` for the diagnostic itself. The diagnostics are:
+
+- `ANA-LIMIT-004`: some calls have no target. Applies to `xrefs`, the `xref` export family,
+  cross-chunk links, and queries on `call.*` and `callee.*` fields.
+- `ANA-LIMIT-005`: some arguments have no origin. Applies to queries on `origin.kind`. One value
+  that is too large to describe, such as one with more than eight alternatives, does not cause
+  it: its kind is `unknown`.
+
+Once the analysis of any function stops, both cover every call in the file that has no target
+or an argument that is unknown or has an unknown alternative, because functions share captured
+values and globals. They can therefore count calls that the limit did not affect.
+
+A question that the limit cannot affect is not marked, such as `xrefs --to-string`, or a query
+for the limit itself, such as `call.reason == "analysis-limit"`. A query for `"path-limit"` is
+marked only if another limit may hide such a path. In `query -f json`,
+`is_truncated: true` without a `next_cursor` means that no further page exists.
 
 Resolved records also appear as `calls` xrefs from the call instruction to the child
 prototype. JSON uses the `callgraph` schema. JSONL and recursive export use
@@ -561,10 +661,10 @@ A name matches whole parts from the end, so `exec` finds `luci.sys.exec` but not
 - `last-part`: only the last part is known, as in `x.execute(...)` where `x` is not resolved.
 - `argument`: a function read from that name is passed on, as in `pcall(os.execute, cmd)`, or
   is one of the values a branch can pass on.
-- `unnamed`: the function has no known name. Listed only with `--unnamed`. Without it, `unnamed`
-  in the file record counts these calls by what is known about the function instead, such as
-  `parameter`, `call-result`, `loop-variable` or `numbered-field` for `t[1](...)`. Each could be a call to
-  the name.
+- `unnamed`: the function has no known name. Listed only with `--unnamed`. Either
+  way, `unnamed` in the file record counts these calls by what is known about the function,
+  such as `parameter`, `call-result`, `loop-variable` or `numbered-field` for `t[1](...)`.
+  Each could be a call to the name.
 
 `expression` joins the callee with its `origins`, so results of other calls appear in
 place. It looks like Lua but is not source: `param[0]` is the first parameter of the
@@ -650,19 +750,20 @@ alternatives across bounded definitions, and Lua unary and binary operations. `M
 remains an opcode fact with both operands; callers may recognize a string-format
 convention without `luad` asserting runtime formatting semantics. Constant-key table
 literals emit deterministically ordered fields and retain partial reconstruction with
-`incomplete: true`. Once something outside the prototype holds the table -- it was passed to
-a callee, or stored to a global or an upvalue -- a field written before that point is not a
-fact at a later call site, because the holder may have written the same key; only fields
-written after the last such point are reported, and the escape marks the contents
-`incomplete` whether or not a field was dropped, since the holder may have added a key this
-prototype never writes. A closure that captures the table, a method call on it, and a store
-of it into another table are also such points. Once one has happened, every later call
-counts as another, and so does a write to any table that isn't provably a different one. A
-write with a key `luad` can't determine drops the fields before it too, and a table inside a
-field becomes `unknown` once something that can reach it may have changed it. A
-table with no field left to report carries no contents at all. A list such as `{a, f()}`
-ends in an `open-result-window` entry, which stands for every value of the call or `...`
-named in its evidence. A call that cannot reach the table does not affect it.
+`incomplete: true`. Once something other than a register refers to the table, any later call
+may have changed it. That is so when the table was passed to a callee, captured by a closure, or
+stored in a global, an upvalue or another table. Only fields written after the last such call
+are reported, and the contents are `incomplete` whether or not a field was dropped, since the
+holder may have added a key this prototype never writes. Storing the table in a global or an
+upvalue counts as such a call. So does a write through a value loaded from elsewhere, which may
+be the table, and a write to the table under a key that is not a constant. A table with no
+field left to report carries no contents at all, and a field that holds a table which may have
+changed since is `unknown`. A call that cannot reach the table leaves its other fields as they
+were, but luad does not check whether it could reach a table inside one, so it forgets what those
+hold. A list that no other register, table, closure or variable refers to keeps its entries
+across a call, except entries that are tables. A list such as `{a, f()}` ends in an
+`open-result-window` entry, which stands for every value of the call or `...` named in its
+evidence.
 
 A `loop-variable` names the loop by the ID of its `FORPREP` or `TFORLOOP`. For `loop_kind:
 numeric`, `over` holds the start, limit and step. For `generic` it holds the iterator and its
@@ -684,8 +785,12 @@ is not determinable, such as a call result or a loop variable, because a field c
 named without naming its key. A reconstructed key carries no constant id, since it is a
 reaching definition of a register rather than the instruction's own operand.
 
-`control-flow-conflict` is reserved for a loop-carried value widened at the iteration bound,
-where the set of reaching definitions is not finite. Exceeding the option budget
+`control-flow-conflict` is reserved for a value that a loop keeps changing. luad gives it up
+after a fixed number of changes, although it may have settled later. A loop that only passes
+the same value from one register to another does not change it. A table write through such a
+value, through one that a limit left unknown, or through one loaded from a table, a global or an
+upvalue, may be to any table in a register, so the contents of all of them become unknown,
+except as a table literal, whose fields follow the rules above. Exceeding the option budget
 (`MAX_ALTERNATIVES = 8`), dynamic keys, mutable or ambiguous captures, varargs, aliasing
 boundaries, unreachable code, and analysis limits remain distinct machine-visible reasons.
 
@@ -713,8 +818,12 @@ A limit can stop the analysis of a function before its accesses are found. The p
 has `parameter_fields_incomplete: true`, and the output carries one `ANA-LIMIT-003` diagnostic
 that says how many functions are affected. `origins` and `export` exit 5, and the `origins`
 summary record and the `export` `file_end` record have `is_truncated: true`. The flag means
-that accesses may be missing: it is set for a function that has a parameter and reads or writes
-any table by a constant key, even if that table did not come from the parameter.
+that accesses may be missing. If the analysis stopped in the function itself, it is set when the
+function has a parameter and reads or writes any table by a constant key, even if that table did
+not come from the parameter. It is also set when a constant key is read or written below a
+field of the parameter that a limit left unknown: its path is more than 24 keys long, or its key
+is a captured value that a limit hides. If a limit stopped the search for the variables that
+inner functions change, any table that a limit left unknown counts.
 
 One file also has a budget for the arguments it reports. A call past that budget still lists
 its arguments, each `unknown` with the reason `analysis-limit`. Past another 500,000 such
@@ -763,7 +872,14 @@ The existing exact literal `require` form can establish its module label. Fresh
 post-call definitions and live locals below A retain their own facts. Lua 5.1
 TFORLOOP invokes its iterator from A+3 and may update A+2, so analysis conservatively
 invalidates from A+2. Iterator/state inputs A and A+1 remain available. The separate
-Lua 5.4 jump-only TFORLOOP does not acquire this call effect.
+Lua 5.4 TFORLOOP, which tests A+4 and copies it to A+2 without calling, does not
+acquire this call effect.
+
+A live local below A does not survive the call when a closure that writes it exists by then.
+From the `CLOSURE` that captures the register until a `CLOSE` of it, every CALL, TAILCALL and
+TFORLOOP makes the register `mutable-capture`, whatever the call names, because the closure may
+have been stored or passed on. A new definition after the call is kept until the next call.
+Writes in closures nested inside the captured one count as well.
 
 A capture overlapping a reachable CALL, TFORLOOP or TAILCALL invalidation cannot retain
 its earlier value. Non-executable companion words and unreachable calls do not supply
@@ -1006,7 +1122,8 @@ path-qualified in both its records and stderr.
 `files_succeeded`, `files_skipped`, and `files_failed`, where processed equals the sum of
 the three outcomes. Its absence means the stream is incomplete.
 
-Default process status is zero when at least one input succeeds. `--strict` exits
+Default process status is zero when at least one input succeeds, and 5 when an analysis limit
+may have left something out of any of them. `--strict` exits
 nonzero when any input is skipped or failed, after emitting the complete framed stream.
 Zero successful inputs are always nonzero. Stderr ends with a deterministic summary in
 the form `N exported, N skipped, N failed`; stdout remains JSONL only.
@@ -1036,7 +1153,8 @@ file becomes an apparently clean zero-match result.
 Predicate syntax errors fail closed immediately with exit code 2 (`UsageError`) and empty stdout
 before processing any input artifacts.
 
-Default process exit status is 0 when at least one input succeeds. `--strict` exits with
+Default process exit status is 0 when at least one input succeeds, and 5 when an analysis limit
+may have left out matches in any of them. `--strict` exits with
 exit code 1 (`InvalidInput`) when any input is skipped or failed. Zero successful inputs
 always return exit code 1. Stderr concludes with `N queried, N skipped, N failed (N matches)`.
 

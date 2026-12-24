@@ -1055,7 +1055,7 @@
                   "type": "boolean"
                 },
                 "raw_hex": {
-                  "description": "Exact encoded float bytes (4 or 8), in the declared layout's byte order.",
+                  "description": "Exact encoded float bytes (4 or 8), least significant first.",
                   "type": "string"
                 },
                 "val": {
@@ -2773,7 +2773,7 @@
           ]
         },
         {
-          "description": "Several known profiles share the header, and only this one passed validation.",
+          "description": "The header leaves the format open, and the rest of the file points to this one.",
           "type": "string",
           "enum": [
             "inferred"

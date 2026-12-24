@@ -625,3 +625,43 @@ fn test_call_frame_ordinary_require_result_and_live_capture_remain_exact() {
         );
     }
 }
+
+#[test]
+fn a_call_forgets_a_function_variable_that_a_closure_can_change() {
+    let source = r#"
+local resolve = net.first
+resolve()
+pcall(function() resolve = net.second end)
+resolve()
+"#;
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let analysis = luad_analysis::analyze_chunk_callees(&chunk);
+    let calls = &analysis.prototypes[0].calls;
+    assert_eq!(calls.len(), 3);
+    let before = format!("{:?}", calls[0].resolution);
+    let after = format!("{:?}", calls[2].resolution);
+    assert!(before.contains("first"), "{before}");
+    assert!(after.contains("MutableCapture"), "{after}");
+}
+
+#[test]
+fn a_variable_in_the_register_of_a_finished_one_keeps_its_function() {
+    let source = "do local x local function set() x = 1 end end
+        local function f() end
+        local function read() return f end
+        read() f()";
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let analysis = luad_analysis::analyze_chunk_callees(&chunk);
+    let calls = &analysis.prototypes[0].calls;
+    let last = format!("{:?}", calls[1].resolution);
+    assert!(last.contains("Prototype"), "{last}");
+    // A function that assigns only through one nested in it changes the variable as well.
+    let source = "local f = net.first
+        local function outer() return function() f = net.second end end
+        outer()() f()";
+    let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let analysis = luad_analysis::analyze_chunk_callees(&chunk);
+    let calls = &analysis.prototypes[0].calls;
+    let last = format!("{:?}", calls.last().expect("a call").resolution);
+    assert!(last.contains("MutableCapture"), "{last}");
+}

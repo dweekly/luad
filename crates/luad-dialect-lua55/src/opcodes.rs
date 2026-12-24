@@ -62,8 +62,8 @@ pub enum Opcode55 {
     Bandk = 29,
     Bork = 30,
     Bxork = 31,
-    Shri = 32,
-    Shli = 33,
+    Shli = 32,
+    Shri = 33,
     Add = 34,
     Sub = 35,
     Mul = 36,
@@ -154,8 +154,8 @@ impl Opcode55 {
             29 => Some(Self::Bandk),
             30 => Some(Self::Bork),
             31 => Some(Self::Bxork),
-            32 => Some(Self::Shri),
-            33 => Some(Self::Shli),
+            32 => Some(Self::Shli),
+            33 => Some(Self::Shri),
             34 => Some(Self::Add),
             35 => Some(Self::Sub),
             36 => Some(Self::Mul),
@@ -302,6 +302,40 @@ impl Opcode55 {
         }
     }
 
+    /// Metamethod instruction that must follow an arithmetic or bitwise instruction.
+    ///
+    /// The arithmetic instruction skips it when it can compute the result itself, so the
+    /// two words are one operation.
+    #[must_use]
+    pub fn metamethod_companion(self) -> Option<Self> {
+        match self {
+            Self::Addi | Self::Shri | Self::Shli => Some(Self::Mmbini),
+            Self::Addk
+            | Self::Subk
+            | Self::Mulk
+            | Self::Modk
+            | Self::Powk
+            | Self::Divk
+            | Self::Idivk
+            | Self::Bandk
+            | Self::Bork
+            | Self::Bxork => Some(Self::Mmbink),
+            Self::Add
+            | Self::Sub
+            | Self::Mul
+            | Self::Mod
+            | Self::Pow
+            | Self::Div
+            | Self::Idiv
+            | Self::Band
+            | Self::Bor
+            | Self::Bxor
+            | Self::Shl
+            | Self::Shr => Some(Self::Mmbin),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub const fn mode(self) -> OpMode55 {
         match self {
@@ -324,7 +358,7 @@ impl Opcode55 {
             Self::Settable => OpMode55::IABC,
             Self::Seti => OpMode55::IABC,
             Self::Setfield => OpMode55::IABC,
-            Self::Newtable => OpMode55::IABC,
+            Self::Newtable => OpMode55::IvABC,
             Self::SelfOp => OpMode55::IABC,
             Self::Addi => OpMode55::IABC,
             Self::Addk => OpMode55::IABC,
@@ -513,6 +547,92 @@ impl RawInstruction55 {
             OpMode55::IsJ => Self::encode_isj(op, self.sj),
         };
         Some(word)
+    }
+
+    /// Operands as the official `luac -l` prints them, or `None` for an unknown opcode.
+    ///
+    /// Only the fields the instruction uses are included. Signed fields are decoded, and a
+    /// `k` suffix marks a set k bit where it is not an operand of its own.
+    #[must_use]
+    pub fn listing_operands(&self) -> Option<String> {
+        use Opcode55 as Op;
+        let suffix = if self.k != 0 { "k" } else { "" };
+        let (a, b, c, k) = (self.a, self.b, self.c, self.k);
+        Some(match self.opcode? {
+            Op::Loadkx
+            | Op::Loadfalse
+            | Op::Lfalseskip
+            | Op::Loadtrue
+            | Op::Close
+            | Op::Tbc
+            | Op::Return1
+            | Op::Varargprep => format!("{a}"),
+            Op::Return0 => String::new(),
+            Op::Loadi | Op::Loadf => format!("{a} {}", self.sbx),
+            Op::Loadk
+            | Op::Forloop
+            | Op::Forprep
+            | Op::Tforprep
+            | Op::Tforloop
+            | Op::Closure
+            | Op::Errnnil => format!("{a} {}", self.bx),
+            Op::Move
+            | Op::Loadnil
+            | Op::Getupval
+            | Op::Setupval
+            | Op::Unm
+            | Op::Bnot
+            | Op::Not
+            | Op::Len
+            | Op::Concat => format!("{a} {b}"),
+            Op::Tforcall => format!("{a} {c}"),
+            Op::Addi | Op::Shli | Op::Shri => format!("{a} {b} {}", self.sc),
+            Op::Mmbini => format!("{a} {} {c} {k}", self.sb),
+            Op::Mmbink => format!("{a} {b} {c} {k}"),
+            Op::Eq | Op::Lt | Op::Le | Op::Eqk | Op::Testset => format!("{a} {b} {k}"),
+            Op::Eqi | Op::Lti | Op::Lei | Op::Gti | Op::Gei => format!("{a} {} {k}", self.sb),
+            Op::Test => format!("{a} {k}"),
+            Op::Jmp => format!("{}", self.sj),
+            Op::Extraarg => format!("{}", self.ax),
+            Op::Newtable | Op::Setlist => format!("{a} {} {}{suffix}", self.vb, self.vc),
+            Op::Settabup
+            | Op::Settable
+            | Op::Seti
+            | Op::Setfield
+            | Op::SelfOp
+            | Op::Tailcall
+            | Op::Return
+            | Op::Vararg => format!("{a} {b} {c}{suffix}"),
+            Op::Gettabup
+            | Op::Gettable
+            | Op::Geti
+            | Op::Getfield
+            | Op::Addk
+            | Op::Subk
+            | Op::Mulk
+            | Op::Modk
+            | Op::Powk
+            | Op::Divk
+            | Op::Idivk
+            | Op::Bandk
+            | Op::Bork
+            | Op::Bxork
+            | Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Mod
+            | Op::Pow
+            | Op::Div
+            | Op::Idiv
+            | Op::Band
+            | Op::Bor
+            | Op::Bxor
+            | Op::Shl
+            | Op::Shr
+            | Op::Mmbin
+            | Op::Call
+            | Op::Getvarg => format!("{a} {b} {c}"),
+        })
     }
 }
 

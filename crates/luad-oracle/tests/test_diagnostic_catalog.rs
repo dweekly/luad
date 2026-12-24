@@ -6,16 +6,18 @@ use std::process::{Command, Output};
 
 use serde_json::{json, Value};
 
-const PINNED_CODES: [&str; 174] = [
+const PINNED_CODES: [&str; 181] = [
     "ANA-LIMIT-001",
     "ANA-LIMIT-002",
     "ANA-LIMIT-003",
     "ANA-LIMIT-004",
+    "ANA-LIMIT-005",
     "ANA-PRECOND-001",
     "CORE-LIMIT-001",
     "CORE-LIMIT-002",
     "CORE-LIMIT-003",
     "CORE-LIMIT-004",
+    "CORE-LIMIT-005",
     "CORE-OVERFLOW-001",
     "CORE-SLICE-001",
     "CORE-TRUNC-001",
@@ -64,6 +66,7 @@ const PINNED_CODES: [&str; 174] = [
     "L52-CONST-001",
     "L52-CONST-002",
     "L52-CONST-003",
+    "L52-CONST-004",
     "L52-HEADER-001",
     "L52-HEADER-002",
     "L52-HEADER-003",
@@ -92,6 +95,7 @@ const PINNED_CODES: [&str; 174] = [
     "L53-CONST-001",
     "L53-CONST-002",
     "L53-CONST-003",
+    "L53-CONST-004",
     "L53-HEADER-001",
     "L53-HEADER-002",
     "L53-HEADER-003",
@@ -111,7 +115,6 @@ const PINNED_CODES: [&str; 174] = [
     "L53-REG-002",
     "L53-REG-003",
     "L53-REG-SPAN-001",
-    "L53-STACK-001",
     "L53-STR-001",
     "L53-UPVAL-001",
     "L53-UPVAL-002",
@@ -119,6 +122,7 @@ const PINNED_CODES: [&str; 174] = [
     "L54-CODE-001",
     "L54-CONST-001",
     "L54-CONST-002",
+    "L54-CONST-003",
     "L54-HEADER-001",
     "L54-HEADER-002",
     "L54-HEADER-003",
@@ -135,6 +139,7 @@ const PINNED_CODES: [&str; 174] = [
     "L54-SIZE-001",
     "L54-STR-001",
     "L54-UPVAL-001",
+    "L54-VAL-COMPANION-001",
     "L54-VAL-CONST-001",
     "L54-VAL-HEADER-001",
     "L54-VAL-HEADER-002",
@@ -143,6 +148,7 @@ const PINNED_CODES: [&str; 174] = [
     "L54-VAL-OPCODE-001",
     "L54-VAL-PROTO-001",
     "L54-VAL-REG-001",
+    "L54-VAL-TABLE-001",
     "L54-VAL-UPVAL-001",
     "L54-VAL-UPVAL-002",
     "L54-VARINT-001",
@@ -152,6 +158,7 @@ const PINNED_CODES: [&str; 174] = [
     "L55-CONST-001",
     "L55-CONST-002",
     "L55-CONST-003",
+    "L55-CONST-004",
     "L55-HEADER-001",
     "L55-HEADER-002",
     "L55-HEADER-003",
@@ -172,9 +179,9 @@ const PINNED_CODES: [&str; 174] = [
     "L55-REG-002",
     "L55-REG-003",
     "L55-REG-SPAN-001",
-    "L55-STACK-001",
     "L55-STR-001",
     "L55-STR-002",
+    "L55-TABLE-001",
     "L55-UPVAL-001",
     "L55-UPVAL-002",
     "L55-VARINT-001",
@@ -210,7 +217,7 @@ const CONTRIBUTOR_FILES: [&str; 24] = [
     "crates/luad-dialect-lua55/src/validator.rs",
 ];
 
-const WARNING_CODES: [&str; 14] = [
+const WARNING_CODES: [&str; 11] = [
     "L51-CHUNK-001",
     "L51-CONST-009",
     "L51-PROFILE-001",
@@ -219,12 +226,9 @@ const WARNING_CODES: [&str; 14] = [
     "L52-CHUNK-001",
     "L52-STACK-001",
     "L53-CHUNK-001",
-    "L53-STACK-001",
     "L54-CHUNK-001",
     "L54-HEADER-003",
-    "L54-VAL-REG-001",
     "L55-CHUNK-001",
-    "L55-STACK-001",
 ];
 
 const CONTROL_FLOW_CODES: [&str; 7] = [
@@ -237,16 +241,17 @@ const CONTROL_FLOW_CODES: [&str; 7] = [
     "L55-JMP-001",
 ];
 
-const ANALYSIS_CODES: [&str; 6] = [
+const ANALYSIS_CODES: [&str; 7] = [
     "ANA-LIMIT-001",
     "ANA-LIMIT-002",
     "ANA-LIMIT-003",
     "ANA-LIMIT-004",
+    "ANA-LIMIT-005",
     "ANA-PRECOND-001",
     "INTERNAL-IDENTITY-001",
 ];
 
-const STRUCTURE_CODES: [&str; 49] = [
+const STRUCTURE_CODES: [&str; 47] = [
     "IO-001",
     "L51-CHUNK-001",
     "L51-LINE-001",
@@ -272,7 +277,6 @@ const STRUCTURE_CODES: [&str; 49] = [
     "L53-HEADER-009",
     "L53-HEADER-010",
     "L53-HEADER-011",
-    "L53-STACK-001",
     "L54-CHUNK-001",
     "L54-HEADER-003",
     "L54-HEADER-004",
@@ -295,10 +299,9 @@ const STRUCTURE_CODES: [&str; 49] = [
     "L55-HEADER-010",
     "L55-HEADER-011",
     "L55-HEADER-012",
-    "L55-STACK-001",
 ];
 
-const INSTRUCTION_CODES: [&str; 54] = [
+const INSTRUCTION_CODES: [&str; 57] = [
     "L51-BOOL-001",
     "L51-CLOSURE-001",
     "L51-CLOSURE-002",
@@ -338,10 +341,12 @@ const INSTRUCTION_CODES: [&str; 54] = [
     "L54-INVALID-OPCODE",
     "L54-OOB-CONSTANT",
     "L54-OOB-PROTO",
+    "L54-VAL-COMPANION-001",
     "L54-VAL-CONST-001",
     "L54-VAL-OPCODE-001",
     "L54-VAL-PROTO-001",
     "L54-VAL-REG-001",
+    "L54-VAL-TABLE-001",
     "L54-VAL-UPVAL-001",
     "L54-VAL-UPVAL-002",
     "L55-COMPANION-001",
@@ -352,6 +357,7 @@ const INSTRUCTION_CODES: [&str; 54] = [
     "L55-REG-002",
     "L55-REG-003",
     "L55-REG-SPAN-001",
+    "L55-TABLE-001",
     "L55-UPVAL-002",
 ];
 
@@ -365,7 +371,7 @@ const INVALID_OPCODE_SEMANTICS: &str =
 const INVALID_OPCODE_ACTION: &str =
     "Confirm the selected dialect and inspect the raw word for corruption or vendor changes.";
 const SOURCE_SEMANTICS: &str =
-    "The input is plain Lua source rather than compiled bytecode accepted by this command.";
+    "The input looks like plain text, such as Lua source, rather than compiled bytecode accepted by this command.";
 const SOURCE_ACTION: &str = "Compile trusted source explicitly or provide a compiled Lua chunk.";
 
 fn workspace() -> PathBuf {

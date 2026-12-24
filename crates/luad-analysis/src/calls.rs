@@ -667,7 +667,8 @@ impl Describer<'_> {
                 (None, CallArgumentWindow::Fixed { .. }) => d.push("<unknown>"),
             }
         });
-        if let CallArgumentWindow::Open { .. } = call.window {
+        let is_open = matches!(call.window, CallArgumentWindow::Open { .. });
+        if is_open && call.window.argument_count().is_none() {
             if !arguments.is_empty() {
                 self.push(", ");
             }

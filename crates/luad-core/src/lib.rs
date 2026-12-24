@@ -3,6 +3,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod capabilities;
+pub mod check_values;
 pub mod diagnostic;
 pub mod diagnostic_catalog;
 pub mod dialect;
@@ -23,6 +24,7 @@ pub use capabilities::{
     SupportTier,
 };
 
+pub use check_values::CheckValues;
 pub use diagnostic::{Diagnostic, DiagnosticCategory, Severity, Verdict};
 pub use diagnostic_catalog::{
     build_catalog_response, get_diagnostic_catalog, list_diagnostics, lookup_diagnostic,
@@ -52,7 +54,7 @@ pub use model::{
     Prototype, UpvalueDesc,
 };
 pub use provenance::{Confidence, ProvenanceRecord, SourceLocation};
-pub use reader::SafeReader;
+pub use reader::{ByteOrder, SafeReader};
 pub use scalar::{
     escape_bytes, render_byte_string, render_constant, render_float, render_integer,
     BYTE_STRING_PREVIEW_BYTES,

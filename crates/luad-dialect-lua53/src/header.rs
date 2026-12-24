@@ -6,6 +6,7 @@ use luad_core::id::StableId;
 use luad_core::model::Header;
 use luad_core::provenance::{Confidence, SourceLocation};
 use luad_core::reader::SafeReader;
+use luad_core::CheckValues;
 
 pub const LUA_SIGNATURE: &[u8; 4] = b"\x1bLua";
 pub const LUAC_VERSION_53: u8 = 0x53;
@@ -40,8 +41,20 @@ pub fn detect_lua53(bytes: &[u8]) -> Option<DetectionResult> {
     None
 }
 
+/// Offset of the first byte after the size fields.
+pub(crate) const CHECK_VALUES_OFFSET: usize = 17;
+
 /// Parse and validate Lua 5.3 chunk header.
 pub fn parse_header_lua53(reader: &mut SafeReader) -> Result<Header, Diagnostic> {
+    parse_header_with(reader, false)
+}
+
+/// [`parse_header_lua53`], reading a header that could end either way as the byte-order form
+/// if `prefer_byte_order` is set.
+pub(crate) fn parse_header_with(
+    reader: &mut SafeReader,
+    prefer_byte_order: bool,
+) -> Result<Header, Diagnostic> {
     let start_pos = reader.position();
     let start_cursor = reader.cursor_offset();
 
@@ -162,19 +175,22 @@ pub fn parse_header_lua53(reader: &mut SafeReader) -> Result<Header, Diagnostic>
 
     // 8. sizeof(lua_Integer)
     let lua_integer_size = reader.read_u8()?;
-    if lua_integer_size != 8 {
+    // LUA_32BITS (luaconf.h) makes both numeric types 4 bytes wide. A build can also mix
+    // widths, as LUA_C89_NUMBERS does where `long` has 4 bytes; that is refused.
+    let is_32bit = lua_integer_size == 4 && reader.remaining_bytes().first() == Some(&4);
+    if lua_integer_size != 8 && !is_32bit {
         let diag = Diagnostic::error(
             "L53-HEADER-008",
             DiagnosticCategory::Structure,
             StableId::Chunk,
-            format!("Unsupported lua_Integer size: expected 8, found {lua_integer_size}"),
+            format!("Unsupported lua_Integer size: expected 8, or 4 beside a 4-byte lua_Number, found {lua_integer_size}"),
         )
         .with_source(SourceLocation::new(
             reader.position() - 1,
             &[lua_integer_size],
         ))
         .with_suggested_action(
-            "64-bit integer Lua 5.3 is supported; 32-bit integer is not supported",
+            "Check the lua_Integer and lua_Number types of the Lua build that wrote this chunk",
         );
         reader.record_diagnostic(diag.clone())?;
         return Err(diag);
@@ -182,57 +198,53 @@ pub fn parse_header_lua53(reader: &mut SafeReader) -> Result<Header, Diagnostic>
 
     // 9. sizeof(lua_Number)
     let lua_number_size = reader.read_u8()?;
-    if lua_number_size != 8 {
+    if lua_number_size != lua_integer_size {
         let diag = Diagnostic::error(
             "L53-HEADER-009",
             DiagnosticCategory::Structure,
             StableId::Chunk,
-            format!("Unsupported lua_Number size: expected 8, found {lua_number_size}"),
+            format!(
+                "Unsupported lua_Number size: expected {lua_integer_size}, found {lua_number_size}"
+            ),
         )
         .with_source(SourceLocation::new(
             reader.position() - 1,
             &[lua_number_size],
         ))
-        .with_suggested_action("Verify that lua_Number width is 8 bytes (double)");
+        .with_suggested_action("Verify that lua_Number is a double, or a float under LUA_32BITS");
         reader.record_diagnostic(diag.clone())?;
         return Err(diag);
     }
 
-    // 10. LUAC_INT test value
-    let luac_int = reader.read_i64_le()?;
-    if luac_int != LUAC_INT_53 {
-        let diag = Diagnostic::error(
-            "L53-HEADER-010",
-            DiagnosticCategory::Structure,
-            StableId::Chunk,
-            format!("Endianness mismatch: expected 0x5678, found 0x{luac_int:x}"),
-        )
-        .with_source(SourceLocation::new(
-            reader.position() - 8,
-            &luac_int.to_le_bytes(),
-        ))
-        .with_suggested_action("Check chunk byte order; big-endian chunks are not supported");
-        reader.record_diagnostic(diag.clone())?;
-        return Err(diag);
-    }
-
-    // 11. LUAC_NUM test value
-    let luac_num = reader.read_f64_le()?;
-    if luac_num != LUAC_NUM_53 {
-        let diag = Diagnostic::error(
-            "L53-HEADER-011",
-            DiagnosticCategory::Structure,
-            StableId::Chunk,
-            format!("Float format mismatch: expected 370.5, found {luac_num}"),
-        )
-        .with_source(SourceLocation::new(
-            reader.position() - 8,
-            &luac_num.to_le_bytes(),
-        ))
-        .with_suggested_action("Verify that float representation matches IEEE-754 double");
-        reader.record_diagnostic(diag.clone())?;
-        return Err(diag);
-    }
+    // 10. LUAC_INT and LUAC_NUM, or the byte-order byte OpenWrt writes instead
+    let checks = CheckValues::detect(
+        reader.remaining_bytes(),
+        lua_integer_size,
+        lua_number_size,
+        prefer_byte_order,
+    );
+    let (luac_int, luac_num) = match checks {
+        // The same patch writes string lengths as `unsigned int`, whatever `size_t` is.
+        CheckValues::ByteOrder(order) if sizeof_sizet == 4 => {
+            reader.read_u8()?;
+            if order != 0 {
+                let diag = Diagnostic::error(
+                    "L53-HEADER-010",
+                    DiagnosticCategory::Structure,
+                    StableId::Chunk,
+                    format!("Unsupported byte order: expected 0 (little-endian), found {order}"),
+                )
+                .with_source(SourceLocation::new(reader.position() - 1, &[order]))
+                .with_suggested_action(
+                    "Big-endian chunks with a byte-order byte are not supported",
+                );
+                reader.record_diagnostic(diag.clone())?;
+                return Err(diag);
+            }
+            (0, 0.0)
+        }
+        _ => parse_check_values(reader, lua_integer_size)?,
+    };
 
     let header_bytes = reader.slice_from_cursor(start_cursor)?;
     let loc = SourceLocation::new(start_pos, header_bytes);
@@ -250,4 +262,55 @@ pub fn parse_header_lua53(reader: &mut SafeReader) -> Result<Header, Diagnostic>
         luac_num,
         source: loc,
     })
+}
+
+/// Read `LUAC_INT` and `LUAC_NUM`, both `width` bytes wide.
+fn parse_check_values(reader: &mut SafeReader, width: u8) -> Result<(i64, f64), Diagnostic> {
+    let width = usize::from(width);
+
+    // LUAC_INT test value
+    reader.detect_big_endian(&LUAC_INT_53.to_be_bytes()[8 - width..]);
+    let luac_int = if width == 4 {
+        i64::from(reader.read_i32()?)
+    } else {
+        reader.read_i64()?
+    };
+    if luac_int != LUAC_INT_53 {
+        let diag = Diagnostic::error(
+            "L53-HEADER-010",
+            DiagnosticCategory::Structure,
+            StableId::Chunk,
+            format!("Invalid LUAC_INT test integer: expected 0x5678, found 0x{luac_int:x}"),
+        )
+        .with_source(reader.last_read(width)?)
+        .with_suggested_action("Check the header for damage or a different integer type");
+        reader.record_diagnostic(diag.clone())?;
+        return Err(diag);
+    }
+
+    // LUAC_NUM test value
+    let num_position = reader.position();
+    let num_bytes = &reader.remaining_bytes()[..width.min(reader.remaining())];
+    let luac_num = if width == 4 {
+        f64::from(f32::from_bits(reader.read_u32()?))
+    } else {
+        reader.read_f64()?
+    };
+    if luac_num != LUAC_NUM_53 {
+        let source = SourceLocation::new(num_position, num_bytes);
+        let diag = Diagnostic::error(
+            "L53-HEADER-011",
+            DiagnosticCategory::Structure,
+            StableId::Chunk,
+            format!("Float format mismatch: expected 370.5, found {luac_num}"),
+        )
+        .with_source(source)
+        .with_suggested_action(
+            "Verify that lua_Number is an IEEE-754 double, or a float under LUA_32BITS",
+        );
+        reader.record_diagnostic(diag.clone())?;
+        return Err(diag);
+    }
+
+    Ok((luac_int, luac_num))
 }

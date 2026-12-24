@@ -79,15 +79,15 @@ fn test_lua52_negative_control_non_stock_format() {
 }
 
 #[test]
-fn test_lua52_negative_control_big_endian_rejected() {
+fn test_lua52_negative_control_unknown_byte_order_rejected() {
     let mut raw = get_fixture_bytes("lua5.2", "hello", false).unwrap();
-    raw[6] = 0; // big-endian
+    raw[6] = 2;
     let mut reader = SafeReader::new(&raw);
     let err = parse_header_lua52(&mut reader).unwrap_err();
     assert_eq!(err.code, "L52-HEADER-004");
     assert_eq!(err.source.as_ref().map(|s| s.byte_offset), Some(6));
-    assert!(err.message.contains("Unsupported endianness"));
-    assert!(err.message.contains('0'));
+    assert!(err.message.contains("Invalid endianness"));
+    assert!(err.message.contains('2'));
 }
 
 #[test]
@@ -169,7 +169,7 @@ fn test_lua52_permissive_mode_fails_closed_on_unsupported_declarations() {
     // Permissive mode must NEVER guess an unsupported layout
     let mutations: [(usize, u8, &str); 5] = [
         (5, 1, "L52-HEADER-003"),  // format
-        (6, 0, "L52-HEADER-004"),  // endianness
+        (6, 2, "L52-HEADER-004"),  // endianness
         (7, 8, "L52-HEADER-005"),  // sizeof_int
         (8, 2, "L52-HEADER-006"),  // sizeof_sizet
         (11, 1, "L52-HEADER-009"), // integral_flag
@@ -211,12 +211,12 @@ fn test_lua52_supported_32bit_sizet_layout() {
     raw_32.extend_from_slice(r.read_exact(11).unwrap());
 
     // 2. Instructions
-    let sizecode = r.read_i32_le().unwrap() as usize;
+    let sizecode = r.read_i32().unwrap() as usize;
     raw_32.extend_from_slice(&(sizecode as i32).to_le_bytes());
     raw_32.extend_from_slice(r.read_exact(sizecode * 4).unwrap());
 
     // 3. Constants
-    let sizek = r.read_i32_le().unwrap() as usize;
+    let sizek = r.read_i32().unwrap() as usize;
     raw_32.extend_from_slice(&(sizek as i32).to_le_bytes());
     for _ in 0..sizek {
         let tag = r.read_u8().unwrap();
@@ -230,7 +230,7 @@ fn test_lua52_supported_32bit_sizet_layout() {
                 raw_32.extend_from_slice(r.read_exact(8).unwrap());
             }
             4 => {
-                let slen_64 = r.read_u64_le().unwrap();
+                let slen_64 = r.read_u64().unwrap();
                 let slen_32 = slen_64 as u32;
                 raw_32.extend_from_slice(&slen_32.to_le_bytes());
                 if slen_64 > 0 {
@@ -242,17 +242,17 @@ fn test_lua52_supported_32bit_sizet_layout() {
     }
 
     // 4. Sub-prototypes
-    let sizep = r.read_i32_le().unwrap() as usize;
+    let sizep = r.read_i32().unwrap() as usize;
     raw_32.extend_from_slice(&(sizep as i32).to_le_bytes());
     assert_eq!(sizep, 0); // hello has no subprotos
 
     // 5. Upvalues (each is instack: u8, idx: u8)
-    let sizeupval = r.read_i32_le().unwrap() as usize;
+    let sizeupval = r.read_i32().unwrap() as usize;
     raw_32.extend_from_slice(&(sizeupval as i32).to_le_bytes());
     raw_32.extend_from_slice(r.read_exact(sizeupval * 2).unwrap());
 
     // 6. Source Name (string)
-    let src_len_64 = r.read_u64_le().unwrap();
+    let src_len_64 = r.read_u64().unwrap();
     let src_len_32 = src_len_64 as u32;
     raw_32.extend_from_slice(&src_len_32.to_le_bytes());
     if src_len_64 > 0 {
@@ -260,15 +260,15 @@ fn test_lua52_supported_32bit_sizet_layout() {
     }
 
     // 7. Debug line info (each entry is an i32)
-    let sizelineinfo = r.read_i32_le().unwrap() as usize;
+    let sizelineinfo = r.read_i32().unwrap() as usize;
     raw_32.extend_from_slice(&(sizelineinfo as i32).to_le_bytes());
     raw_32.extend_from_slice(r.read_exact(sizelineinfo * 4).unwrap());
 
     // 8. Local variables (string name, startpc: i32, endpc: i32)
-    let sizelocvars = r.read_i32_le().unwrap() as usize;
+    let sizelocvars = r.read_i32().unwrap() as usize;
     raw_32.extend_from_slice(&(sizelocvars as i32).to_le_bytes());
     for _ in 0..sizelocvars {
-        let slen_64 = r.read_u64_le().unwrap();
+        let slen_64 = r.read_u64().unwrap();
         let slen_32 = slen_64 as u32;
         raw_32.extend_from_slice(&slen_32.to_le_bytes());
         if slen_64 > 0 {
@@ -278,10 +278,10 @@ fn test_lua52_supported_32bit_sizet_layout() {
     }
 
     // 9. Upvalue debug names (each is a string)
-    let sizeupvalnames = r.read_i32_le().unwrap() as usize;
+    let sizeupvalnames = r.read_i32().unwrap() as usize;
     raw_32.extend_from_slice(&(sizeupvalnames as i32).to_le_bytes());
     for _ in 0..sizeupvalnames {
-        let slen_64 = r.read_u64_le().unwrap();
+        let slen_64 = r.read_u64().unwrap();
         let slen_32 = slen_64 as u32;
         raw_32.extend_from_slice(&slen_32.to_le_bytes());
         if slen_64 > 0 {
