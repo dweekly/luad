@@ -35,9 +35,11 @@ is promoted to a supported tier and no interface carries a compatibility promise
   not only those of the first.
   A field that only the first pass reads from a parameter, because the loop then replaces the
   variable, is no longer listed as a parameter field. That was already so for later loops.
-- Together, these changes to `origins` affect 731 of 87,320 arguments in 655 ordinary files. Of
-  these, 146 were unknown and now have at least part of a description, and 144 had one and are
-  now unknown, most of them because an inner function may have changed the value. The other 441
+- `origins` describes lists of tables that look alike, such as `{{1, 2}, {3, 4}}`, which it
+  gave up on before.
+- Together, these changes to `origins` affect 943 of 87,320 arguments in 655 ordinary files. Of
+  these, 271 were unknown and now have at least part of a description, and 144 had one and are
+  now unknown, most of them because an inner function may have changed the value. The other 528
   differ in detail, reason or evidence.
 - A chain of more than 24 field names, such as `p.a.b.c`, now gives `ANA-LIMIT-003` in `origins`
   and `export` when it starts at a parameter. The rest of the chain was left out silently.
