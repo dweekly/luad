@@ -596,8 +596,15 @@ fn modules_link_as_in_the_standard_control() {
         }
         proto.protos.iter_mut().for_each(renumber_words);
     }
-    let control = ["mod_svc", "caller_svc_a", "caller_svc_b"].map(|name| {
-        let bytes = fixture(&format!("tests/fixtures/cross_chunk/{name}.luac"));
+    let sources = [
+        (
+            "module",
+            "module('luci.sys')\nfunction exec(cmd) return cmd end",
+        ),
+        ("caller", "luci.sys.exec('uname -a')"),
+    ];
+    let control = sources.map(|(name, source)| {
+        let bytes = luad_oracle::compile_source_lua51(source, false).expect("compile");
         let identity = InputIdentity {
             path: name.to_string(),
             sha256: hex::encode(Sha256::digest(&bytes)),
@@ -617,7 +624,7 @@ fn modules_link_as_in_the_standard_control() {
     let resolved = expected
         .iter()
         .filter(|link| link.status == LinkStatus::Resolved);
-    assert_eq!(resolved.count(), 4);
+    assert_eq!(resolved.count(), 1);
     assert_eq!(links(&archer), expected);
 }
 

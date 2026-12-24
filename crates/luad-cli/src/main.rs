@@ -394,18 +394,23 @@ fn error_diagnostic_count(diagnostics: &[Diagnostic]) -> usize {
 /// Most diagnostics a chunk keeps. A full list may have dropped some.
 const DIAGNOSTIC_LIMIT: usize = 10_000;
 
-/// How many errors validation found, worded as a minimum if the list is full or was cut.
+/// The errors validation found, such as "3 errors", worded as a minimum if the list is full or was cut.
 fn error_count_text(diagnostics: &[Diagnostic]) -> String {
     let errors = diagnostics
         .iter()
         .filter(|d| d.severity == Severity::Error && d.code != "CORE-LIMIT-003")
         .count();
-    if diagnostics.len() >= DIAGNOSTIC_LIMIT
+    let minimum = if diagnostics.len() >= DIAGNOSTIC_LIMIT
         || diagnostics.iter().any(|d| d.code == "CORE-LIMIT-003")
     {
-        format!("at least {errors}")
+        "at least "
     } else {
-        errors.to_string()
+        ""
+    };
+    match errors {
+        0 => "it stopped at its diagnostic limit".to_string(),
+        1 => format!("{minimum}1 error"),
+        _ => format!("{minimum}{errors} errors"),
     }
 }
 
@@ -429,7 +434,7 @@ fn finish_with_validity(file_path: &str, chunk: &Chunk) -> ExitCode {
         return ExitCode::Success;
     };
     eprintln!(
-        "{}: {file_path}: chunk failed validation as '{}' ({} errors); the output may be wrong. Run 'luad validate' for details",
+        "{}: {file_path}: chunk failed validation as '{}' ({}); the output may be wrong. Run 'luad validate' for details",
         "error".red().bold(),
         chunk.dialect,
         error_count_text(&chunk.diagnostics)
@@ -454,7 +459,7 @@ fn decode_with_fitting_profile(chunk: &Chunk, reader: &mut SafeReader) -> Option
     }
     if let Some(interpretation) = &mut fitting.interpretation {
         interpretation.detection_evidence.push_str(&format!(
-            "; '{}' has the same header but fails validation with {} errors",
+            "; '{}' has the same header but fails validation with {}",
             chunk.dialect,
             error_count_text(&chunk.diagnostics)
         ));
@@ -873,7 +878,7 @@ fn handle_disasm(args: DisasmArgs, writer: &mut impl io::Write) -> io::Result<Ex
     {
         writeln!(
             writer,
-            "; WARNING: this chunk failed validation as '{}' ({} errors), so this listing may be wrong. Run 'luad validate' for details.",
+            "; WARNING: this chunk failed validation as '{}' ({}), so this listing may be wrong. Run 'luad validate' for details.",
             chunk.dialect,
             error_count_text(&chunk.diagnostics)
         )?;
@@ -3347,7 +3352,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
         {
             failed_count += 1;
             let message = format!(
-                "Chunk failed validation as '{}' ({} errors), so instruction-derived facts were not exported; run validate for details or export --facts {}{}",
+                "Chunk failed validation as '{}' ({}), so instruction-derived facts were not exported; run validate for details or export --facts {}{}",
                 chunk.dialect,
                 error_count_text(&chunk.diagnostics),
                 if luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {

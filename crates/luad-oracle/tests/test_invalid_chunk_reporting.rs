@@ -594,6 +594,10 @@ fn a_validation_that_ran_out_of_room_says_nothing_about_numbering() {
     assert_eq!(output.status.code(), Some(5));
     let message = text(&output.stderr);
     assert!(!message.contains("no known opcode numbering"), "{message}");
+    assert!(
+        message.contains("(it stopped at its diagnostic limit)"),
+        "{message}"
+    );
 }
 
 #[test]
