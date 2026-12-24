@@ -8,6 +8,7 @@ pub mod calls;
 pub mod capture_mutation;
 pub mod cfg;
 pub mod diff;
+mod index_set;
 mod later_writes;
 pub mod linking;
 pub mod origins;

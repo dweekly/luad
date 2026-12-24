@@ -644,14 +644,22 @@ a callee, or stored to a global or an upvalue -- a field written before that poi
 fact at a later call site, because the holder may have written the same key; only fields
 written after the last such point are reported, and the escape marks the contents
 `incomplete` whether or not a field was dropped, since the holder may have added a key this
-prototype never writes. A table with no field left to report carries no contents at all. A
-list such as `{a, f()}` ends in an `open-result-window` entry, which stands for every value
-of the call or `...` named in its evidence. A `loop-variable` names the loop by the ID of
-its `FORPREP` or `TFORLOOP`. For `loop_kind: numeric`, `over` holds the start, limit and
-step. For `generic` it holds the iterator and its state, or only the iterator when one call
-such as `pairs(t)` returned both, and `variable_index` counts the declared variables from 0.
-Registers that are neither parameters nor written yet are `nil`, as Lua sets them. A
-call that cannot reach the table does not affect it. When bounded definitions reach a control-flow join, `alternatives`
+prototype never writes. A closure that captures the table, a method call on it, and a store
+of it into another table are also such points. Once one has happened, every later call
+counts as another, and so does a write to any table that isn't provably a different one. A
+write with a key `luad` can't determine drops the fields before it too, and a table inside a
+field becomes `unknown` once something that can reach it may have changed it. A
+table with no field left to report carries no contents at all. A list such as `{a, f()}`
+ends in an `open-result-window` entry, which stands for every value of the call or `...`
+named in its evidence. A call that cannot reach the table does not affect it.
+
+A `loop-variable` names the loop by the ID of its `FORPREP` or `TFORLOOP`. For `loop_kind:
+numeric`, `over` holds the start, limit and step. For `generic` it holds the iterator and its
+state, or only the iterator when one call such as `pairs(t)` returned both, and
+`variable_index` counts the declared variables from 0. Registers that are neither parameters
+nor written yet are `nil`, as Lua sets them.
+
+When bounded definitions reach a control-flow join, `alternatives`
 emits a deduplicated, deterministically ordered list of candidate origin expressions
 with reaching evidence. Structurally equal options are deduplicated with their evidence
 unioned. An option may itself be `unknown` carrying its own reason: a join with one bounded
@@ -746,6 +754,14 @@ lose precision after CLOSE when a register slot is reused: it does not prove the
 cell was closed before a later overlapping call. Table reconstruction applies the
 same call-frame invalidation to both definition scans and retained aliases. Arbitrary C/reflection/debug
 mutation and every implicit metamethod/VM temporary effect are outside qualification.
+
+A closure shares the registers of the locals it captures until their block ends with
+CLOSE. If it, or a closure nested in it, assigns to one, every CALL, TAILCALL and TFORLOOP
+reachable before that CLOSE discards the local's earlier value, because any callee may run
+the closure. Assignments the enclosing function makes after the call are facts again. A
+closure run by a metamethod is outside this rule.
+[Shared-state controls](../crates/luad-oracle/tests/test_origin_shared_state_lua51.rs) pin
+both directions.
 
 A clobbered call target has an unresolved callee fact. Cross-chunk links enumerate
 eligible labels, so that call can have no link record; join the callee uncertainty.
