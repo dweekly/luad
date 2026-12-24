@@ -1988,10 +1988,9 @@ fn reconstruct_table_literal(
                                     _ => value,
                                 });
                                 if let Some(val_expr) = stored {
-                                    if fields.contains_key(&key) {
-                                        incomplete = true;
-                                    }
-                                    if fields.len() >= MAX_TABLE_FIELDS {
+                                    let replaces = fields.contains_key(&key);
+                                    incomplete |= replaces;
+                                    if fields.len() >= MAX_TABLE_FIELDS && !replaces {
                                         incomplete = true;
                                     } else {
                                         nested.retain(|(held, _)| *held != key);
@@ -2010,6 +2009,7 @@ fn reconstruct_table_literal(
                                         );
                                     }
                                 } else {
+                                    fields.remove(&key);
                                     incomplete = true;
                                 }
                             } else {
