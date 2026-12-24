@@ -132,8 +132,8 @@ end</pre>
 function run(a) return a.method == "x" end</pre>
   <p>
     unluac-rs prints <code>run</code> and leaves out <code>hidden</code>, because nothing
-    uses it. In 104 of the 811 files it left out at least one function. luad reads the
-    bytecode itself, so it still finds the call:
+    uses it. In 104 of the 811 files it left out at least one function, and in 13 more a call
+    whose result the code uses later. luad reads the bytecode itself, so it still finds the call:
   </p>
 <pre><span class="c">$</span> luad calls example.luac --to os.execute
 example.luac proto:0/0:pc:3 os.execute(param[0])</pre>
