@@ -23,11 +23,15 @@ is promoted to a supported tier and no interface carries a compatibility promise
   `export` takes 2 GB on a 96 KB file that stores and calls one global name 8,000 times.
   Keep a memory and time limit on files you don't trust.
 - `cfg` no longer shows a fallthrough edge after an instruction that always sends control
-  elsewhere: `FORPREP` in Lua 5.1, `LOADBOOL` with a nonzero C in Lua 5.1 to 5.3, and
-  `TFORPREP` and `LFALSESKIP` in Lua 5.4. Their one edge is now an `UnconditionalJump`, and
-  dominators change to match. `origins`, `callers` and `export` drop values that only the
-  false edge allowed. In `explain -f json` these instructions have a new field,
-  `always_transfers: true`.
+  elsewhere: `FORPREP` and `LOADBOOL` with a nonzero C in Lua 5.1, and `TFORPREP` and
+  `LFALSESKIP` in Lua 5.4. The one edge left is an `UnconditionalJump` when it goes forward,
+  as it does in files from `luac`; a damaged file can make it go backward, which is still a
+  `LoopBack`. Dominators change to match. `origins`, `callers` and `export` drop values that
+  only the false edge allowed. In `explain -f json` these instructions have a new field,
+  `always_transfers: true`. The Rust lifters for Lua 5.2 and 5.3 treat `LOADBOOL` the same
+  way, but `cfg` and `explain` still refuse files of those versions.
+- Still wrong on Lua 5.4, as in 0.5.0: `cfg` and `explain` give the target of `FORPREP` one
+  instruction too early, and `disasm` gives the target of `TFORPREP` one too late.
 - `explain` and `query` on Lua 5.4 `LOADK` show the constant as Lua text, cut to 64 bytes,
   instead of an internal Rust dump of every byte. The Rust lifter for 5.5 does the same.
 - `disasm -f json` lists at most 10,000 instruction problems per file in the `diagnostics`
