@@ -57,8 +57,8 @@ Verdict:           ValidForParser
 ```
 
 Look at the `Layout` line. This chunk is an OpenWrt-style build with a 32-bit `size_t`
-and a number format that stores whole numbers as 32-bit integers. Stock desktop Lua never produces that, and tools
-built on the stock loader either refuse it or misread it. The command goes on to print
+and a number format that has both 32-bit integers and 8-byte floating-point numbers.
+Stock desktop Lua never produces that, and tools built on the stock loader either refuse it or misread it. The command goes on to print
 the full header and a summary of each function; the overview above is just the first
 block.
 
@@ -266,8 +266,10 @@ reused. None of these records promise that a call actually happens at run time.
 `query --where 'effect.read.register == 4'` misses instructions that read a range of
 registers, such as a call's arguments, and doesn't say so.
 
-A few embedded formats can't be told apart from the header alone. luad then picks the one
-that fits and marks the choice `inferred`. Files from EdgeTX's desktop compiler can, in rare
+A few embedded formats can't be told apart from the header alone. luad marks its choice
+`inferred` when it settles on TP-Link's opcode numbering or OpenTX's constant types. A file
+that is valid as ordinary OpenWrt Lua is read that way and marked `detected`, even though the
+header doesn't rule out TP-Link's numbering. Files from EdgeTX's desktop compiler can, in rare
 cases, show wrong constants; the
 [machine interface](docs/MACHINE-INTERFACE.md#exit-codes) explains why.
 

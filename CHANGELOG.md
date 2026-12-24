@@ -38,8 +38,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
   that runs zero times to its `FORLOOP` instead of past it, and disassembly sent a
   generic `for` past its `TFORCALL` instead of to it.
 - Lua 5.4 text disassembly prints jump targets in the same zero-based numbering as its
-  own instruction column. They were one higher, following `luac`. JSON was already
-  zero-based, so in JSON disassembly only `TFORPREP` targets changed. `explain` and `xrefs`
+  own instruction column. They were one higher, following `luac`. In JSON
+  disassembly, `jump_target` was already zero-based, so only its `TFORPREP` values changed;
+  the targets in `comment` were one higher and are now zero-based too. `explain` and `xrefs`
   also give new targets for `FORPREP`.
 - Lua 5.4 disassembly shows a new table's array size as `luac` does: 3 for `{1, 2, 3}`, where
   it showed 4.
@@ -58,9 +59,11 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - Lua 5.5 listings no longer swap `SHLI` and `SHRI`, and they print operands the way
   `luac` 5.5 does, including table sizes, signed immediates and constant flags.
 - `cfg`, `xrefs`, `query`, `explain` and `disasm --effects` refuse Lua 5.4 files whose
-  repeated closures capture more than 100,000 variables, with `CORE-LIMIT-005`. `export`
-  reports such a file as failed, but still writes facts that don't depend on those closures,
-  such as constants. The Rust library reports the limit from `validate_chunk_lua54` only.
+  repeated closures capture more than 100,000 variables, with `CORE-LIMIT-005`. A plain
+  `export` marks such a file as failed and writes no facts for it. `export --facts prototype,constant,upvalue`
+  still writes those facts and marks the file as succeeded. Both
+  report `CORE-LIMIT-005` and exit 5. In the Rust library, `validate_chunk_lua54` checks this
+  limit, and `validate_for_analysis` passes the diagnostic on.
 - Text `explain` shows the number of a Lua 5.4 upvalue that has no name in the file. It
   could call such an upvalue `_ENV`.
 - On a damaged Lua 5.2, 5.3 or 5.5 file, a register range that runs past R(255) no longer
