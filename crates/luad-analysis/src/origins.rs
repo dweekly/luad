@@ -550,6 +550,10 @@ fn run_dataflow(
                     }
                 }
             }
+            // Widening can restore the state already stored, and then nothing has changed.
+            if state == out_states[block_index] && skip_state == skip_states[block_index] {
+                continue;
+            }
             out_states[block_index] = state;
             skip_states[block_index] = skip_state;
             for edge in &block.successors {
