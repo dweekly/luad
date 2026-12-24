@@ -192,8 +192,9 @@ One such numbering has a profile, `lua5.1-lnum32-tplink`, for
 `luad` only tries profiles it already knows and never works out an unknown numbering. A file
 with an unknown numbering can fit a known profile by chance, most likely when it uses few
 different opcodes. If exit 0 must not depend on inference, check `selection_mode` or pass
-`--dialect`. `export` chooses for each file separately. It warns on stderr when most files
-with an LNUM32 header fit no known profile, because the few that do fit may then be misread.
+`--dialect`. `export` chooses for each file separately. It warns on stderr
+when some files with an LNUM32 header fit no known profile and others do, because files from
+the same firmware that do fit may then be misread.
 
 Under `lua5.1-lnum32-tplink`, `raw_word`, `raw_hex` and `opcode_num` keep the stored values,
 instruction words in chunk JSON add `standard_opcode`, and

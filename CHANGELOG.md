@@ -10,8 +10,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
   the same as for ordinary OpenWrt files, so luad reads a file as `lua5.1-lnum32-tplink`
   only when it is invalid as `lua5.1-lnum32` and valid in this order. The output then has
   the new `selection_mode` value `inferred`. `--dialect` always overrides the choice.
-- `export` warns when most files with a Lua 5.1 LNUM32 header fit no known numbering, because
-  the few that fit may be misread.
+- `export` warns when some files with a Lua 5.1 LNUM32 header fit no known numbering, because
+  others from the same firmware may then fit one by chance and be misread.
 - `diff` accepts `--dialect`, applied to both files.
 - Instruction words in chunk JSON have an optional `standard_opcode` field, present only
   under a profile that renumbers opcodes. Refresh saved schemas for this field and for

@@ -26,7 +26,7 @@ function must end in RETURN and the two orders give RETURN different numbers. To
 yourself, use `--dialect lua5.1-lnum32-tplink` or `--dialect lua5.1-lnum32`.
 
 Inference shows that a file fits this order, not who compiled it. A small file with some
-third numbering can fit by chance.
+third numbering, or a small standard file whose final RETURN is damaged, can fit by chance.
 
 ## Published authority
 
@@ -89,7 +89,8 @@ C7 V5 and A7 V5 firmware images. All 757 validate. `luad` agrees with OpenWrt's 
 was given copies mapped back to standard numbers, so the comparison covers `luad`'s decoding
 and not the order itself. The order comes from TP-Link's source, and a wrong one would be
 expected to fail validation on many of the files. With `--dialect
-lua5.1-lnum32`, all 757 fail and name this profile.
+lua5.1-lnum32`, all 757 fail and name this profile. Without any option, all 757 are read as this
+profile, with the same facts.
 
 AX21 and AX1800 are confirmed from source only. Validation can't detect a file whose
 numbering differs only between opcodes that take the same operands, such as `ADD` and

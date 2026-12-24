@@ -456,7 +456,7 @@ fn damaged_chunk_is_not_inferred() {
 }
 
 #[test]
-fn export_resolves_each_file_and_warns_when_few_fit() {
+fn export_resolves_each_file_and_warns_when_some_fit_nothing() {
     let standard = fixture(FIXTURES[0]);
     let archer = saved(&renumber(&standard, archer_number));
     let unknown = saved(&renumber(&standard, |opcode| (opcode + 7) % 38));
@@ -487,10 +487,11 @@ fn export_resolves_each_file_and_warns_when_few_fit() {
         message.contains("1 files read as 'lua5.1-lnum32-tplink'"),
         "{message}"
     );
-    assert!(!message.contains("may be misread"), "{message}");
+    assert!(message.contains("1 of 3 files"), "{message}");
+    assert!(message.contains("may be misread"), "{message}");
 
-    let message = stderr(&run(&["export", &archer, &unknown, &unknown]));
-    assert!(message.contains("only 1 of 3 files"), "{message}");
+    let message = stderr(&run(&["export", &archer, &standard]));
+    assert!(!message.contains("may be misread"), "{message}");
 }
 
 #[test]

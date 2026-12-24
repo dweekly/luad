@@ -3641,9 +3641,9 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
             "note".cyan().bold()
         );
     }
-    if lnum32_fit > 0 && lnum32_unfit > lnum32_fit {
+    if lnum32_fit > 0 && lnum32_unfit > 0 {
         eprintln!(
-            "{}: only {lnum32_fit} of {} files with a Lua 5.1 LNUM32 header fit a known opcode numbering. If the others use an unknown numbering, those {lnum32_fit} may be misread",
+            "{}: {lnum32_unfit} of {} files with a Lua 5.1 LNUM32 header fit no known opcode numbering. If they use an unknown one, other files from the same firmware may be misread",
             "warning".yellow().bold(),
             lnum32_fit + lnum32_unfit
         );
