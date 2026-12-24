@@ -644,15 +644,11 @@ To convert every compiled Lua 5.1 file in an extracted firmware tree, keeping th
 its folders:
 
 ```bash
-cd rootfs
-find . -type f \( -name '*.lua' -o -name '*.luac' \) -print0 |
-while IFS= read -r -d '' file; do
-  mkdir -p "../standard/${file%/*}"
-  luad convert "$file" -o "../standard/$file" || echo "not converted: $file" >&2
-done
+luad convert rootfs/ -o standard/
 ```
 
-Plain Lua source is reported as not converted, because it needs no conversion.
+It ends by counting the files it skipped because they aren't compiled Lua, such as plain
+Lua source.
 
 These declarations describe serialized fields, not host pointers or CPU architecture.
 They do not prove that a particular decompiler accepts the input or recovers correct

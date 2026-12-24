@@ -114,7 +114,7 @@ Other tools aim at TP-Link's files too:
   unluac, as `luad convert` does. We ran version `091c800` with the opcode order it includes.
   Both tools converted all 757 Archer files, and with `--size-t 4` luad's copies are the same
   byte for byte. It left the 54 Orbi files unconverted, because each has an extra first line.
-  It takes a whole folder at once. It can also work out an opcode order it hasn't seen, by
+  It can also work out an opcode order it hasn't seen, by
   comparing a library in the firmware with its public source, and luad can't. luad works out
   the format of each file itself, and by default its copies load in an ordinary 64-bit Lua.
 - Rizin's disassembler has a `tp-link-5.1` option.

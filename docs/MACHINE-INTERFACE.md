@@ -523,6 +523,14 @@ before trying again, because luad won't overwrite it. The copy gets your default
 permissions, not those of `FILE`. There is no JSON
 output.
 
+`luad convert FOLDER -o COPIES` does the same for every compiled Lua 5.1 file below `FOLDER`
+and writes each copy to the same place below `COPIES`, which must not exist yet. Files are
+found by how they start, whatever their name, without following links inside the folder. Each file's format is worked out separately unless `--dialect` names one.
+A file that can't be converted is reported on stderr, the others are still written, and the
+exit code is that of the first failure. `COPIES` then stays, with the copies that were made.
+A folder without compiled Lua exits 1 and creates nothing. Nothing else should change either
+folder while luad runs: it doesn't guard against files or links swapped in meanwhile.
+
 ### `callees`
 
 Emits exactly one fact for every physical Lua 5.1 `CALL` and `TAILCALL`, across the

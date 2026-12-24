@@ -10,7 +10,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
   profile luad reads that stores 8-byte floating-point numbers, including TP-Link Archer
   files with renumbered opcodes. Before anything is written, instructions, constants and
   debug data are compared with the original, and the copy is checked against stock Lua's
-  loading rules.
+  loading rules. Given a folder, it converts every compiled file in it and keeps the layout.
+- When the program reading luad's output stops early, as `head` does, the exit code still says
+  whether something failed. It used to be 0.
 - A small hostile file can no longer make luad use gigabytes of memory by using one constant
   many times, nesting functions deeply, or splitting its code into many tiny blocks. A 1 MB
   file that uses one large string 4,000 times peaked at 7.8 GB in 0.5.0 `disasm` and now

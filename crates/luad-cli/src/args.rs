@@ -455,10 +455,10 @@ pub struct CompletionsArgs {
 
 #[derive(Args, Debug)]
 pub struct ConvertArgs {
-    /// Path to the Lua 5.1 bytecode file.
+    /// Lua 5.1 bytecode file, or a folder to convert every compiled file in.
     pub file: String,
 
-    /// File to write. It must not exist yet.
+    /// File or folder to write. It must not exist yet.
     #[arg(short, long)]
     pub output: String,
 

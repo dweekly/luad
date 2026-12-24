@@ -13,7 +13,9 @@ use sha2::{Digest, Sha256};
 
 mod args;
 mod callers;
+mod convert;
 mod exit_codes;
+mod folder;
 mod listing;
 mod render;
 
@@ -726,10 +728,11 @@ fn main() {
 
     match result {
         Ok(code) => {
-            if let Err(err) = writer.flush() {
-                handle_write_error(&err);
+            match writer.flush() {
+                // A reader that stopped early doesn't hide that something failed.
+                Err(err) if err.kind() != io::ErrorKind::BrokenPipe => handle_write_error(&err),
+                _ => code.exit(),
             }
-            code.exit();
         }
         Err(err) => {
             handle_write_error(&err);
@@ -2339,6 +2342,9 @@ fn handle_convert(args: &ConvertArgs, writer: &mut impl io::Write) -> io::Result
     if !matches!(args.size_t, 4 | 8) {
         eprintln!("{}: --size-t must be 4 or 8", "error".red());
         return Ok(ExitCode::UsageError);
+    }
+    if std::path::Path::new(&args.file).is_dir() {
+        return convert::convert_folder(args, writer);
     }
     let bytes = match read_input_bytes(&args.file) {
         Ok(bytes) => bytes,
