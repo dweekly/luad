@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use colored::Colorize;
-use luad_analysis::{list_calls, CallNameMatch, ListedCall};
+use luad_analysis::{list_calls, CallNameMatch, ListedCall, MAX_CALL_NAME};
 use luad_core::envelope::JsonlRecordContext;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -82,8 +82,11 @@ fn starts_like_bytecode(path: &Path) -> io::Result<bool> {
     Ok(start[super::script_line_length(&start)..].starts_with(b"\x1bLua"))
 }
 
-fn entries(folder: &Path) -> io::Result<Vec<PathBuf>> {
+/// What a folder holds, in reverse name order. Takes as many entries as there is `room` for,
+/// and one more to show that there were too many.
+fn entries(folder: &Path, room: usize) -> io::Result<Vec<PathBuf>> {
     let mut entries = fs::read_dir(folder)?
+        .take(room + 1)
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<io::Result<Vec<_>>>()?;
     entries.sort_unstable_by(|a, b| b.cmp(a));
@@ -91,25 +94,39 @@ fn entries(folder: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 /// Add the compiled files below `folder` in name order. Links inside it are not followed,
-/// because in an unpacked firmware image they can point outside it.
+/// because in an unpacked firmware image they can point outside it. `room` is how many more
+/// paths this run may look at.
 ///
 /// Returns whether everything was looked at.
-fn collect(folder: &Path, inputs: &mut Vec<Input>, summary: &mut CallsSummary) -> bool {
-    let mut pending = match entries(folder) {
+fn collect(
+    folder: &Path,
+    room: &mut usize,
+    inputs: &mut Vec<Input>,
+    summary: &mut CallsSummary,
+) -> bool {
+    let mut pending = match entries(folder, *room) {
         Ok(entries) => entries,
         Err(error) => {
             inputs.push(Input::Unreadable(folder.to_path_buf(), error.to_string()));
             return true;
         }
     };
-    while let Some(path) = pending.pop() {
-        if inputs.len() + pending.len() + summary.other_files > MAX_PATHS {
-            return false;
+    let mut added = pending.len();
+    loop {
+        match room.checked_sub(added) {
+            Some(left) => *room = left,
+            None => return false,
         }
+        added = 0;
+        let Some(path) = pending.pop() else {
+            return true;
+        };
         let found = fs::symlink_metadata(&path).and_then(|found| {
             let kind = found.file_type();
             if kind.is_dir() {
-                pending.extend(entries(&path)?);
+                let inside = entries(&path, *room)?;
+                added = inside.len();
+                pending.extend(inside);
             } else if kind.is_file() && starts_like_bytecode(&path)? {
                 inputs.push(Input::Found(path.clone()));
             } else if kind.is_file() {
@@ -123,7 +140,6 @@ fn collect(folder: &Path, inputs: &mut Vec<Input>, summary: &mut CallsSummary) -
             inputs.push(Input::Unreadable(path, error.to_string()));
         }
     }
-    true
 }
 
 pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Result<ExitCode> {
@@ -137,6 +153,11 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
     };
     if args.to.iter().any(|name| name.is_empty()) {
         eprintln!("{}: --to needs a name such as os.execute", "error".red());
+        return Ok(ExitCode::UsageError);
+    }
+    if args.to.iter().any(|name| name.len() > MAX_CALL_NAME) {
+        let limit = format!("--to takes names of up to {MAX_CALL_NAME} bytes");
+        eprintln!("{}: {limit}", "error".red());
         return Ok(ExitCode::UsageError);
     }
     if let Some(dialect) = args.dialect.as_deref() {
@@ -176,10 +197,11 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
         ..CallsSummary::default()
     };
     let mut inputs = Vec::new();
+    let mut room = MAX_PATHS;
     for input in named {
         if !Path::new(&input).is_dir() {
             inputs.push(Input::Named(input));
-        } else if !collect(Path::new(&input), &mut inputs, &mut summary) {
+        } else if !collect(Path::new(&input), &mut room, &mut inputs, &mut summary) {
             eprintln!(
                 "{}: {input} holds more than {MAX_PATHS} files and folders",
                 "error".red()

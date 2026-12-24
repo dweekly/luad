@@ -31,7 +31,7 @@ pub use callgraph::{
     CallRelationBasis, CallRelationFact, CallRelationResolution, CallRelationUnresolvedReason,
     ChunkCallRelationAnalysis,
 };
-pub use calls::{list_calls, CallListing, CallNameMatch, ListedCall};
+pub use calls::{list_calls, CallListing, CallNameMatch, ListedCall, MAX_CALL_NAME};
 pub use cfg::{BasicBlock, CfgEdge, CfgEdgeKind, ControlFlowGraph};
 pub use diff::{diff_chunks, ChunkDiff, InstructionDiff, ProtoDiff};
 pub use linking::{

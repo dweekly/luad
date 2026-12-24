@@ -312,7 +312,36 @@ struct Environment {
     captures: CaptureEnvironment,
     /// Per call, and per write to a shared table, the registers holding a table that no other
     /// value can refer to yet.
-    private_tables: BTreeMap<usize, BTreeSet<u8>>,
+    private_tables: BTreeMap<usize, Registers>,
+}
+
+/// A set of registers that costs nothing to copy, because one is kept for every call.
+#[derive(Clone, Copy, Default)]
+struct Registers([u64; 4]);
+
+impl Registers {
+    fn position(register: u8) -> (usize, u64) {
+        (usize::from(register / 64), 1 << (register % 64))
+    }
+
+    fn insert(&mut self, register: u8) {
+        let (word, bit) = Self::position(register);
+        self.0[word] |= bit;
+    }
+
+    fn remove(&mut self, register: u8) {
+        let (word, bit) = Self::position(register);
+        self.0[word] &= !bit;
+    }
+
+    fn contains(&self, register: u8) -> bool {
+        let (word, bit) = Self::position(register);
+        self.0[word] & bit != 0
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0 == [0; 4]
+    }
 }
 
 /// Find tables that a call cannot change, such as `{a, f(b), c}` while `f` runs.
@@ -322,16 +351,17 @@ struct Environment {
 fn private_tables(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
-) -> BTreeMap<usize, BTreeSet<u8>> {
+) -> BTreeMap<usize, Registers> {
     // A closure keeps its variable's register, so a table put there later is shared too.
-    let captured: BTreeSet<u8> = instructions
+    let mut captured = Registers::default();
+    instructions
         .iter()
         .filter(|instruction| is_closure_binding(instruction))
         .filter_map(|instruction| register_operand(instruction, 0))
-        .collect();
+        .for_each(|register| captured.insert(register));
     let mut found = BTreeMap::new();
     for block in &cfg.blocks {
-        let mut private: BTreeSet<u8> = BTreeSet::new();
+        let mut private = Registers::default();
         for instruction in block
             .instruction_pcs
             .iter()
@@ -345,25 +375,25 @@ fn private_tables(
             let base = register_operand(instruction, 0);
             let fills = matches!(instruction.mnemonic.as_str(), "SETTABLE" | "SETLIST")
                 && !is_closure_binding(instruction);
-            let filled = base.filter(|base| fills && private.contains(base));
+            let filled = base.filter(|&base| fills && private.contains(base));
             let stores_itself = instruction.operands.iter().skip(1).any(|operand| {
                 matches!(operand, TypedOperand::Register { index } if Some(*index) == filled)
             });
             for operand in &instruction.operands {
                 if let TypedOperand::Register { index } = operand {
-                    private.remove(index);
+                    private.remove(*index);
                 }
             }
             for effect in instruction.reads.iter().chain(&instruction.writes) {
                 match effect {
                     EffectTarget::Register { index } => {
-                        private.remove(index);
+                        private.remove(*index);
                     }
                     EffectTarget::RegisterRange { start, end } => {
-                        private.retain(|register| !(start..=end).contains(&register));
+                        (*start..=*end).for_each(|register| private.remove(register));
                     }
                     EffectTarget::RegisterRangeToTop { start } => {
-                        private.retain(|register| register < start);
+                        (*start..=u8::MAX).for_each(|register| private.remove(register));
                     }
                     _ => {}
                 }
@@ -380,16 +410,18 @@ fn private_tables(
             });
             if let (true, "SETLIST", Some(base)) = (takes_open, instruction.mnemonic.as_str(), base)
             {
-                private.retain(|register| *register <= base);
+                (base..=u8::MAX)
+                    .skip(1)
+                    .for_each(|register| private.remove(register));
             }
             match (instruction.mnemonic.as_str(), base) {
                 ("CALL", _) if !private.is_empty() => {
-                    found.insert(instruction.pc, private.clone());
+                    found.insert(instruction.pc, private);
                 }
                 ("SETTABLE", _) if filled.is_none() && !is_closure_binding(instruction) => {
-                    found.insert(instruction.pc, private.clone());
+                    found.insert(instruction.pc, private);
                 }
-                ("NEWTABLE", Some(base)) if !captured.contains(&base) => {
+                ("NEWTABLE", Some(base)) if !captured.contains(base) => {
                     private.insert(base);
                 }
                 _ => {}
@@ -1319,6 +1351,19 @@ fn transfer_setlist(
                 [instruction.id.clone()],
             )
         }));
+        // What is left in the registers are single results, no longer the whole list. The
+        // second piece of evidence tells them apart from the entry above.
+        for value in state.iter_mut().skip(usize::from(base) + 1) {
+            let FlowValue::Origin(origin) = value else {
+                continue;
+            };
+            let reason = OriginUnknownReason::OpenResultWindow;
+            if origin.kind == (OriginExpressionKind::Unknown { reason }) {
+                let mut evidence = origin.evidence.clone();
+                evidence.push(instruction.id.clone());
+                *value = FlowValue::origin(unknown(reason, evidence));
+            }
+        }
     }
     table_evidence.push(instruction.id.clone());
     set_register(
@@ -1430,7 +1475,7 @@ fn invalidate_table_values(
             continue;
         };
         let is_private = u8::try_from(register)
-            .is_ok_and(|register| private.is_some_and(|tables| tables.contains(&register)));
+            .is_ok_and(|register| private.is_some_and(|tables| tables.contains(register)));
         let changeable = match &expression.kind {
             // The call can still change other tables stored in a private one.
             OriginExpressionKind::Table { entries } if is_private => {

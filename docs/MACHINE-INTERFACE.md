@@ -568,7 +568,9 @@ calls out.
 Formats are `text` and `jsonl`. JSONL writes a `call` record per call, a `file` record after
 each file's calls, and one `summary` at the end. A file or folder that can't be read has
 `error` in its `file` record. A folder given by name is searched even if the name is a
-symbolic link, and one run looks at up to 1,000,000 files and folders. The exit code is 0 if at least one file was read.
+symbolic link, and one run looks at up to 1,000,000 files, folders and links inside the
+folders it is given. A name in `--to` can have up to 1,000 bytes. The exit code is 0 if at
+least one file was read.
 
 ### `callers`
 
