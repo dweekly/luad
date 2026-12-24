@@ -502,7 +502,7 @@ default, an 8-byte `size_t`. `--size-t 4` suits a 32-bit `luac`. The input can b
 profile luad reads, within the limits below.
 
 Function order, instructions, registers, constants and debug data are kept, so every
-`proto:…:pc:…` ID means the same thing in both files. Byte offsets and hashes differ. A
+`proto:…:pc:…` ID means the same thing in both files. Byte offsets and hashes can differ. A
 script line before the chunk and bytes after it are left out. Before writing, luad decodes
 the copy, compares it with the original, and applies the checks that Lua 5.1.5 makes when it
 loads a compiled file. Loading is all those checks cover: `luac -l` also prints upvalue names,

@@ -98,8 +98,8 @@ tools make mistakes on stripped files that ordinary `luac5.1 -s` writes:
 - unluac 1.3.0 turns `print("q: " .. (env.getenv("Q") or ""))` into `print("q: " .. "")`.
 - unluac-rs 2.0.0 leaves out functions that nothing uses, even one that calls `os.execute`,
   and doesn't say so. `unluac-cli --list-protos` does list them. Its source has fewer
-  functions than the original in 104 of the 811 files. The checker above still counts such a
-  file as the same.
+  functions than the original in 104 of the 811 files. The checker above counts 47 of them
+  as the same.
 - In 13 more of the 811 files, unluac-rs 2.0.0 declares a variable but leaves out the call that
   gives it its value, so later code uses `nil`. It turns
   `if a then local b = c() if d(b) then e() end end` into
