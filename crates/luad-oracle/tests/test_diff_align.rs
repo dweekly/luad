@@ -3,7 +3,7 @@
 use std::process::{Command, Output};
 
 use luad_analysis::{align_chunks, AlignedDiff, FunctionStatus, MatchBasis};
-use luad_core::disasm::DisassembledPrototype;
+use luad_core::disasm::{DisassembledPrototype, OperandKind};
 use luad_core::model::{Chunk, ConstantValue, Prototype};
 use luad_dialect_lua51::disassemble_proto_lua51;
 use luad_oracle::{compile_and_parse_lua51, compile_source_lua51, luad_binary_path};
@@ -151,7 +151,7 @@ fn each_kind_of_edit_is_reported_as_itself() {
     // The new parent did not exist before.
     assert_eq!(
         only(inner, &format!("function f() {inner} end")),
-        [Moved, Added]
+        [Added, Moved]
     );
     assert_eq!(
         only(&format!("function f() {inner} end"), inner),
@@ -197,12 +197,22 @@ fn paths(proto: &Prototype, at: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
 }
 
 /// What the separately written disassembler says each instruction means.
-fn meaning(proto: &DisassembledPrototype) -> Vec<(String, Vec<String>)> {
+fn meaning(proto: &DisassembledPrototype, registers: bool) -> Vec<(String, Vec<String>)> {
     let own = proto.instructions.iter().map(|i| {
-        let operands = i.operands.iter().map(|o| format!("{o:?}")).collect();
-        (i.mnemonic.clone(), operands)
+        let operands = i.operands.iter().enumerate().map(|(at, o)| {
+            // How many registers LOADNIL clears and CONCAT joins is not a mere renumbering.
+            let range = i.mnemonic == "LOADNIL" || i.mnemonic == "CONCAT" && at > 0;
+            let register = matches!(o.kind, OperandKind::Register { .. });
+            if register && !registers && !range {
+                "register".to_string()
+            } else {
+                format!("{o:?}")
+            }
+        });
+        (i.mnemonic.clone(), operands.collect())
     });
-    own.chain(proto.child_protos.iter().flat_map(meaning))
+    let children = proto.child_protos.iter();
+    own.chain(children.flat_map(|child| meaning(child, registers)))
         .collect()
 }
 
@@ -222,7 +232,9 @@ fn every_operand_bit_that_changes_meaning_is_reported() {
             return g(a:m(x), y % 2)
         end";
     let base = parse(source);
-    let base_meaning = meaning(&disassemble_proto_lua51(&base.main_proto));
+    let read =
+        |chunk: &Chunk, registers| meaning(&disassemble_proto_lua51(&chunk.main_proto), registers);
+    let [base_meaning, base_without_registers] = [true, false].map(|r| read(&base, r));
     let mut locations = Vec::new();
     paths(&base.main_proto, &mut Vec::new(), &mut locations);
     let (mut reported, mut silent) = (0, 0);
@@ -234,7 +246,7 @@ fn every_operand_bit_that_changes_meaning_is_reported() {
             for bit in 6..32 {
                 let mut edited = base.clone();
                 function_at(&mut edited.main_proto, &path).instructions[pc].raw_word ^= 1 << bit;
-                let differs = meaning(&disassemble_proto_lua51(&edited.main_proto)) != base_meaning;
+                let differs = read(&edited, true) != base_meaning;
                 let diff = align_chunks(&base, &edited).unwrap();
                 let at = format!("{path:?} pc {pc} bit {bit}");
                 assert_eq!(!diff.is_identical, differs, "{at}");
@@ -253,9 +265,13 @@ fn every_operand_bit_that_changes_meaning_is_reported() {
                     let hunks = only.instruction_hunks.iter();
                     let listed: Vec<usize> = hunks.flat_map(|h| &h.added).map(|i| i.pc).collect();
                     let jumps: Vec<usize> = only.jump_changes.iter().map(|j| j.new_pc).collect();
+                    let registers_only = read(&edited, false) == base_without_registers;
                     match (&listed[..], &jumps[..], only.register_only_changes) {
-                        ([one], [], 0) | ([], [one], 0) => assert_eq!(*one, pc, "{at}"),
-                        ([], [], 1) => {}
+                        ([one], [], 0) | ([], [one], 0) => {
+                            assert_eq!(*one, pc, "{at}");
+                            assert!(!registers_only, "{at}");
+                        }
+                        ([], [], 1) => assert!(registers_only, "{at}"),
                         other => panic!("{at}: {other:?}"),
                     }
                 }
@@ -309,6 +325,15 @@ fn command_reports_offsets_that_hold_the_named_words() {
                         [entry["pc"].as_u64().unwrap() as usize];
                     let at = entry["byte_offset"].as_u64().unwrap() as usize;
                     assert_eq!(bytes[side][at..at + 4], word.raw_word.to_le_bytes());
+                    let text = entry["text"].as_str().unwrap();
+                    let listing = disassemble_proto_lua51(function_at(&mut root, &path));
+                    let pc = entry["pc"].as_u64().unwrap() as usize;
+                    let mnemonic = &*listing.instructions[pc].mnemonic;
+                    if mnemonic.ends_with("(binding descriptor)") {
+                        assert!(text.starts_with("capture-"), "{text}");
+                    } else {
+                        assert_eq!(text.split(' ').next(), Some(mnemonic));
+                    }
                     checked += 1;
                 }
             }
@@ -386,9 +411,12 @@ fn with_words(words: &[u32]) -> Chunk {
     let main = &mut chunk.main_proto;
     assert!(words.len() <= main.instructions.len());
     main.instructions.truncate(words.len());
+    main.maxstacksize = 6;
     for (pc, word) in words.iter().enumerate() {
         set_word(main, pc, *word);
     }
+    let (_, findings) = luad_dialect_lua51::validate_chunk_lua51(&chunk);
+    assert!(findings.is_empty(), "{findings:?}");
     chunk
 }
 
@@ -476,7 +504,10 @@ fn a_retargeted_loop_is_not_also_a_register_change() {
     let tail = [abc(0, 0, 1, 0), abc(0, 1, 0, 0), abc(30, 0, 1, 0)];
     let chunk = |word| with_words(&[&[word][..], &tail].concat());
     let diff = align_chunks(&chunk(jump(32, 0, 0)), &chunk(jump(32, 1, 1))).unwrap();
-    assert_eq!(diff.functions[0].jump_changes.len(), 1);
+    let [change] = &diff.functions[0].jump_changes[..] else {
+        panic!("{:?}", diff.functions)
+    };
+    assert!(change.registers_differ);
     assert_eq!(diff.functions[0].register_only_changes, 0);
 }
 
@@ -499,7 +530,7 @@ fn long_names_are_compared_in_full() {
     let other = format!("function {}(a, b) while a do b(a.k, #b) end end", name("y"));
     assert_eq!(
         statuses(&compare(&same_body("x"), &other)),
-        [root, (Removed, None), (Added, None)]
+        [root, (Added, None), (Removed, None)]
     );
 }
 
@@ -606,9 +637,33 @@ fn limits_are_reported_as_an_incomplete_comparison() {
     let diff = compare(&calls("f"), &calls("g"));
     assert!(!diff.is_complete);
     let hunk = &diff.functions[0].instruction_hunks[0];
+    let omitted = diff.functions[0].omitted.as_ref().unwrap();
     assert_eq!(hunk.removed.len() + hunk.added.len(), 50_000);
-    assert_eq!(hunk.removed.len() + hunk.removed_omitted, 60_001);
-    assert_eq!(hunk.added.len() + hunk.added_omitted, 60_001);
+    let removed = hunk.removed.len() + omitted.removed_instructions;
+    let added = hunk.added.len() + omitted.added_instructions;
+    assert_eq!((removed, added), (60_001, 60_001));
+    assert_eq!((omitted.removed_constants, omitted.added_constants), (1, 1));
+
+    // Every function aligns, and only the length of the report is the problem.
+    let functions = |value: &str| {
+        let body = format!("x = {value} ").repeat(50);
+        let all = (0..501).map(|i| format!("function f{i}() {body} end "));
+        parse(&all.collect::<String>())
+    };
+    let diff = align_chunks(&functions("1"), &functions("2")).unwrap();
+    assert_eq!(diff.summary.changed, 501);
+    assert!(diff.functions.iter().all(|f| f.alignment_complete));
+    assert!(diff.functions.iter().any(|f| f.omitted.is_some()));
+    assert!(!diff.is_complete);
+
+    // Constants of functions on one side only count against the same limit.
+    let constants: String = (0..60_000).map(|i| format!("{i},")).collect();
+    let diff = compare("", &format!("function f() return {{{constants}}} end"));
+    let added = &diff.functions[1];
+    assert_eq!(added.status, FunctionStatus::Added);
+    let left_out = added.omitted.as_ref().unwrap().added_constants;
+    assert_eq!(added.constants_added.len() + left_out, 60_000);
+    assert!(added.constants_added.len() < 50_000 && !diff.is_complete);
 
     // Every pair of these functions is equally similar.
     let functions = "function() end,".repeat(4_000);
@@ -620,4 +675,124 @@ fn limits_are_reported_as_an_incomplete_comparison() {
     let diff = align_chunks(&old, &new).unwrap();
     assert!(!diff.is_complete);
     assert_eq!((diff.summary.removed, diff.summary.added), (4_000, 4_000));
+}
+
+/// Two instructions that create the same child, against two that create equal children.
+#[test]
+fn how_many_equal_functions_exist_is_compared() {
+    let two = parse("x(function() end, function() end)");
+    let closures = |chunk: &Chunk| -> Vec<usize> {
+        let words = chunk.main_proto.instructions.iter().enumerate();
+        words
+            .filter(|(_, i)| i.raw_word & 0x3f == 36)
+            .map(|(pc, _)| pc)
+            .collect()
+    };
+    let sites = closures(&two);
+    assert_eq!(sites.len(), 2);
+    let mut shared = two.clone();
+    shared.main_proto.instructions[sites[1]].raw_word &= 0x3fff;
+    let mut one = shared.clone();
+    one.main_proto.protos.truncate(1);
+    for (old, new) in [(&two, &shared), (&shared, &two), (&two, &one), (&one, &two)] {
+        let diff = align_chunks(old, new).unwrap();
+        assert!(!diff.is_identical);
+        assert_eq!(diff.functions[0].status, FunctionStatus::Changed);
+        assert_eq!(diff.functions[0].instruction_hunks.len(), 1);
+    }
+    assert!(align_chunks(&shared, &shared).unwrap().is_identical);
+}
+
+#[test]
+fn editing_one_of_two_equal_functions_changes_only_that_one() {
+    let one = "function() return 1 end";
+    let two = "function() return 2 end";
+    let old = format!("x({one}, {one})");
+    for (new, edited) in [
+        (format!("x({two}, {one})"), "proto:0/0"),
+        (format!("x({one}, {two})"), "proto:0/1"),
+    ] {
+        let diff = compare(&old, &new);
+        let [only] = &diff.functions[..] else {
+            panic!("{:?}", diff.functions)
+        };
+        assert_eq!(only.old.as_ref().unwrap().id.to_string(), edited);
+        assert_eq!(only.new.as_ref().unwrap().id.to_string(), edited);
+        assert_eq!(diff.summary.unchanged, 2);
+    }
+}
+
+#[test]
+fn a_moved_function_is_not_taken_by_a_similar_neighbor() {
+    use FunctionStatus::{Added, Changed, Moved};
+    // `g` moved into `f`, and an unrelated but similar `k` took its place.
+    let old = "function f() return 0 end function g() return 1 end";
+    let new = "function f() function g() return 1 end return 0 end function k() return 2 end";
+    let find = |diff: &AlignedDiff, name: &str| {
+        let all = outline(diff).into_iter();
+        let mut named = all.filter(|(_, _, _, new)| new == name);
+        let first = named.next().expect(name);
+        assert!(named.next().is_none());
+        (first.0, first.2)
+    };
+    let diff = compare(old, new);
+    assert_eq!(find(&diff, "g"), (Moved, "g".into()));
+    assert_eq!(find(&diff, "k"), (Added, "absent".into()));
+    assert_eq!(find(&diff, "f"), (Changed, "f".into()));
+
+    // Two equal bodies arrive. The one that kept its name is the one that moved.
+    let body = "() return p.q.r end";
+    let old = format!("function g{body} function f() end");
+    let new = format!("function f() function h{body} function g{body} end");
+    let diff = compare(&old, &new);
+    assert_eq!(find(&diff, "g"), (Moved, "g".into()));
+    assert_eq!(find(&diff, "h"), (Added, "absent".into()));
+}
+
+#[test]
+fn similarity_counts_nested_functions_and_includes_one_half() {
+    let score = |old: &str, new: &str| {
+        let diff = compare(old, new);
+        let mut found = diff.functions.iter().filter_map(|f| f.similarity);
+        found.next()
+    };
+    // One of one and one of three instructions: 2 * 1 / 4.
+    assert_eq!(
+        score("return function() end", "return function() return 1 end"),
+        Some(0.5)
+    );
+    // Four instructions each with three in common, and the same nested function.
+    let nested = |k: u32| format!("return function() x({k}, function() return y end) end");
+    let flat = |k: u32| format!("return function() x({k}, y) end");
+    assert_eq!(score(&nested(1), &nested(2)), Some(0.833));
+    assert_eq!(score(&flat(1), &flat(2)), Some(0.8));
+    // The closer of two candidates wins, wherever it stands.
+    let old = "x(function() p(1) q(2) r(3) end)";
+    let far = "function() p(1) s(4) t(5) end";
+    let near = "function() p(1) q(2) r(4) end";
+    for (new, id) in [
+        (format!("x({far}, {near})"), "proto:0/1"),
+        (format!("x({near}, {far})"), "proto:0/0"),
+    ] {
+        let diff = compare(old, &new);
+        let mut pairs = diff.functions.iter().filter(|f| f.similarity.is_some());
+        assert_eq!(
+            pairs.next().unwrap().new.as_ref().unwrap().id.to_string(),
+            id
+        );
+    }
+}
+
+#[test]
+fn a_changed_skip_is_reported_with_the_jumps() {
+    // LOADBOOL with C set skips the next instruction, whatever that now is.
+    let tail = [abc(0, 0, 1, 0), abc(30, 0, 1, 0)];
+    let old = with_words(&[&[abc(2, 0, 0, 1), abc(2, 0, 1, 0)][..], &tail].concat());
+    let inserted = [abc(2, 0, 0, 1), abc(10, 0, 0, 0), abc(2, 0, 1, 0)];
+    let new = with_words(&[&inserted[..], &tail].concat());
+    let diff = align_chunks(&old, &new).unwrap();
+    let [change] = &diff.functions[0].jump_changes[..] else {
+        panic!("{:?}", diff.functions)
+    };
+    assert_eq!((change.old_target, change.new_target), (2, 2));
 }

@@ -17,7 +17,7 @@ pub mod xrefs;
 
 pub use align::{
     align_chunks, AlignError, AlignedDiff, AlignmentSummary, FunctionDiff, FunctionRef,
-    FunctionStatus, InstructionHunk, InstructionRef, JumpChange, MatchBasis,
+    FunctionStatus, InstructionHunk, InstructionRef, JumpChange, MatchBasis, Omitted,
 };
 pub use callees::{
     analyze_callees, analyze_chunk_callees, analyze_chunk_callees_with_mutation_budget,

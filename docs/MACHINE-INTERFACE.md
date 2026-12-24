@@ -496,27 +496,31 @@ own schema, `luad schema diff-align`. Formats are `text` and `json`. It can't be
 with `--semantic`, and other dialects exit 4.
 
 - `functions` lists only functions with a difference. `status` is `changed`,
-  `registers-only`, `renamed`, `moved`, `added` or `removed`. A changed nested function
-  does not make its parent `changed`.
+  `registers-only`, `renamed`, `moved`, `added` or `removed`: the first of these that
+  applies. A changed or moved function can also have been renamed, which shows as a
+  different `stored_as` on each side. A changed nested function does not make its parent
+  `changed`. Entries follow the new file, parents first, then the removed functions.
 - `matched_by` says why two functions were paired: `root`, `content`, `name` or
   `similarity`. A similarity pair is a guess, and `similarity` gives the share of
-  instructions and equal nested functions the two have in common (at least 0.5). `name` means the global or field the
-  parent stores the new function under, when that name is unique among the functions
-  compared.
+  instructions and equal nested functions the two have in common (at least 0.5). `name`
+  means the global or field the parent stores the new function under, when no other
+  function of that parent still without an equal counterpart has that name.
 - `instruction_hunks` holds removed and added instructions, each with its `pc` on its own
   side and its byte offset in that file. Instructions are matched with constants compared
   by value and with register numbers ignored. `register_only_changes` counts matched
   instructions whose only difference is registers, and `jump_changes` lists matched jumps
-  that land somewhere else. A jump to a replaced instruction is unchanged when it keeps its
-  place in the replaced run.
+  that land somewhere else, with `registers_differ` when their registers changed too. A
+  jump to a replaced instruction is unchanged when it keeps its place in the replaced run.
+  A `LOADBOOL` that skips the next instruction counts as a jump. A conditional test that
+  skips the jump after it does not.
 - `header_changes` includes the whole validated layout when it differs.
 - An added or removed function lists its constants but not its instructions; use `disasm`.
 - Between two profiles, a whole number stored as an integer equals the same number stored
   as a float. Within one profile they differ.
 - `is_complete` is false when a limit was reached. Some functions may then be listed as
   added and removed although they are versions of each other, and `alignment_complete` is
-  false for a pair shown as one block. A report describes at most 50,000 instructions;
-  `removed_omitted` and `added_omitted` count the rest.
+  false for a pair shown as one block. A report lists at most 50,000 instructions,
+  constants and jumps together; a function's `omitted` counts those left out of its lists.
 - `is_identical` means no difference in the compared content. `not_compared` names what is
   left out. Neither is a claim about behavior.
 

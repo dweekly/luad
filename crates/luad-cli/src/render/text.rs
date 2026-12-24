@@ -1335,20 +1335,26 @@ pub fn render_aligned_diff(
                     i.text
                 )?;
             }
-            for (sign, omitted) in [
-                ("-".red(), hunk.removed_omitted),
-                ("+".green(), hunk.added_omitted),
-            ] {
-                if omitted > 0 {
-                    writeln!(writer, "  {sign} {omitted} more instructions not listed")?;
-                }
-            }
         }
         for j in &f.jump_changes {
             writeln!(
                 writer,
                 "  jump pc {} -> {} is now pc {} -> {}",
                 j.old_pc, j.old_target, j.new_pc, j.new_target
+            )?;
+            if j.registers_differ {
+                writeln!(writer, "    its registers differ too")?;
+            }
+        }
+        if let Some(o) = &f.omitted {
+            writeln!(
+                writer,
+                "  Not listed: {} removed and {} added instructions, {} removed and {} added constants, {} jumps",
+                o.removed_instructions,
+                o.added_instructions,
+                o.removed_constants,
+                o.added_constants,
+                o.jump_changes
             )?;
         }
         if f.register_only_changes > 0 {

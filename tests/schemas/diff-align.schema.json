@@ -80,7 +80,7 @@
       ],
       "properties": {
         "functions": {
-          "description": "Functions with a difference, parents before children.",
+          "description": "Functions with a difference, parents before children, removed functions last.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/FunctionDiff"
@@ -425,6 +425,17 @@
             }
           ]
         },
+        "omitted": {
+          "description": "Present when the report's size limit left entries out of the lists above.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Omitted"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "register_only_changes": {
           "description": "Aligned instructions that differ only in register numbers.",
           "type": "integer",
@@ -483,7 +494,7 @@
       }
     },
     "FunctionStatus": {
-      "description": "Outcome for one function or pair of functions.",
+      "description": "Outcome for one function or pair of functions. The first that applies is reported, so a changed function may also have a different `stored_as` on each side.",
       "oneOf": [
         {
           "description": "Compared content differs.",
@@ -568,23 +579,11 @@
             "$ref": "#/definitions/InstructionRef"
           }
         },
-        "added_omitted": {
-          "description": "Further instructions left out of `added` by the report's size limit.",
-          "type": "integer",
-          "format": "uint",
-          "minimum": 0.0
-        },
         "removed": {
           "type": "array",
           "items": {
             "$ref": "#/definitions/InstructionRef"
           }
-        },
-        "removed_omitted": {
-          "description": "Further instructions left out of `removed` by the report's size limit.",
-          "type": "integer",
-          "format": "uint",
-          "minimum": 0.0
         }
       }
     },
@@ -616,13 +615,14 @@
       }
     },
     "JumpChange": {
-      "description": "An aligned jump that now lands on a different instruction.",
+      "description": "An aligned jump, or a LOADBOOL that skips, that now lands on a different instruction.",
       "type": "object",
       "required": [
         "new_pc",
         "new_target",
         "old_pc",
-        "old_target"
+        "old_target",
+        "registers_differ"
       ],
       "properties": {
         "new_pc": {
@@ -644,6 +644,10 @@
           "type": "integer",
           "format": "uint",
           "minimum": 0.0
+        },
+        "registers_differ": {
+          "description": "Whether the instruction's registers changed too.",
+          "type": "boolean"
         }
       }
     },
@@ -665,7 +669,7 @@
           ]
         },
         {
-          "description": "Both are stored under the same global or field name, which is unique on each side.",
+          "description": "Both are stored under the same global or field name, and no other function left without an equal counterpart has that name.",
           "type": "string",
           "enum": [
             "name"
@@ -679,6 +683,44 @@
           ]
         }
       ]
+    },
+    "Omitted": {
+      "description": "Entries left out by the report's size limit.",
+      "type": "object",
+      "required": [
+        "added_constants",
+        "added_instructions",
+        "jump_changes",
+        "removed_constants",
+        "removed_instructions"
+      ],
+      "properties": {
+        "added_constants": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "added_instructions": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "jump_changes": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "removed_constants": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "removed_instructions": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
     },
     "ParseMode": {
       "description": "Parsing mode behavior.",
