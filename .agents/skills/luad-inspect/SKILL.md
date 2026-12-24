@@ -27,7 +27,7 @@ luac5.1 -s -o rebuilt.luac decompiled.lua &&
   diff <(calls original.luac) <(calls rebuilt.luac) | grep '^<'
 ```
 
-This needs `bash` or `zsh`. Each line is a call in the original that has no match. Look at it before you call it lost, because the same call written another way can show up too. No output doesn't prove that nothing was lost. Recipe 14 in `docs/examples/RECIPES.md` of the luad repository lists what the check misses.
+This needs `bash` or `zsh`. If `luad` reports an error, ignore the result. Otherwise, each line is a call in the original that has no match. Look at it before you call it lost, because the same call written another way can show up too. No output doesn't prove that nothing was lost. Recipe 14 in `docs/examples/RECIPES.md` of the luad repository lists what the check misses.
 
 **Open a file that a decompiler refuses.** `luad convert FILE -o COPY` writes a standard Lua 5.1 copy. Given a folder, it converts every compiled Lua 5.1 file in it.
 
