@@ -227,10 +227,11 @@ file with such a string. In rare cases the bytes also fit the declared width, an
 reports wrong constants. Files compiled on the radio aren't affected.
 
 Big-endian files are read like little-endian ones, and `validated_layout` says `endian=0`
-instead of `endian=1`. `raw_word` is the instruction as a number, and every `raw_hex` of an
-instruction or constant lists its bytes least significant first in both cases, so the two builds
-of one program compare equal. A `source` always holds the bytes as they are in the file. The one
-big-endian form that is refused is a header with a byte-order byte of 1.
+instead of `endian=1`. Everything but `source` is the same for the two builds of one program:
+`raw_word` is the instruction as a number, `disasm` repeats that number in hexadecimal as the
+instruction's `raw_hex`, and every other `raw_hex` of an instruction or constant lists the bytes
+least significant first. A `source` holds the bytes as they are in the file. The one big-endian
+form that is refused is a header with a byte-order byte of 1.
 
 A 4-byte float decodes to the exact value it stores, so 0.1 prints as `0.10000000149011612`.
 
@@ -679,8 +680,7 @@ fact at a later call site, because the holder may have written the same key; onl
 written after the last such point are reported, and the escape marks the contents
 `incomplete` whether or not a field was dropped, since the holder may have added a key this
 prototype never writes. A table with no field left to report carries no contents at all. A
-call that cannot reach the table does not affect it. A write under an undeterminable key also
-drops the fields written before it, and leaves the table `incomplete`. When bounded definitions reach a control-flow join, `alternatives`
+call that cannot reach the table does not affect it. When bounded definitions reach a control-flow join, `alternatives`
 emits a deduplicated, deterministically ordered list of candidate origin expressions
 with reaching evidence. Structurally equal options are deduplicated with their evidence
 unioned. An option may itself be `unknown` carrying its own reason: a join with one bounded

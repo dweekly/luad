@@ -391,7 +391,7 @@ fn load_proto_51(
                 };
                 ConstantValue::ShortString(string)
             }
-            // OpenWrt/eLua LNUM patch adds LUA_TINT = 9: a 4-byte little-endian signed integer
+            // OpenWrt/eLua LNUM patch adds LUA_TINT = 9: a 4-byte signed integer
             // constant. Explicitly gated behind the LNUM32 profiles.
             9 => {
                 if layout.profile.is_lnum32() {

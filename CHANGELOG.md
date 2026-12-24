@@ -24,15 +24,13 @@ is promoted to a supported tier and no interface carries a compatibility promise
   metamethod instruction, and that stored constants and table sizes are possible.
 - `cfg`, `xrefs`, `query` and `diff` no longer say that a good Lua 5.2, 5.3 or 5.5 file "failed
   validation checks". They say that the command doesn't support its Lua version.
-- On damaged Lua 5.4 files, `companion_pc` in `disasm` links two instructions only when they
-  form a pair. It linked `LOADKX` or a metamethod instruction to any neighbor.
+- On damaged Lua 5.4 files, `companion_pc` in `disasm` links two instructions only when their
+  opcodes form a pair. It linked `LOADKX` or a metamethod instruction to any neighbor.
 - `disasm -f json` no longer labels the upvalue number of Lua 5.4 `GETUPVAL`, `SETUPVAL`,
   `GETTABUP` and `SETTABUP` as a register.
 - `callees` and the commands built on it name calls such as `os.execute` in large Lua 5.1
   functions. With more than 256 constants, `luac` puts the name in a register first, and luad
-  reported those calls as `dynamic-key`. `origins` also describes tables filled that way.
-- `origins` no longer reports a table's old fields after a write under an unknown key. After
-  `t = {a = 1}` and `t[k] = 2`, a call that got `t` still showed `a` as 1.
+  reported those calls as `dynamic-key`.
 
 ## 0.6.0 — 2026-12-24
 

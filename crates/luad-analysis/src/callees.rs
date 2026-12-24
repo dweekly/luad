@@ -171,7 +171,11 @@ enum ValueKind {
         basis: SymbolicPathBasis,
         segments: Vec<Arc<str>>,
     },
-    LiteralString(Arc<str>),
+    LiteralString {
+        display: Arc<str>,
+        /// The constant itself, if a `LOADK` in the same basic block put it here.
+        constant: Option<luad_core::model::ConstantValue>,
+    },
     Closure(ProtoPath),
     NonClosure,
 }
@@ -310,6 +314,15 @@ fn meet_predecessors(
             }
         }
     }
+    for slot in &mut result {
+        if let FlowValue::Known(KnownValue {
+            kind: ValueKind::LiteralString { constant, .. },
+            ..
+        }) = slot
+        {
+            *constant = None;
+        }
+    }
     result
 }
 
@@ -436,7 +449,10 @@ fn value_kinds_equal_for_state(left: &ValueKind, right: &ValueKind) -> bool {
                 segments: right_segments,
             },
         ) => left_basis == right_basis && left_segments == right_segments,
-        (ValueKind::LiteralString(left), ValueKind::LiteralString(right)) => left == right,
+        (
+            ValueKind::LiteralString { display: left, .. },
+            ValueKind::LiteralString { display: right, .. },
+        ) => left == right,
         (ValueKind::Closure(left), ValueKind::Closure(right)) => left == right,
         (ValueKind::NonClosure, ValueKind::NonClosure) => true,
         _ => false,
@@ -484,7 +500,10 @@ fn values_join(left: &ValueKind, right: &ValueKind) -> bool {
                 segments: rs,
             },
         ) => lb == rb && ls == rs,
-        (ValueKind::LiteralString(l), ValueKind::LiteralString(r)) => l == r,
+        (
+            ValueKind::LiteralString { display: l, .. },
+            ValueKind::LiteralString { display: r, .. },
+        ) => l == r,
         (ValueKind::Closure(l), ValueKind::Closure(r)) => l == r,
         (ValueKind::NonClosure, ValueKind::NonClosure) => true,
         _ => false,
@@ -535,7 +554,10 @@ fn transfer(
                     set_known(
                         state,
                         dest,
-                        ValueKind::LiteralString(value),
+                        ValueKind::LiteralString {
+                            display: value,
+                            constant: constant_operand(inst),
+                        },
                         [inst.id.clone()],
                     );
                 } else if has_constant_operand(inst) {
@@ -587,31 +609,38 @@ fn transfer(
     }
 }
 
-/// The key of a table lookup, and the instructions that put it in a register.
+/// The key of a table lookup, and the `LOADK` that put it in a register, if one did.
 ///
 /// An instruction can name only the first 256 constants of a function. For any later one the
-/// compiler loads the key into a register first, so a name known to be there counts as well.
+/// compiler loads the key into a register directly before the lookup. A register loaded
+/// earlier doesn't count: it can be a variable, which a closure may have changed since.
 fn lookup_key(
     inst: &SemanticInstruction,
     before: &RegisterState,
-) -> Option<(luad_core::model::ConstantValue, BTreeSet<StableId>)> {
+) -> Option<(luad_core::model::ConstantValue, Option<StableId>)> {
     if let Some(key) = constant_operand(inst) {
-        return Some((key, BTreeSet::new()));
+        return Some((key, None));
+    }
+    let register = register_operand(inst, 2)?;
+    // `SELF` writes its receiver to R(A+1) before it reads the key.
+    if inst.mnemonic == "SELF" && register_operand(inst, 0)?.checked_add(1) == Some(register) {
+        return None;
     }
     let FlowValue::Known(KnownValue {
-        kind: ValueKind::LiteralString(name),
+        kind: ValueKind::LiteralString {
+            constant: Some(key),
+            ..
+        },
         evidence,
-    }) = get_register(before, register_operand(inst, 2)?)
+    }) = before.get(usize::from(register))?
     else {
         return None;
     };
-    // The register holds the displayed name. A backslash there may stand for other bytes, and
-    // the exact ones are no longer known.
-    if name.contains('\\') {
+    let StableId::Instruction { proto, pc } = &inst.id else {
         return None;
-    }
-    let key = luad_core::model::LuaString::from_bytes(name.as_bytes());
-    Some((luad_core::model::ConstantValue::ShortString(key), evidence))
+    };
+    let previous = StableId::instruction(proto.clone(), pc.checked_sub(1)?);
+    (evidence.len() == 1 && evidence.contains(&previous)).then(|| (key.clone(), Some(previous)))
 }
 
 fn transfer_table_lookup(
@@ -629,7 +658,7 @@ fn transfer_table_lookup(
     if is_self {
         set_register(state, dest.saturating_add(1), get_register(before, source));
     }
-    let Some((key_val, key_evidence)) = lookup_key(inst, before) else {
+    let Some((key_val, key_load)) = lookup_key(inst, before) else {
         set_register(
             state,
             dest,
@@ -668,7 +697,7 @@ fn transfer_table_lookup(
                 );
             } else {
                 segments.push(segment);
-                evidence.extend(key_evidence);
+                evidence.extend(key_load);
                 evidence.insert(inst.id.clone());
                 set_register(
                     state,
@@ -689,7 +718,7 @@ fn transfer_table_lookup(
                         lookup_kind,
                         key: key_val,
                     },
-                    evidence: key_evidence.into_iter().chain([inst.id.clone()]).collect(),
+                    evidence: key_load.into_iter().chain([inst.id.clone()]).collect(),
                 }),
             );
         }
@@ -727,7 +756,9 @@ fn transfer_require(
     let argument = get_register(before, base.saturating_add(1));
     if exact_shape && is_require {
         if let FlowValue::Known(KnownValue {
-            kind: ValueKind::LiteralString(module),
+            kind: ValueKind::LiteralString {
+                display: module, ..
+            },
             mut evidence,
         }) = argument
         {
@@ -969,7 +1000,7 @@ fn fact_from_state(
             evidence: evidence.into_iter().collect(),
         },
         FlowValue::Known(KnownValue {
-            kind: ValueKind::NonClosure | ValueKind::LiteralString(_),
+            kind: ValueKind::NonClosure | ValueKind::LiteralString { .. },
             ..
         }) => CalleeResolution::Unresolved {
             reason: CalleeUnresolvedReason::UnsupportedValue,
@@ -1081,7 +1112,10 @@ fn flow_from_capture(value: &CaptureValue) -> FlowValue {
             evidence: evidence.iter().cloned().collect(),
         }),
         CaptureValue::LiteralString { value, evidence } => FlowValue::Known(KnownValue {
-            kind: ValueKind::LiteralString(value.clone()),
+            kind: ValueKind::LiteralString {
+                display: value.clone(),
+                constant: None,
+            },
             evidence: evidence.iter().cloned().collect(),
         }),
         CaptureValue::Closure {
@@ -1687,7 +1721,7 @@ fn capture_from_flow(value: FlowValue) -> CaptureValue {
             evidence: evidence.into_iter().collect(),
         },
         FlowValue::Known(KnownValue {
-            kind: ValueKind::LiteralString(value),
+            kind: ValueKind::LiteralString { display: value, .. },
             evidence,
         }) => CaptureValue::LiteralString {
             value,
@@ -1928,7 +1962,10 @@ mod tests {
 
     #[test]
     fn equal_join_unions_evidence_deterministically() {
-        let kind = ValueKind::LiteralString("x".into());
+        let kind = ValueKind::LiteralString {
+            display: "x".into(),
+            constant: None,
+        };
         let left = FlowValue::Known(KnownValue {
             kind: kind.clone(),
             evidence: [StableId::instruction(ProtoPath::root(), 9)]
