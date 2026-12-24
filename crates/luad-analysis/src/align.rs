@@ -13,6 +13,7 @@ use luad_dialect_lua51::opcodes::{Opcode51, RawInstruction51};
 use luad_dialect_lua51::roles::{discover_roles_lua51, Lua51PhysicalRole};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Smallest shared share of instructions that pairs two functions by similarity.
 pub const MIN_SIMILARITY: f64 = 0.5;
@@ -324,42 +325,47 @@ impl Interner {
     }
 
     fn constant(&mut self, value: &ConstantValue, unify_numbers: bool) -> u32 {
-        let number = |tag: u8, bits: u64| {
-            let mut key = vec![tag];
-            key.extend_from_slice(&bits.to_be_bytes());
-            key
-        };
-        let key = match value {
-            ConstantValue::Nil => vec![0],
-            ConstantValue::Boolean(v) => vec![1, u8::from(*v)],
-            // Profiles that store whole numbers differently still mean the same number.
-            ConstantValue::Integer { val, .. }
-                if unify_numbers && (*val as f64) as i128 == i128::from(*val) =>
-            {
-                number(3, (*val as f64).to_bits())
-            }
-            ConstantValue::Integer { val, .. } => number(2, *val as u64),
-            // Widening a 4-byte NaN can change its bits, so the stored bytes count too.
-            ConstantValue::Float {
-                val,
-                raw_hex,
-                is_nan,
-                ..
-            } => {
-                let mut key = number(3, val.to_bits());
-                if *is_nan {
-                    key.extend_from_slice(raw_hex.as_bytes());
-                }
-                key
-            }
-            ConstantValue::ShortString(s) | ConstantValue::LongString(s) => {
-                let mut key = vec![4];
-                key.extend_from_slice(&s.raw_bytes);
-                key
-            }
-        };
         let next = self.constants.len() as u32;
+        let key = constant_key(value, unify_numbers);
         *self.constants.entry(key).or_insert(next)
+    }
+}
+
+/// Bytes that are equal exactly when two constants count as equal.
+fn constant_key(value: &ConstantValue, unify_numbers: bool) -> Vec<u8> {
+    let number = |tag: u8, bits: u64| {
+        let mut key = vec![tag];
+        key.extend_from_slice(&bits.to_be_bytes());
+        key
+    };
+    match value {
+        ConstantValue::Nil => vec![0],
+        ConstantValue::Boolean(v) => vec![1, u8::from(*v)],
+        // Profiles that store whole numbers differently still mean the same number.
+        ConstantValue::Integer { val, .. }
+            if unify_numbers && (*val as f64) as i128 == i128::from(*val) =>
+        {
+            number(3, (*val as f64).to_bits())
+        }
+        ConstantValue::Integer { val, .. } => number(2, *val as u64),
+        // Widening a 4-byte NaN can change its bits, so the stored bytes count too.
+        ConstantValue::Float {
+            val,
+            raw_hex,
+            is_nan,
+            ..
+        } => {
+            let mut key = number(3, val.to_bits());
+            if *is_nan {
+                key.extend_from_slice(raw_hex.as_bytes());
+            }
+            key
+        }
+        ConstantValue::ShortString(s) | ConstantValue::LongString(s) => {
+            let mut key = vec![4];
+            key.extend_from_slice(&s.raw_bytes);
+            key
+        }
     }
 }
 
@@ -386,6 +392,9 @@ struct Function<'a> {
     jump_at: BTreeMap<usize, usize>,
     /// Content of this function and everything nested in it.
     digest: u32,
+    /// Orders functions by content. Unlike `digest`, it doesn't depend on which function was
+    /// read first. Functions with equal digests can differ here, so it never decides equality.
+    rank: [u8; 32],
     /// Children in the order CLOSURE instructions first reach them, then the unreached
     /// ones by content. Independent of how the compiler numbered them.
     ordered_children: Vec<usize>,
@@ -445,6 +454,7 @@ fn index<'a>(
         child_at: BTreeMap::new(),
         jump_at: BTreeMap::new(),
         digest: 0,
+        rank: [0; 32],
         ordered_children: Vec::new(),
     });
     let roles = discover_roles_lua51(proto).roles;
@@ -538,6 +548,36 @@ fn index<'a>(
     unreached.sort_by_key(|&child| out[child].digest);
     key.push(-3);
     key.extend(unreached.iter().map(|&child| i64::from(out[child].digest)));
+    unreached.sort_by_key(|&child| out[child].rank);
+    let mut rank = Sha256::new();
+    for size in [
+        usize::from(proto.numparams),
+        usize::from(proto.is_vararg),
+        usize::from(proto.maxstacksize),
+        proto.upvalues.len(),
+        proto.constants.len(),
+        proto.instructions.len(),
+    ] {
+        rank.update((size as u64).to_be_bytes());
+    }
+    for constant in &proto.constants {
+        let bytes = constant_key(&constant.value, unify_numbers);
+        rank.update((bytes.len() as u64).to_be_bytes());
+        rank.update(bytes);
+    }
+    for (pc, word) in proto.instructions.iter().enumerate() {
+        match child_at.get(&pc).and_then(|&c| children.get(c)) {
+            Some(child) => {
+                rank.update((word.raw_word & 0x3fff).to_be_bytes());
+                rank.update(first_use[child].to_be_bytes());
+                rank.update(out[*child].rank);
+            }
+            None => rank.update(word.raw_word.to_be_bytes()),
+        }
+    }
+    for &child in &unreached {
+        rank.update(out[child].rank);
+    }
     ordered_children.extend(unreached);
     let digest = interner.token(key);
     let function = &mut out[slot];
@@ -548,6 +588,7 @@ fn index<'a>(
     function.child_at = child_at;
     function.jump_at = jump_at;
     function.digest = digest;
+    function.rank = rank.finalize().into();
     function.ordered_children = ordered_children;
     slot
 }
@@ -613,36 +654,31 @@ impl Unpaired {
     }
 
     /// The functions in `left` that `self`'s side can spare for an inexact match, because
-    /// the `other` side has too few exact copies for all of them. Those that would keep
-    /// their name in an exact match are spared last.
+    /// the `other` side has too few exact copies for all of them. A copy is spared only when
+    /// the other side also lacks one with its name.
     fn spare(&self, other: &Self, functions: &[Function<'_>], left: &[usize]) -> Vec<usize> {
-        let count = |side: &Self, digest| side.copies.get(&digest).copied().unwrap_or(0);
-        let mut named = HashMap::new();
-        let mut keeps_name = Vec::new();
-        for &f in left {
-            let key = (functions[f].digest, functions[f].name);
-            let available = other.named.get(&key).copied().unwrap_or(0);
-            let used: &mut usize = named.entry(key).or_default();
-            *used += 1;
-            keeps_name.push(*used <= available);
-        }
-        let mut surplus: HashMap<u32, usize> = HashMap::new();
-        let mut spared = vec![false; left.len()];
-        for names_kept in [false, true] {
-            // Among equals the first ones created keep the exact copies.
-            for (at, &f) in left.iter().enumerate().rev() {
-                let digest = functions[f].digest;
-                let surplus = surplus
-                    .entry(digest)
-                    .or_insert_with(|| count(self, digest).saturating_sub(count(other, digest)));
-                if keeps_name[at] == names_kept && *surplus > 0 {
-                    *surplus -= 1;
-                    spared[at] = true;
-                }
+        let copies = |side: &Self, digest| side.copies.get(&digest).copied().unwrap_or(0);
+        let named = |side: &Self, key| side.named.get(&key).copied().unwrap_or(0);
+        let (mut surplus, mut unnamed) = (HashMap::new(), HashMap::new());
+        let mut spared = Vec::new();
+        // Among equals the first ones created keep the exact copies.
+        for &f in left.iter().rev() {
+            let digest = functions[f].digest;
+            let key = (digest, functions[f].name);
+            let surplus = surplus
+                .entry(digest)
+                .or_insert_with(|| copies(self, digest).saturating_sub(copies(other, digest)));
+            let unnamed = unnamed
+                .entry(key)
+                .or_insert_with(|| named(self, key).saturating_sub(named(other, key)));
+            if *surplus > 0 && *unnamed > 0 {
+                *surplus -= 1;
+                *unnamed -= 1;
+                spared.push(f);
             }
         }
-        let kept = left.iter().zip(spared);
-        kept.filter_map(|(&f, spare)| spare.then_some(f)).collect()
+        spared.reverse();
+        spared
     }
 }
 
@@ -1319,7 +1355,10 @@ pub fn align_chunks(old: &Chunk, new: &Chunk) -> Result<AlignedDiff, AlignError>
             continue;
         }
         let mut children = matcher.pair_children(pair.old, pair.new);
-        children.sort_by_key(|p| p.new);
+        // Pairing one parent's children can use up copies another parent would match, so
+        // parents take their turn in order of first use, not in the order they are numbered.
+        let turn: HashMap<usize, usize> = b.ordered_children.iter().copied().zip(0..).collect();
+        children.sort_by_key(|p| turn[&p.new]);
         let (mut old_ids, mut new_ids) = (HashMap::new(), HashMap::new());
         for child in &children {
             next_pair_id += 1;

@@ -1,10 +1,12 @@
 //! Function-aligned comparison, checked against source changes and the disassembler.
 
+use std::collections::{HashMap, HashSet};
 use std::process::{Command, Output};
 
 use luad_analysis::{align_chunks, AlignedDiff, FunctionStatus, MatchBasis};
 use luad_core::disasm::{DisassembledPrototype, OperandKind};
 use luad_core::model::{Chunk, ConstantValue, Prototype};
+use luad_core::{ProtoPath, StableId};
 use luad_dialect_lua51::disassemble_proto_lua51;
 use luad_oracle::{compile_and_parse_lua51, compile_source_lua51, luad_binary_path};
 use serde_json::Value;
@@ -937,6 +939,16 @@ fn exact_copies_are_paired_before_similar_functions() {
             ]
         );
     }
+    // Also when the copy with that name belongs to another parent.
+    let parents = |a: &str, b: &str| format!("function A() {a} end function B() {b} end");
+    let old = parents(g, h);
+    let new = parents("function k() return 2 end", "function j() return 3 end") + " " + g;
+    for swap in [false, true] {
+        let old = if swap { parents(h, g) } else { old.clone() };
+        let found = moves(&old, &new);
+        assert!(found.contains(&row(Moved, "g", "g")), "{found:?}");
+        assert!(found.iter().any(|r| r.0 == Changed && r.1 == "h"));
+    }
 }
 
 /// Number the children of every function differently without changing what it means.
@@ -956,6 +968,135 @@ fn renumber(proto: &mut Prototype, random: &mut impl FnMut(usize) -> usize) {
     }
     let children = proto.protos.iter_mut();
     children.for_each(|child| renumber(child, random));
+}
+
+/// Give some functions children that no instruction creates.
+fn add_unused(proto: &mut Prototype, spare: &[Prototype], random: &mut impl FnMut(usize) -> usize) {
+    for child in &mut proto.protos {
+        add_unused(child, spare, random);
+    }
+    if random(3) == 0 {
+        for _ in 0..random(4) {
+            proto.protos.push(spare[random(spare.len())].clone());
+        }
+    }
+}
+
+/// Everything reported about each function except IDs and offsets, which follow numbering.
+fn without_places(diff: &AlignedDiff) -> Vec<String> {
+    fn strip(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                fields.retain(|key, _| key != "id" && key != "byte_offset");
+                if let Some(serde_json::Value::String(text)) = fields.get_mut("text") {
+                    // `CLOSURE R0 0/2` names the child it creates.
+                    if text.starts_with("CLOSURE") {
+                        text.truncate(text.rfind(' ').unwrap());
+                    }
+                }
+                fields.values_mut().for_each(strip);
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let rows = diff.functions.iter().map(|function| {
+        let mut row = serde_json::to_value(function).unwrap();
+        strip(&mut row);
+        row.to_string()
+    });
+    let mut rows: Vec<String> = rows.collect();
+    rows.sort();
+    rows
+}
+
+/// Content of a function and everything nested in it, whatever its children's numbers.
+fn signature(proto: &Prototype) -> String {
+    let children: Vec<String> = proto.protos.iter().map(signature).collect();
+    let mut uses = Vec::new();
+    let mut out = format!(
+        "({} {} {:?}",
+        proto.numparams, proto.maxstacksize, proto.is_vararg
+    );
+    for constant in &proto.constants {
+        out += &format!(" {:?}", constant.value);
+    }
+    for word in &proto.instructions {
+        if word.raw_word & 0x3f == 36 {
+            let child = (word.raw_word >> 14) as usize;
+            let first = uses.iter().position(|&used| used == child);
+            let first = first.unwrap_or_else(|| {
+                uses.push(child);
+                uses.len() - 1
+            });
+            out += &format!(" {:x}#{first}{}", word.raw_word & 0x3fff, children[child]);
+        } else {
+            out += &format!(" {:x}", word.raw_word);
+        }
+    }
+    let unused = (0..children.len()).filter(|child| !uses.contains(child));
+    let mut unused: Vec<&String> = unused.map(|child| &children[child]).collect();
+    unused.sort();
+    format!("{out} | {unused:?})")
+}
+
+fn signatures(proto: &Prototype, out: &mut HashMap<String, String>) {
+    out.insert(proto.id.to_string(), signature(proto));
+    proto.protos.iter().for_each(|child| signatures(child, out));
+}
+
+/// Set the IDs that a parser would have given.
+fn number(proto: &mut Prototype, path: ProtoPath) {
+    for (at, child) in proto.protos.iter_mut().enumerate() {
+        number(child, path.child(at));
+    }
+    proto.id = StableId::proto(path);
+}
+
+/// Which parent is compared first, and which unused function is read first, both decide who
+/// gets a shared match. Neither may depend on numbering.
+#[test]
+fn numbering_never_decides_between_matches() {
+    let old = parse(
+        "function A() function g() return 1 end end function B() function h() return 3 end end",
+    );
+    let new = parse(
+        "function A() function k() return 2 end end function B() function h() return 1 end end",
+    );
+    let mut swapped = new.clone();
+    let mut reverse = |below: usize| below.saturating_sub(2);
+    renumber(&mut swapped.main_proto, &mut reverse);
+    assert_ne!(
+        new.main_proto.instructions[0].raw_word,
+        swapped.main_proto.instructions[0].raw_word
+    );
+    let (a, b) = (
+        align_chunks(&old, &new).unwrap(),
+        align_chunks(&old, &swapped).unwrap(),
+    );
+    assert_eq!(a.summary, b.summary);
+    assert_eq!(without_places(&a), without_places(&b));
+
+    let unused = |bodies: &[&str]| {
+        let mut chunk = parse("");
+        for body in bodies {
+            let function = parse(&format!("function f() {body} end"));
+            chunk
+                .main_proto
+                .protos
+                .push(function.main_proto.protos[0].clone());
+        }
+        chunk
+    };
+    // Both new functions hold the same instructions as the old one, in another order.
+    let old = unused(&["a() b() c()"]);
+    let bodies = ["a() c() b()", "c() b() a()"];
+    let (a, b) = (
+        align_chunks(&old, &unused(&bodies)).unwrap(),
+        align_chunks(&old, &unused(&[bodies[1], bodies[0]])).unwrap(),
+    );
+    assert_eq!((a.summary.changed, a.summary.added), (1, 1));
+    assert_eq!(without_places(&a), without_places(&b));
 }
 
 /// Function numbering is not compared, so it must not change what is reported either. Few
@@ -987,40 +1128,46 @@ fn numbering_never_changes_the_report() {
         }
         out
     }
+    let spare = parse(
+        "function a() return 1 end function b() x() y() z() end function c() z() x() y() end
+         function d() function f() return 1 end end function e() y() z() x() end",
+    );
+    let spare = spare.main_proto.protos;
     for case in 0..400 {
-        let old = parse(&functions(0, &mut random));
-        let new = parse(&functions(0, &mut random));
+        let mut old = parse(&functions(0, &mut random));
+        let mut new = parse(&functions(0, &mut random));
+        if case % 2 == 0 {
+            add_unused(&mut old.main_proto, &spare, &mut random);
+            add_unused(&mut new.main_proto, &spare, &mut random);
+            number(&mut old.main_proto, ProtoPath::root());
+            number(&mut new.main_proto, ProtoPath::root());
+        }
         let expected = align_chunks(&old, &new).unwrap();
         let (mut old2, mut new2) = (old.clone(), new.clone());
         renumber(&mut old2.main_proto, &mut random);
         renumber(&mut new2.main_proto, &mut random);
         assert!(align_chunks(&old, &old2).unwrap().is_identical, "{case}");
-        let found = align_chunks(&old2, &new2).unwrap();
-        let sorted = |diff: &AlignedDiff| {
-            let mut rows: Vec<String> = diff
-                .functions
-                .iter()
-                .map(|f| {
-                    let name = |side: &Option<luad_analysis::FunctionRef>| {
-                        side.as_ref()
-                            .map(|f| (f.stored_as.clone(), f.instruction_count))
-                    };
-                    let sides = (name(&f.old), name(&f.new));
-                    format!(
-                        "{:?} {:?} {:?} {sides:?}",
-                        f.status, f.matched_by, f.similarity
-                    )
-                })
-                .collect();
-            rows.sort();
-            rows
-        };
-        assert_eq!(sorted(&expected), sorted(&found), "{case}");
-        assert_eq!(expected.summary, found.summary, "{case}");
-        // No exact copy is left on both sides unless something larger claimed one of them.
-        let backward = align_chunks(&new, &old).unwrap().summary;
-        let forward = expected.summary;
-        let difference = |s: &luad_analysis::AlignmentSummary| s.added as i64 - s.removed as i64;
-        assert_eq!(difference(&forward), -difference(&backward), "{case}");
+        for (a, b) in [(&old, &new2), (&old2, &new), (&old2, &new2)] {
+            let found = align_chunks(a, b).unwrap();
+            assert_eq!(without_places(&expected), without_places(&found), "{case}");
+            assert_eq!(expected.summary, found.summary, "{case}");
+            assert_eq!(expected.is_complete, found.is_complete, "{case}");
+        }
+        // A function reported as removed has no copy among the added ones.
+        let (mut olds, mut news) = (HashMap::new(), HashMap::new());
+        signatures(&old.main_proto, &mut olds);
+        signatures(&new.main_proto, &mut news);
+        let one_sided = expected.functions.iter();
+        let one_sided = one_sided.filter(|f| f.old.is_none() || f.new.is_none());
+        let (mut removed, mut added) = (HashSet::new(), HashSet::new());
+        for function in one_sided {
+            if let Some(f) = &function.old {
+                removed.insert(&olds[&f.id.to_string()]);
+            }
+            if let Some(f) = &function.new {
+                added.insert(&news[&f.id.to_string()]);
+            }
+        }
+        assert!(removed.is_disjoint(&added), "{case}");
     }
 }
