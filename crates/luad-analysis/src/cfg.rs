@@ -549,44 +549,6 @@ fn lowest_semidominator(
     best[v]
 }
 
-/// Blocks reachable from the entry, each before the blocks it leads to except along back edges.
-///
-/// Keeps its own stack: a hostile function can chain enough blocks to overflow the call stack.
-pub(crate) fn reverse_postorder(cfg: &ControlFlowGraph) -> Vec<usize> {
-    let sorted_successors = |block: usize| {
-        let mut successors: Vec<_> = cfg.blocks[block]
-            .successors
-            .iter()
-            .map(|edge| edge.to_block)
-            .collect();
-        successors.sort_unstable();
-        successors.dedup();
-        successors.into_iter()
-    };
-    let mut order = Vec::new();
-    let mut seen = vec![false; cfg.blocks.len()];
-    let mut path = Vec::new();
-    if let Some(entry) = cfg.blocks.iter().position(|block| block.is_entry) {
-        seen[entry] = true;
-        path.push((entry, sorted_successors(entry)));
-    }
-    while let Some((block, successors)) = path.last_mut() {
-        match successors.next() {
-            Some(next) => {
-                if !std::mem::replace(&mut seen[next], true) {
-                    path.push((next, sorted_successors(next)));
-                }
-            }
-            None => {
-                order.push(*block);
-                path.pop();
-            }
-        }
-    }
-    order.reverse();
-    order
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -647,6 +609,5 @@ mod tests {
         let edges: Vec<_> = (1..count).flat_map(|b| [(b - 1, b), (b, b / 2)]).collect();
         let cfg = ControlFlowGraph::from_adjacency_list(count, &edges);
         assert_eq!(cfg.blocks[count - 1].immediate_dominator, Some(count - 2));
-        assert_eq!(reverse_postorder(&cfg), (0..count).collect::<Vec<_>>());
     }
 }

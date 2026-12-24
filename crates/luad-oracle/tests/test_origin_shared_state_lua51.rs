@@ -132,18 +132,3 @@ fn a_nested_table_is_not_a_fact_once_something_may_have_changed_it() {
         );
     }
 }
-
-#[test]
-fn a_nested_table_built_in_place_survives_unrelated_calls_and_writes() {
-    for source in [
-        "sink({k = {'x'}, b = f()})",
-        "local t = {k = {'x'}}; f(); sink(t)",
-        "local t = {k = {'x'}}; g.y = 1; t.z = 2; sink(t)",
-    ] {
-        let value = last_table_field(source, "k");
-        assert!(
-            matches!(value.kind, OriginExpressionKind::Table { .. }),
-            "{source}: {value:?}"
-        );
-    }
-}

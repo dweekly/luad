@@ -480,7 +480,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                             format!(
                                 "LOADNIL register span R({})..R({}) exceeds maxstacksize {}",
                                 raw.a,
-                                raw.a + raw.b as u8,
+                                raw.a as u16 + raw.b,
                                 proto.maxstacksize
                             ),
                         )
@@ -498,7 +498,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                             format!(
                                 "SELF target register window R({})..R({}) exceeds maxstacksize {}",
                                 raw.a,
-                                raw.a + 1,
+                                raw.a as u16 + 1,
                                 proto.maxstacksize
                             ),
                         )
@@ -575,7 +575,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                             format!(
                                 "FORLOOP internal registers R({})..R({}) exceed maxstacksize {}",
                                 raw.a,
-                                raw.a + 3,
+                                raw.a as u16 + 3,
                                 proto.maxstacksize
                             ),
                         )
@@ -593,7 +593,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                             format!(
                                 "FORPREP internal registers R({})..R({}) exceed maxstacksize {}",
                                 raw.a,
-                                raw.a + 2,
+                                raw.a as u16 + 2,
                                 proto.maxstacksize
                             ),
                         )

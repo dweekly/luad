@@ -6,16 +6,18 @@ use std::process::{Command, Output};
 
 use serde_json::{json, Value};
 
-const PINNED_CODES: [&str; 174] = [
+const PINNED_CODES: [&str; 179] = [
     "ANA-LIMIT-001",
     "ANA-LIMIT-002",
     "ANA-LIMIT-003",
     "ANA-LIMIT-004",
+    "ANA-LIMIT-005",
     "ANA-PRECOND-001",
     "CORE-LIMIT-001",
     "CORE-LIMIT-002",
     "CORE-LIMIT-003",
     "CORE-LIMIT-004",
+    "CORE-LIMIT-005",
     "CORE-OVERFLOW-001",
     "CORE-SLICE-001",
     "CORE-TRUNC-001",
@@ -119,6 +121,7 @@ const PINNED_CODES: [&str; 174] = [
     "L54-CODE-001",
     "L54-CONST-001",
     "L54-CONST-002",
+    "L54-CONST-003",
     "L54-HEADER-001",
     "L54-HEADER-002",
     "L54-HEADER-003",
@@ -135,6 +138,7 @@ const PINNED_CODES: [&str; 174] = [
     "L54-SIZE-001",
     "L54-STR-001",
     "L54-UPVAL-001",
+    "L54-VAL-COMPANION-001",
     "L54-VAL-CONST-001",
     "L54-VAL-HEADER-001",
     "L54-VAL-HEADER-002",
@@ -143,6 +147,7 @@ const PINNED_CODES: [&str; 174] = [
     "L54-VAL-OPCODE-001",
     "L54-VAL-PROTO-001",
     "L54-VAL-REG-001",
+    "L54-VAL-TABLE-001",
     "L54-VAL-UPVAL-001",
     "L54-VAL-UPVAL-002",
     "L54-VARINT-001",
@@ -237,11 +242,12 @@ const CONTROL_FLOW_CODES: [&str; 7] = [
     "L55-JMP-001",
 ];
 
-const ANALYSIS_CODES: [&str; 6] = [
+const ANALYSIS_CODES: [&str; 7] = [
     "ANA-LIMIT-001",
     "ANA-LIMIT-002",
     "ANA-LIMIT-003",
     "ANA-LIMIT-004",
+    "ANA-LIMIT-005",
     "ANA-PRECOND-001",
     "INTERNAL-IDENTITY-001",
 ];
@@ -298,7 +304,7 @@ const STRUCTURE_CODES: [&str; 49] = [
     "L55-STACK-001",
 ];
 
-const INSTRUCTION_CODES: [&str; 54] = [
+const INSTRUCTION_CODES: [&str; 56] = [
     "L51-BOOL-001",
     "L51-CLOSURE-001",
     "L51-CLOSURE-002",
@@ -338,10 +344,12 @@ const INSTRUCTION_CODES: [&str; 54] = [
     "L54-INVALID-OPCODE",
     "L54-OOB-CONSTANT",
     "L54-OOB-PROTO",
+    "L54-VAL-COMPANION-001",
     "L54-VAL-CONST-001",
     "L54-VAL-OPCODE-001",
     "L54-VAL-PROTO-001",
     "L54-VAL-REG-001",
+    "L54-VAL-TABLE-001",
     "L54-VAL-UPVAL-001",
     "L54-VAL-UPVAL-002",
     "L55-COMPANION-001",

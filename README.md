@@ -19,10 +19,10 @@ sits in the original bytes. It's a Rust command-line tool and library, written w
 `unsafe` code, and it handles the nonstandard Lua chunks that turn up in router and other
 embedded firmware.
 
-It doesn't decompile. If you want source code back, `luad` tells you exactly which
-profile the chunk uses, so you can give it to a decompiler that reads that profile.
+It doesn't decompile. If you want source code back from a router's Lua and your decompiler
+refuses the file, `luad convert` can usually write a standard copy for it to read.
 
-## Status: 0.5.0, experimental
+## Status: 0.6.0, experimental
 
 This is an early release of a tool built for fun. It works and gives real answers on
 real firmware, but no Lua version is officially supported yet, and you shouldn't base
@@ -57,8 +57,8 @@ Verdict:           ValidForParser
 ```
 
 Look at the `Layout` line. This chunk is an OpenWrt-style build with a 32-bit `size_t`
-and an integer-based number format. Stock desktop Lua never produces that, and tools
-built on the stock loader either refuse it or misread it. The command goes on to print
+and a number format that has both 32-bit integers and 8-byte floating-point numbers.
+Stock desktop Lua never produces that, and tools built on the stock loader either refuse it or misread it. The command goes on to print
 the full header and a summary of each function; the overview above is just the first
 block.
 
@@ -117,14 +117,19 @@ fuzz suite, follow [docs/BRINGUP.md](docs/BRINGUP.md) instead.
 luad inspect chunk.luac                     # identify format and summarize
 luad disasm chunk.luac --raw --effects      # faithful listing with byte provenance
 luad validate chunk.luac --strict           # structural and VM-invariant checks
-luad explain chunk.luac 'proto:0:pc:3'      # explain one field or instruction
+luad explain chunk.luac 'proto:0:pc:3'      # explain one instruction
 luad export firmware/*.lua --format jsonl   # deterministic batch export
 luad calls rootfs/ --to os.execute          # every call to a function, with its arguments
+luad convert chunk.luac -o copy.luac        # a copy that decompilers can read
+luad convert rootfs/ -o copies/             # the same for a whole folder
 luad diagnostics L51-REG-SPAN-001           # look up a diagnostic code
 ```
 
-`calls` answers "which commands does this firmware run?" without decompiling anything.
-Give it a folder and one or more function names:
+### List the commands a firmware runs
+
+`calls` answers "which commands does this firmware run?" without decompiling anything. Give
+it a folder and one or more function names. It isn't in 0.6.0: until the next release,
+[build luad from source](#install).
 
 ```console
 $ luad calls rootfs/ --to os.execute --to io.popen --to exec
@@ -135,6 +140,25 @@ $ luad calls rootfs/ --to os.execute --to io.popen --to exec
 
 `param[1]` is the second parameter of the function making the call. The text is a
 description of the bytecode, not recovered source. `calls` only works on Lua 5.1 for now.
+
+### Decompile a router's Lua
+
+Decompilers expect the format that ordinary `luac` writes, and many routers use another
+one. Convert the file first, then decompile the copy with the tool you already use, such as
+[unluac](https://sourceforge.net/projects/unluac/):
+
+```console
+$ java -jar unluac.jar util.luac
+… The input chunk reports an invalid code for lua number integrality: 4
+$ luad convert util.luac -o util-standard.luac
+Wrote util-standard.luac (lua5.1-lnum32 to lua5.1, 8-byte size_t). Instructions, constants and debug data match the original.
+$ java -jar unluac.jar util-standard.luac > util.lua
+```
+
+We built 13 LuCI files with OpenWrt's compiler to test this. unluac 1.3.0 read none of them
+directly and all 13 after conversion. `convert` only works on Lua 5.1, and only on formats
+luad reads itself. The [comparison](docs/PRIOR-ART-AND-CORPORA.md#decompiling-openwrt-lua-2026-12-24)
+has the details.
 
 Also available, and more experimental still: `cfg`, `callees`, `callgraph`, `callers`,
 `origins`, `xrefs`, `query` and `diff`. Their output is useful, but its format and
@@ -153,6 +177,7 @@ Not every command supports every output format:
 | `validate` | yes | yes | no |
 | `diagnostics` | yes | yes | no |
 | `calls` | yes | no | yes |
+| `convert` | yes | no | no |
 | `export` | no | no | **jsonl only** |
 
 `export` is the batch interface and only writes JSONL, one record per line.
@@ -190,7 +215,8 @@ luad disasm tests/fixtures/firmware_tree/dispatcher.lua --raw --effects
 # 4. Informed decompiler handoff:
 # system_service.luac declares stock Lua 5.1 (sizet=8, integral_flag=0).
 # dispatcher.lua declares LNUM32 (sizet=4, integral_flag=4).
-# Choose a decompiler that accepts the exact profile; compatibility is tool-specific.
+# Most decompilers read only the first. Convert the other one for them:
+luad convert tests/fixtures/firmware_tree/dispatcher.lua -o dispatcher-standard.luac
 ```
 
 [docs/examples/RECIPES.md](docs/examples/RECIPES.md#13-reproducible-firmware-investigation-walkthrough)
@@ -205,10 +231,10 @@ What the current code reads:
 | Dialect | Opcodes | Tier | State |
 |---|---:|---|---|
 | `lua5.1` | 38 | Experimental | Best tested. Reads the LNUM32 firmware profile and stock layouts, and [TP-Link Archer files](docs/TPLINK-ARCHER-PROFILE.md). |
-| `lua5.2` | 40 | Experimental | File structure through inspect and export, plus an unchecked text listing. No structured disassembly, effects, explain or analysis. |
-| `lua5.3` | 47 | Experimental | File structure through inspect and export, plus an unchecked text listing. No EdgeTX profile, structured disassembly, effects or explain. |
-| `lua5.4` | 83 | Experimental | Reads well. Disassembly is checked against official Lua 5.4.8. |
-| `lua5.5` | 85 | Experimental | File structure through inspect and export, plus an unchecked text listing. No structured disassembly, effects, explain or analysis. |
+| `lua5.2` | 40 | Experimental | File structure through inspect and export, plus an unchecked text listing. Also reads OpenTX radio files. No structured disassembly, effects, explain or analysis. |
+| `lua5.3` | 47 | Experimental | File structure through inspect and export, plus an unchecked text listing. Also reads EdgeTX radio and GL.iNet router files. No structured disassembly, effects or explain. |
+| `lua5.4` | 83 | Experimental | Reads well. Disassembly is checked against official Lua 5.4.8. Also reads GL.iNet router files. |
+| `lua5.5` | 85 | Experimental | File structure through inspect and export, plus a text listing whose opcodes and operands are checked against official Lua 5.5.1. No structured disassembly, effects, explain or analysis. |
 
 LuaJIT and Luau use different bytecode formats, and luad doesn't read them.
 `luad capabilities` doesn't list them at all.
@@ -230,9 +256,9 @@ file hashes for that. See the
 Linking calls across files only happens when you ask for it with
 `--link-convention luci-module-setglobal`. That convention accepts a module only if its
 top level runs straight through, with one `module("name")` declaration and plain
-function definitions. It uses each function's final assignment, refuses modules whose
-setup it can't follow or that overwrite functions, and won't name a single target when
-its index is incomplete. A link means "this is what the convention says," not that the
+function definitions. If a module defines a function twice, it uses the last definition.
+It refuses modules whose setup it can't follow, and won't name a single target when its
+index is incomplete. A link means "this is what the convention says," not that the
 call happens at run time. The
 [exact accepted shapes, statuses and limits](docs/MACHINE-INTERFACE.md#export) and the
 [tests behind them](crates/luad-oracle/tests/test_cross_chunk_linking.rs) have details.
@@ -248,12 +274,24 @@ The callee and argument-origin analysis throws away a call frame's temporary val
 before it keeps a call's results. It also refuses to use a captured value that might be
 stale across overlapping calls, or a generic `for` loop's control variables. Ordinary
 live locals, new definitions and the results of literal `require` calls keep their
-facts. The [call-frame tests](crates/luad-oracle/tests/test_symbolic_callees_lua51.rs)
+facts, except that a call discards the value of a local that an inner function may have
+changed. The [call-frame tests](crates/luad-oracle/tests/test_symbolic_callees_lua51.rs)
 show the cases. All of these are static facts that hold only under the normal Lua VM
 calling rules and luad's assumptions about name lookup. Changes made from C, through
 reflection or the debug library, and anything a metamethod might do, aren't covered.
 Capture analysis can also get less precise after a closed-over variable's register is
 reused. None of these records promise that a call actually happens at run time.
+
+On Lua 5.1, `query --where 'effect.read.register == 4'` misses instructions that use every
+register up to the stack top, such as the outer call in `f(a, g())`, and doesn't say so. The
+`write` filter has the same gap.
+
+A few embedded formats can't be told apart from the header alone. luad marks its choice
+`inferred` when it settles on TP-Link's opcode numbering or OpenTX's constant types. A file
+that is valid as ordinary OpenWrt Lua is read that way and marked `detected`, even though the
+header doesn't rule out TP-Link's numbering. Files from EdgeTX's desktop compiler can, in rare
+cases, show wrong constants; the
+[machine interface](docs/MACHINE-INTERFACE.md#exit-codes) explains why.
 
 In JSON output, finite floats are JSON numbers, and the other values are the strings
 `nan`, `inf` and `-inf`. The raw bits from the file are kept separately, including any
@@ -261,18 +299,19 @@ NaN payload; the decoded value doesn't promise a NaN's payload or sign. Finite v
 round-trip exactly. The check numbers in Lua 5.3 to 5.5 headers must match exactly.
 [Machine float semantics](docs/MACHINE-INTERFACE.md#floating-values) has the details.
 
-For Lua 5.2, 5.3 and 5.5, `inspect` and `export --facts prototype,constant,upvalue`
-give you the raw instruction words and how functions nest. You can get an unchecked
-text listing as long as you leave off `--effects`; structured disassembly, instruction
-effects and `explain` refuse these versions. A plain `export` includes instruction
-facts, so it reports these files as failed; asking for an unavailable fact type fails
-before any output. When sorting files from mixed Lua versions, use the `--facts` list
-above. The analysis commands refuse these versions outright.
+For Lua 5.2, 5.3 and 5.5, `inspect -f json` gives you the raw instruction words and how
+functions nest, and `export --facts prototype,constant,upvalue` gives functions, constants
+and upvalues, with a count of instructions. You can also get a text
+listing, unchecked on 5.2 and 5.3, as long as you leave off `--effects`; structured
+disassembly, instruction effects and `explain` refuse these versions. A plain `export`
+includes instruction facts, so it reports these files as failed; asking for a
+fact type that a version doesn't have does the same. When sorting files from mixed Lua
+versions, use the `--facts` list above. The analysis commands refuse these versions outright.
 
-Regression tests cover the fixes made through 0.5.0 to layout handling, operands, which
+Regression tests cover the fixes made through 0.6.0 to layout handling, operands, which
 files get analyzed, caller attribution and malformed input. They don't prove every instruction is
 interpreted correctly or that every vendor layout works. The
-[changelog](CHANGELOG.md#050--2026-12-24) has release details.
+[changelog](CHANGELOG.md#060--2026-12-24) has release details.
 
 `luad` also doesn't extract firmware, decompile, rebuild source, judge whether
 something is exploitable, or keep notes between runs. Other tools do those jobs, and
@@ -280,10 +319,9 @@ something is exploitable, or keep notes between runs. Other tools do those jobs,
 
 A small file can still need far more memory than its size. In our tests, a 4 MB file that
 holds nothing but a million calls took 180 MB in `disasm`, 1.4 GB in `callees` and
-`origins`, and 1.8 GB in `export`. Text and JSON output can be far larger than the input, because each
-instruction repeats the constant it uses, and a file built for the purpose can still make
-`origins` and `export` run for minutes. Run luad under time, memory and output limits on
-files you don't trust.
+`origins`, and 1.8 GB in `export`. Output can also be far larger than the input, because each
+instruction repeats the constant it uses: a 124 KB file made `origins -f json` write 7.7 GB.
+Run luad under time, memory and output limits on files you don't trust.
 
 "Valid" from `luad validate` means the file fits the selected format and passes the
 listed checks. It doesn't mean the chunk is safe to run, or tell you who made it.
@@ -302,7 +340,7 @@ luad schema chunk
 If you're writing code against luad, read
 [docs/MACHINE-INTERFACE.md](docs/MACHINE-INTERFACE.md) for exit codes, which IDs stay
 stable and across what, what happens when output is cut short, and what goes to stdout versus stderr.
-Schemas have version numbers, but as of 0.5.0 none of them is promised to stay
+Schemas have version numbers, but as of 0.6.0 none of them is promised to stay
 compatible.
 
 [docs/examples/RECIPES.md](docs/examples/RECIPES.md) has recipes for combining
@@ -315,7 +353,7 @@ actually ran, with dates, separate from what we read in other projects' source a
 docs. Rizin's development branch handles OpenWrt and TP-Link chunks, and unluac-rs
 offers a Rust library, a CLI and a browser workspace. Whether a tool handles a given
 profile, and which gets the right answer, can only be settled by running a specific
-task with pinned versions. `luad` has no EdgeTX profile.
+task with pinned versions.
 
 Before luad is announced, even as experimental, the [roadmap](ROADMAP.md) calls for
 public workflows that are actually useful, plus trials by outside users. What luad
@@ -350,12 +388,12 @@ delete the document in the same change and update this index.
 | [`docs/PRIOR-ART-AND-CORPORA.md`](docs/PRIOR-ART-AND-CORPORA.md) | Dated executed comparisons and source observations, corpus candidates, provenance, and research leads. | 2026-12-24 | A comparison is executed, a cited project/profile changes, or a candidate corpus is selected; source checks do not refresh older experiments. |
 | [`docs/MACHINE-INTERFACE.md`](docs/MACHINE-INTERFACE.md) | Machine formats, identities, schemas, limits, completion, current analysis caveats, and exit behavior. | 2026-12-24 | Public commands, schemas, known limitations, identities, diagnostics, or completion/exit contracts change. |
 | [`docs/TPLINK-ARCHER-PROFILE.md`](docs/TPLINK-ARCHER-PROFILE.md) | TP-Link Archer opcode order, its published source and hashes, and what the profile changes in output. | 2026-12-24 | The profile changes, TP-Link publishes a different order, or the profile is retired. |
-| [`docs/RELEASING.md`](docs/RELEASING.md) | Release policy, packaging, publication, release posts, and rollback. | 2026-11-23 | Release targets, qualification lifecycle, package platforms, publication or blog procedure, compatibility, signing/checksum policy, ownership, or rollback changes. |
+| [`docs/RELEASING.md`](docs/RELEASING.md) | Release policy, packaging, publication, release posts, and rollback. | 2026-12-24 | Release targets, qualification lifecycle, package platforms, publication or blog procedure, compatibility, signing/checksum policy, ownership, or rollback changes. |
 | [`docs/LUA51-LNUM32-CANDIDATE.md`](docs/LUA51-LNUM32-CANDIDATE.md) | Archived verification and firmware-handoff guide for the immutable, non-promoting Lua 5.1 LNUM32 RC1 artifact. | 2026-08-27 | RC1 evidence is retired, its retained artifacts become unverifiable, or a new LNUM32 candidate guide replaces it. |
 | [`examples/export_reader/README.md`](examples/export_reader/README.md) | Bounded capture and schema/context/completion verification before consuming corpus facts. | 2026-10-23 | Reader behavior, bundle format, dependencies, limits, verified profiles, or commands change. |
 | [`tests/corpus/luci-23.05/NOTICE.md`](tests/corpus/luci-23.05/NOTICE.md) | Provenance, license and per-file SHA-256 of the unmodified LuCI subset used for source-checked caller answers. | 2026-10-23 | A vendored file, the upstream commit or the license changes, or the corpus is retired. |
 | [`tests/corpus/luci-22.03/NOTICE.md`](tests/corpus/luci-22.03/NOTICE.md) | Provenance, license and SHA-256 of the unmodified LuCI 22.03 `util.lua` used to test release comparison. | 2026-10-23 | The vendored file, its upstream commit or the license changes, or the comparison corpus is retired. |
-| [`docs/examples/RECIPES.md`](docs/examples/RECIPES.md) | Practical command-line and composition recipes for consuming machine JSON and JSONL output. | 2026-10-23 | Machine interface envelopes, export records, CLI subcommands, or external handoff guidance change. |
+| [`docs/examples/RECIPES.md`](docs/examples/RECIPES.md) | Practical command-line and composition recipes for consuming machine JSON and JSONL output. | 2026-12-24 | Machine interface envelopes, export records, CLI subcommands, or external handoff guidance change. |
 | [`docs/reviews/2026-08-25-roadmap-review.md`](docs/reviews/2026-08-25-roadmap-review.md) | Archived point-in-time roadmap and release-readiness critique retained as planning provenance, not current status. | 2026-08-27 | Delete only when its planning provenance is intentionally retired; never revalidate it as current release evidence. |
 
 ## Contributing

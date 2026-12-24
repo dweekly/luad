@@ -691,6 +691,7 @@ fn test_callers_classifier_degrades_starved_analysis_and_separates_conflicts() {
         (proto.clone(), ProtoPath::root().child(2)),
     ] {
         let relations = luad_analysis::ChunkCallRelationAnalysis {
+            stopped: false,
             prototypes: vec![luad_analysis::CallRelationAnalysis {
                 proto_id: StableId::Proto(internal.proto_path.clone()),
                 calls: vec![luad_analysis::CallRelationFact {

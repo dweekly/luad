@@ -2,6 +2,7 @@
 
 use sha2::{Digest, Sha256};
 
+use luad_core::check_values::CheckValues;
 use luad_core::diagnostic::{Diagnostic, DiagnosticCategory, Severity, Verdict};
 use luad_core::id::{ProtoPath, StableId};
 use luad_core::model::{
@@ -11,7 +12,7 @@ use luad_core::model::{
 use luad_core::provenance::SourceLocation;
 use luad_core::reader::SafeReader;
 
-use crate::header::{parse_header_lua54, LUAC_DATA_54, LUA_SIGNATURE};
+use crate::header::{parse_header_with, CHECK_VALUES_OFFSET, LUAC_DATA_54, LUA_SIGNATURE};
 
 /// Constant type tags in Lua 5.4 bytecode.
 pub const LUA_VNIL: u8 = 0;
@@ -24,6 +25,10 @@ pub const LUA_VLNGSTR: u8 = 4 | (1 << 4); // 0x14
 
 /// Decode a complete Lua 5.4 binary chunk.
 pub fn decode_chunk_lua54(reader: &mut SafeReader) -> Result<Chunk, Diagnostic> {
+    CheckValues::decode_either(reader, CHECK_VALUES_OFFSET, decode_with)
+}
+
+fn decode_with(reader: &mut SafeReader, prefer_byte_order: bool) -> Result<Chunk, Diagnostic> {
     let raw_input = reader.raw_data();
     let byte_length = raw_input.len();
     let mut hasher = Sha256::new();
@@ -31,13 +36,24 @@ pub fn decode_chunk_lua54(reader: &mut SafeReader) -> Result<Chunk, Diagnostic> 
     let sha256 = hex::encode(hasher.finalize());
 
     // 1. Parse Header
-    let header = parse_header_lua54(reader)?;
+    let header = parse_header_with(reader, prefer_byte_order)?;
 
     // 2. Read top-level closure sizeupvalues (1 byte)
-    let _main_closure_size_upvalues = reader.read_u8()?;
+    let closure_upvalues = usize::from(reader.read_u8()?);
 
     // 3. Parse Main Root Prototype
     let main_proto = decode_proto_lua54(reader, &ProtoPath::root(), None)?;
+    if header.luac_int == 0 && !fits_byte_order_header(closure_upvalues, &main_proto) {
+        let diag = Diagnostic::error(
+            "L54-HEADER-008",
+            DiagnosticCategory::Structure,
+            StableId::Chunk,
+            "Damaged header: it has no check values, and what follows is not a main function",
+        )
+        .with_source(header.source);
+        reader.record_diagnostic(diag.clone())?;
+        return Err(diag);
+    }
 
     // 4. Check for Trailing Bytes
     let trailing_bytes = if reader.has_remaining() {
@@ -67,14 +83,19 @@ pub fn decode_chunk_lua54(reader: &mut SafeReader) -> Result<Chunk, Diagnostic> 
         Verdict::ValidForParser
     };
 
+    let check_note = if header.luac_int == 0 {
+        ",byte_order_byte=0"
+    } else {
+        ""
+    };
     let interpretation = luad_core::dialect::ResolvedInterpretation {
         base_dialect: "lua5.4".to_string(),
         patch_or_oracle_version: Some("5.4.8".to_string()),
         profile: "lua5.4".to_string(),
         profile_version_or_hash: None,
         validated_layout: Some(format!(
-            "inst={},lua_int={},num={},endian=1",
-            header.instruction_size, header.lua_integer_size, header.lua_number_size
+            "inst={},lua_int={},num={},endian=1{}",
+            header.instruction_size, header.lua_integer_size, header.lua_number_size, check_note
         )),
         parse_mode: match reader.mode() {
             luad_core::limits::ParseMode::Strict => "strict".to_string(),
@@ -95,6 +116,39 @@ pub fn decode_chunk_lua54(reader: &mut SafeReader) -> Result<Chunk, Diagnostic> 
         diagnostics,
         verdict,
     })
+}
+
+/// Whether what follows a byte-order byte is a main function as Lua writes it.
+///
+/// Without the check values, this is what tells a vendor's header from a damaged one: the
+/// upvalue count is stored twice, a file name has no zero bytes, and `lundump.c` refuses a
+/// line number this large.
+fn fits_byte_order_header(closure_upvalues: usize, main: &Prototype) -> bool {
+    let name = main.source_name.as_ref();
+    let line_limit = 0x7fff_ff80;
+    main.line_defined < line_limit
+        && main.last_line_defined < line_limit
+        && closure_upvalues == main.upvalues.len()
+        && !name.is_some_and(|n| n.raw_bytes.contains(&0))
+}
+
+/// The bytes of a string constant. Lua refuses one that is null rather than empty.
+fn read_constant_text(reader: &mut SafeReader, id: &StableId) -> Result<Vec<u8>, Diagnostic> {
+    let (bytes, source) = reader.read_string_lua54()?;
+    match bytes {
+        Some(bytes) => Ok(bytes),
+        None => {
+            let diag = Diagnostic::error(
+                "L54-CONST-003",
+                DiagnosticCategory::Parse,
+                id.clone(),
+                "String constant has no value",
+            )
+            .with_source(source);
+            reader.record_diagnostic(diag.clone())?;
+            Err(diag)
+        }
+    }
 }
 
 /// Recursively decode a Lua 5.4 function prototype.
@@ -202,13 +256,11 @@ pub fn decode_proto_lua54(
                 }
             }
             LUA_VSHRSTR => {
-                let (str_bytes, _) = reader.read_string_lua54()?;
-                let raw = str_bytes.unwrap_or_default();
+                let raw = read_constant_text(reader, &const_id)?;
                 ConstantValue::ShortString(LuaString::from_bytes(&raw))
             }
             LUA_VLNGSTR => {
-                let (str_bytes, _) = reader.read_string_lua54()?;
-                let raw = str_bytes.unwrap_or_default();
+                let raw = read_constant_text(reader, &const_id)?;
                 ConstantValue::LongString(LuaString::from_bytes(&raw))
             }
             unknown => {

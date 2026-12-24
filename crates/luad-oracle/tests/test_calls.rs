@@ -135,11 +135,13 @@ fn tables_that_a_call_could_change_are_not_described() {
         panic!()
     };
     assert!(kept.starts_with(r#"sink({"a", 1.0"#) && kept.ends_with("f()})"));
-    assert_eq!(
-        sinks(&format!(
-            "local i = {{'a'}} G = i sink({{i, {rest} (f())}})"
-        )),
-        ["sink(<unsupported-value>)"]
+    let source = format!("local i = {{'a'}} G = i sink({{i, {rest} (f())}})");
+    let [changed] = &sinks(&source)[..] else {
+        panic!()
+    };
+    assert!(
+        changed.starts_with("sink({<unsupported-value>, 1.0"),
+        "{changed}"
     );
 }
 
