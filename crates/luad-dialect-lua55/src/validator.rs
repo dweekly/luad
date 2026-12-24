@@ -8,6 +8,10 @@ use luad_core::provenance::SourceLocation;
 
 use crate::opcodes::{Opcode55, RawInstruction55};
 
+/// First and last binary events of `ltm.h`, the ones arithmetic falls back to.
+const TM_ADD: u8 = 6;
+const TM_SHR: u8 = 17;
+
 const MAX_DIAGNOSTICS: usize = 10_000;
 
 /// Validate Lua 5.5 chunk invariants.
@@ -52,6 +56,93 @@ fn uses_register_a(op: Opcode55) -> bool {
             | Opcode55::Return0
             | Opcode55::Varargprep
     )
+}
+
+/// Explain why an instruction and its neighbors do not form the pair the VM expects.
+///
+/// Arithmetic that computes its own result skips the next word, `NEWTABLE` always skips
+/// it, and `LOADKX` and `SETLIST` read it, so none of them has its usual meaning when that
+/// word is something else.
+fn companion_fault(
+    op: Opcode55,
+    raw: &RawInstruction55,
+    previous: Option<&RawInstruction55>,
+    next: Option<&RawInstruction55>,
+) -> Option<String> {
+    let expected = match op {
+        Opcode55::Loadkx | Opcode55::Newtable => Some(Opcode55::Extraarg),
+        Opcode55::Setlist if raw.k != 0 => Some(Opcode55::Extraarg),
+        _ => op.metamethod_companion(),
+    };
+    if let Some(expected) = expected {
+        if next.and_then(|word| word.opcode) != Some(expected) {
+            return Some(format!(
+                "{} must be followed by {}",
+                op.name(),
+                expected.name()
+            ));
+        }
+    }
+    let previous_op = previous.and_then(|word| word.opcode);
+    match op {
+        Opcode55::Mmbin | Opcode55::Mmbini | Opcode55::Mmbink
+            if previous_op.and_then(Opcode55::metamethod_companion) != Some(op) =>
+        {
+            Some(format!(
+                "{} must follow the arithmetic instruction it completes",
+                op.name()
+            ))
+        }
+        // The compiler may pick another event than the instruction's own (`x - 1` is an ADDI
+        // completed by `__sub`), but always a binary arithmetic or bitwise one.
+        Opcode55::Mmbin | Opcode55::Mmbini | Opcode55::Mmbink
+            if !(TM_ADD..=TM_SHR).contains(&raw.c) =>
+        {
+            Some(format!(
+                "{} names event {}, which is not an arithmetic metamethod",
+                op.name(),
+                raw.c
+            ))
+        }
+        Opcode55::Extraarg => {
+            let owned = match previous_op {
+                Some(Opcode55::Loadkx | Opcode55::Newtable) => true,
+                Some(Opcode55::Setlist) => previous.is_some_and(|word| word.k != 0),
+                _ => false,
+            };
+            (!owned)
+                .then(|| "EXTRAARG must follow LOADKX, NEWTABLE or an extended SETLIST".to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Largest B of `NEWTABLE`: a hash part of 2^30 entries, the most `ltable.c` accepts.
+const MAX_TABLE_HASH_FIELD: u8 = 31;
+
+/// Largest array part that `ltable.c` accepts.
+const MAX_TABLE_ARRAY: u64 = 1 << 31;
+
+/// Why Lua could not allocate the table that `NEWTABLE` describes.
+fn table_size_fault(
+    op: Opcode55,
+    raw: &RawInstruction55,
+    next: Option<&RawInstruction55>,
+) -> Option<String> {
+    if op != Opcode55::Newtable {
+        return None;
+    }
+    if raw.vb > MAX_TABLE_HASH_FIELD {
+        return Some(format!(
+            "NEWTABLE asks for a hash part of 2^{} entries, more than Lua accepts",
+            raw.vb - 1
+        ));
+    }
+    let extra = next.filter(|word| raw.k != 0 && word.opcode == Some(Opcode55::Extraarg));
+    // Each unit of the extension stands for the 1,024 values of vC.
+    let size = u64::from(raw.vc) + extra.map_or(0, |word| u64::from(word.ax) * 1024);
+    (size > MAX_TABLE_ARRAY)
+        .then(|| format!("NEWTABLE asks for {size} array entries, more than Lua accepts"))
 }
 
 fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached: &mut bool) {
@@ -99,68 +190,54 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
             continue;
         };
 
+        let word_at = |pc: usize| {
+            proto
+                .instructions
+                .get(pc)
+                .map(|word| RawInstruction55::decode(word.raw_word))
+        };
+        let previous = pc.checked_sub(1).and_then(word_at);
+        let next = word_at(pc + 1);
+
         // Companion pairing validation
-        match op {
-            Opcode55::Loadkx => {
-                let has_extra = if pc + 1 < num_insts {
-                    let next_raw = RawInstruction55::decode(proto.instructions[pc + 1].raw_word);
-                    next_raw.opcode == Some(Opcode55::Extraarg)
-                } else {
-                    false
-                };
-                if !has_extra {
-                    diags.push(
-                        Diagnostic::error(
-                            "L55-COMPANION-001",
-                            DiagnosticCategory::Instruction,
-                            inst_id.clone(),
-                            format!("LOADKX at PC {pc} must be followed immediately by EXTRAARG"),
-                        )
-                        .with_source(inst.source.clone()),
-                    );
-                }
-            }
-            Opcode55::Extraarg => {
-                let preceded_by_companion = if pc > 0 {
-                    let prev_raw = RawInstruction55::decode(proto.instructions[pc - 1].raw_word);
-                    matches!(
-                        prev_raw.opcode,
-                        Some(Opcode55::Loadkx | Opcode55::Newtable | Opcode55::Setlist)
-                    )
-                } else {
-                    false
-                };
-                if !preceded_by_companion {
-                    diags.push(
-                        Diagnostic::error(
-                            "L55-COMPANION-001",
-                            DiagnosticCategory::Instruction,
-                            inst_id.clone(),
-                            format!("EXTRAARG at PC {pc} must be preceded by LOADKX, NEWTABLE, or SETLIST"),
-                        )
-                        .with_source(inst.source.clone()),
-                    );
-                } else if pc > 0 {
-                    let prev_raw = RawInstruction55::decode(proto.instructions[pc - 1].raw_word);
-                    if prev_raw.opcode == Some(Opcode55::Loadkx)
-                        && (raw.ax as usize) >= num_constants
-                    {
-                        diags.push(
-                            Diagnostic::error(
-                                "L55-CONST-002",
-                                DiagnosticCategory::Instruction,
-                                inst_id.clone(),
-                                format!(
-                                    "EXTRAARG constant index {} exceeds constant count {} at PC {pc}",
-                                    raw.ax, num_constants
-                                ),
-                            )
-                            .with_source(inst.source.clone()),
-                        );
-                    }
-                }
-            }
-            _ => {}
+        if let Some(fault) = companion_fault(op, &raw, previous.as_ref(), next.as_ref()) {
+            diags.push(
+                Diagnostic::error(
+                    "L55-COMPANION-001",
+                    DiagnosticCategory::Instruction,
+                    inst_id.clone(),
+                    format!("{fault} (PC {pc})"),
+                )
+                .with_source(inst.source.clone()),
+            );
+        }
+        if op == Opcode55::Extraarg
+            && previous.is_some_and(|word| word.opcode == Some(Opcode55::Loadkx))
+            && raw.ax as usize >= num_constants
+        {
+            diags.push(
+                Diagnostic::error(
+                    "L55-CONST-002",
+                    DiagnosticCategory::Instruction,
+                    inst_id.clone(),
+                    format!(
+                        "EXTRAARG constant index {} exceeds constant count {num_constants} at PC {pc}",
+                        raw.ax
+                    ),
+                )
+                .with_source(inst.source.clone()),
+            );
+        }
+        if let Some(fault) = table_size_fault(op, &raw, next.as_ref()) {
+            diags.push(
+                Diagnostic::error(
+                    "L55-TABLE-001",
+                    DiagnosticCategory::Instruction,
+                    inst_id.clone(),
+                    format!("{fault} (PC {pc})"),
+                )
+                .with_source(inst.source.clone()),
+            );
         }
 
         // Jump target bounds check
@@ -402,37 +479,41 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
             | Opcode55::Idivk
             | Opcode55::Bandk
             | Opcode55::Bork
-            | Opcode55::Bxork => {
-                if (raw.c as usize) >= num_constants {
-                    diags.push(
-                        Diagnostic::error(
-                            "L55-CONST-002",
-                            DiagnosticCategory::Instruction,
-                            inst_id.clone(),
-                            format!(
-                                "Constant index {} exceeds table size {num_constants} at PC {pc}",
-                                raw.c
-                            ),
-                        )
-                        .with_source(inst.source.clone()),
-                    );
-                }
+            | Opcode55::Bxork
+                if raw.c as usize >= num_constants =>
+            {
+                diags.push(
+                    Diagnostic::error(
+                        "L55-CONST-002",
+                        DiagnosticCategory::Instruction,
+                        inst_id.clone(),
+                        format!(
+                            "Constant index {} exceeds table size {num_constants} at PC {pc}",
+                            raw.c
+                        ),
+                    )
+                    .with_source(inst.source.clone()),
+                );
             }
-            Opcode55::Settable | Opcode55::Seti => {
-                if raw.k != 0 && (raw.c as usize) >= num_constants {
-                    diags.push(
-                        Diagnostic::error(
-                            "L55-CONST-002",
-                            DiagnosticCategory::Instruction,
-                            inst_id.clone(),
-                            format!(
-                                "Constant index {} exceeds table size {num_constants} at PC {pc}",
-                                raw.c
-                            ),
-                        )
-                        .with_source(inst.source.clone()),
-                    );
-                }
+            _ => {}
+        }
+        // These four store a constant when k is set, and a register otherwise.
+        match op {
+            Opcode55::Settabup | Opcode55::Settable | Opcode55::Seti | Opcode55::Setfield
+                if raw.k != 0 && raw.c as usize >= num_constants =>
+            {
+                diags.push(
+                    Diagnostic::error(
+                        "L55-CONST-002",
+                        DiagnosticCategory::Instruction,
+                        inst_id.clone(),
+                        format!(
+                            "Constant index {} exceeds table size {num_constants} at PC {pc}",
+                            raw.c
+                        ),
+                    )
+                    .with_source(inst.source.clone()),
+                );
             }
             Opcode55::Errnnil if raw.bx > 0 => {
                 let k_idx = (raw.bx - 1) as usize;
@@ -500,6 +581,24 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 )
                 .with_source(inst.source.clone()),
             );
+        }
+
+        if op == Opcode55::Closure {
+            if let Some(fault) = proto
+                .protos
+                .get(raw.bx as usize)
+                .and_then(|child| proto.missing_capture(child))
+            {
+                diags.push(
+                    Diagnostic::error(
+                        "L55-UPVAL-002",
+                        DiagnosticCategory::Instruction,
+                        inst_id.clone(),
+                        format!("{fault} (PC {pc})"),
+                    )
+                    .with_source(inst.source.clone()),
+                );
+            }
         }
 
         // Fixed register span checks

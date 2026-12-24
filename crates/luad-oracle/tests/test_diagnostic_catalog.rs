@@ -6,7 +6,7 @@ use std::process::{Command, Output};
 
 use serde_json::{json, Value};
 
-const PINNED_CODES: [&str; 176] = [
+const PINNED_CODES: [&str; 180] = [
     "ANA-LIMIT-001",
     "ANA-LIMIT-002",
     "ANA-PRECOND-001",
@@ -63,6 +63,7 @@ const PINNED_CODES: [&str; 176] = [
     "L52-CONST-001",
     "L52-CONST-002",
     "L52-CONST-003",
+    "L52-CONST-004",
     "L52-HEADER-001",
     "L52-HEADER-002",
     "L52-HEADER-003",
@@ -91,6 +92,7 @@ const PINNED_CODES: [&str; 176] = [
     "L53-CONST-001",
     "L53-CONST-002",
     "L53-CONST-003",
+    "L53-CONST-004",
     "L53-HEADER-001",
     "L53-HEADER-002",
     "L53-HEADER-003",
@@ -154,6 +156,7 @@ const PINNED_CODES: [&str; 176] = [
     "L55-CONST-001",
     "L55-CONST-002",
     "L55-CONST-003",
+    "L55-CONST-004",
     "L55-HEADER-001",
     "L55-HEADER-002",
     "L55-HEADER-003",
@@ -177,6 +180,7 @@ const PINNED_CODES: [&str; 176] = [
     "L55-STACK-001",
     "L55-STR-001",
     "L55-STR-002",
+    "L55-TABLE-001",
     "L55-UPVAL-001",
     "L55-UPVAL-002",
     "L55-VARINT-001",
@@ -296,7 +300,7 @@ const STRUCTURE_CODES: [&str; 49] = [
     "L55-STACK-001",
 ];
 
-const INSTRUCTION_CODES: [&str; 56] = [
+const INSTRUCTION_CODES: [&str; 57] = [
     "L51-BOOL-001",
     "L51-CLOSURE-001",
     "L51-CLOSURE-002",
@@ -352,6 +356,7 @@ const INSTRUCTION_CODES: [&str; 56] = [
     "L55-REG-002",
     "L55-REG-003",
     "L55-REG-SPAN-001",
+    "L55-TABLE-001",
     "L55-UPVAL-002",
 ];
 

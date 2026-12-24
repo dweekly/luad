@@ -1402,39 +1402,42 @@ fn reconstruct_table_literal(
             if let Some(dest) = register_operand(inst, 0) {
                 if aliases.contains(&dest) {
                     seen_settable = true;
-                    match inst.operands.get(1) {
-                        Some(TypedOperand::Constant { index, value }) => {
-                            let key_id =
-                                Some(StableId::constant(proto_from_instruction(&inst.id), *index));
-                            if let Some(key) = origin_literal(value) {
-                                if let Some(val_expr) = expression_operand(inst, 2, &current_state)
-                                {
-                                    if fields.contains_key(&key) {
-                                        incomplete = true;
-                                    }
-                                    if fields.len() >= MAX_TABLE_FIELDS {
-                                        incomplete = true;
-                                    } else {
-                                        field_pcs.insert(key.clone(), pc);
-                                        fields.insert(
-                                            key.clone(),
-                                            TableLiteralField {
-                                                key,
-                                                key_id,
-                                                value: val_expr,
-                                                evidence: vec![inst.id.clone()],
-                                            },
-                                        );
-                                    }
-                                } else {
-                                    incomplete = true;
-                                }
-                            } else {
+                    // A key that no constant operand names can still be known to be one literal,
+                    // as in a function with more than 256 constants.
+                    let key_origin = expression_operand(inst, 1, &current_state);
+                    let key = match key_origin.map(|origin| origin.kind) {
+                        Some(OriginExpressionKind::Literal { value, .. }) => Some(value),
+                        _ => None,
+                    };
+                    let key_id = match inst.operands.get(1) {
+                        Some(TypedOperand::Constant { index, .. }) => {
+                            Some(StableId::constant(proto_from_instruction(&inst.id), *index))
+                        }
+                        _ => None,
+                    };
+                    match (key, expression_operand(inst, 2, &current_state)) {
+                        (Some(key), Some(value)) => {
+                            incomplete |= fields.contains_key(&key);
+                            if fields.len() >= MAX_TABLE_FIELDS {
                                 incomplete = true;
+                            } else {
+                                field_pcs.insert(key.clone(), pc);
+                                fields.insert(
+                                    key.clone(),
+                                    TableLiteralField {
+                                        key,
+                                        key_id,
+                                        value,
+                                        evidence: vec![inst.id.clone()],
+                                    },
+                                );
                             }
                         }
+                        // An unknown key can be that of any earlier field.
                         _ => {
                             incomplete = true;
+                            fields.clear();
+                            field_pcs.clear();
                         }
                     }
                 } else if let Some(TypedOperand::Register { index }) = inst.operands.get(2) {

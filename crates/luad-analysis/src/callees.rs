@@ -587,6 +587,33 @@ fn transfer(
     }
 }
 
+/// The key of a table lookup, and the instructions that put it in a register.
+///
+/// An instruction can name only the first 256 constants of a function. For any later one the
+/// compiler loads the key into a register first, so a name known to be there counts as well.
+fn lookup_key(
+    inst: &SemanticInstruction,
+    before: &RegisterState,
+) -> Option<(luad_core::model::ConstantValue, BTreeSet<StableId>)> {
+    if let Some(key) = constant_operand(inst) {
+        return Some((key, BTreeSet::new()));
+    }
+    let FlowValue::Known(KnownValue {
+        kind: ValueKind::LiteralString(name),
+        evidence,
+    }) = get_register(before, register_operand(inst, 2)?)
+    else {
+        return None;
+    };
+    // The register holds the displayed name. A backslash there may stand for other bytes, and
+    // the exact ones are no longer known.
+    if name.contains('\\') {
+        return None;
+    }
+    let key = luad_core::model::LuaString::from_bytes(name.as_bytes());
+    Some((luad_core::model::ConstantValue::ShortString(key), evidence))
+}
+
 fn transfer_table_lookup(
     inst: &SemanticInstruction,
     before: &RegisterState,
@@ -602,7 +629,7 @@ fn transfer_table_lookup(
     if is_self {
         set_register(state, dest.saturating_add(1), get_register(before, source));
     }
-    let Some(key_val) = constant_operand(inst) else {
+    let Some((key_val, key_evidence)) = lookup_key(inst, before) else {
         set_register(
             state,
             dest,
@@ -641,6 +668,7 @@ fn transfer_table_lookup(
                 );
             } else {
                 segments.push(segment);
+                evidence.extend(key_evidence);
                 evidence.insert(inst.id.clone());
                 set_register(
                     state,
@@ -661,7 +689,7 @@ fn transfer_table_lookup(
                         lookup_kind,
                         key: key_val,
                     },
-                    evidence: [inst.id.clone()].into_iter().collect(),
+                    evidence: key_evidence.into_iter().chain([inst.id.clone()]).collect(),
                 }),
             );
         }

@@ -226,8 +226,13 @@ EdgeTX's desktop compiler declares a 4-byte `size_t` but writes 8-byte lengths f
 file with such a string. In rare cases the bytes also fit the declared width, and luad then
 reports wrong constants. Files compiled on the radio aren't affected.
 
-A big-endian file in any of these layouts is refused. A 4-byte float decodes to the exact
-value it stores, so 0.1 prints as `0.10000000149011612`.
+Big-endian files are read like little-endian ones, and `validated_layout` says `endian=0`
+instead of `endian=1`. `raw_word` is the instruction as a number, and every `raw_hex` of an
+instruction or constant lists its bytes least significant first in both cases, so the two builds
+of one program compare equal. A `source` always holds the bytes as they are in the file. The one
+big-endian form that is refused is a header with a byte-order byte of 1.
+
+A 4-byte float decodes to the exact value it stores, so 0.1 prints as `0.10000000149011612`.
 
 Under `lua5.1-lnum32-tplink`, `raw_word`, `raw_hex` and `opcode_num` keep the stored values,
 instruction words in chunk JSON add `standard_opcode`, and
@@ -528,7 +533,7 @@ must be a view of the same capture facts rather than a second analysis implement
 `luad convert FILE -o COPY [--size-t 4|8]` writes a Lua 5.1 chunk in the layout an unmodified
 little-endian `luac` uses: 8-byte floating-point numbers, standard opcode numbers and, by
 default, an 8-byte `size_t`. `--size-t 4` suits a 32-bit `luac`. The input can be any Lua 5.1
-profile luad reads, within the limits below.
+profile luad reads, in either byte order, within the limits below.
 
 Function order, instructions, registers, constants and debug data are kept, so every
 `proto:…:pc:…` ID means the same thing in both files. Byte offsets and hashes can differ. A
@@ -674,7 +679,8 @@ fact at a later call site, because the holder may have written the same key; onl
 written after the last such point are reported, and the escape marks the contents
 `incomplete` whether or not a field was dropped, since the holder may have added a key this
 prototype never writes. A table with no field left to report carries no contents at all. A
-call that cannot reach the table does not affect it. When bounded definitions reach a control-flow join, `alternatives`
+call that cannot reach the table does not affect it. A write under an undeterminable key also
+drops the fields written before it, and leaves the table `incomplete`. When bounded definitions reach a control-flow join, `alternatives`
 emits a deduplicated, deterministically ordered list of candidate origin expressions
 with reaching evidence. Structurally equal options are deduplicated with their evidence
 unioned. An option may itself be `unknown` carrying its own reason: a join with one bounded

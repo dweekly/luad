@@ -3,6 +3,37 @@
 All notable changes are documented here. `luad` is a 0.x experimental tool: no dialect
 is promoted to a supported tier and no interface carries a compatibility promise yet.
 
+## Unreleased
+
+- luad reads big-endian files of every supported Lua version, such as those in VLC packages
+  for s390x, PowerPC and older MIPS systems. The same program gives the same answers in either
+  byte order, and `convert` writes a little-endian copy of a Lua 5.1 one. Before, luad refused
+  them.
+- Lua 5.1 instructions that pass on an open number of values (`CALL`, `TAILCALL`, `RETURN`,
+  `SETLIST` and `VARARG` with a count of zero) now report the registers they read or write.
+  They listed none, or only the first. A generic `for` also reports its control variable as
+  written, and `SETLIST` reports its table as read, not written.
+- `explain` lists the metamethods that comparisons can call: `==`, `<` and `<=` on Lua 5.1, and
+  comparisons with a number written in the code on 5.4. It also lists those of `-a`, `#a` and
+  a generic `for` on 5.1, and shows `a < 5.0` with its decimal, since `__lt` receives a float.
+- Source citations of Lua 5.1, 5.2, 5.3 and 5.5 instructions name the opcode's case in
+  `lvm.c`, as on 5.4. The line numbers they gave before were wrong.
+- Validation reports more damage in Lua 5.2, 5.3 and 5.5 files: extended instructions without
+  their extension, captures of variables that don't exist, register numbers over 255 and
+  string constants without a value. On 5.5 it also checks that arithmetic is followed by its
+  metamethod instruction, and that stored constants and table sizes are possible.
+- `cfg`, `xrefs`, `query` and `diff` no longer say that a good Lua 5.2, 5.3 or 5.5 file "failed
+  validation checks". They say that the command doesn't support its Lua version.
+- On damaged Lua 5.4 files, `companion_pc` in `disasm` links two instructions only when they
+  form a pair. It linked `LOADKX` or a metamethod instruction to any neighbor.
+- `disasm -f json` no longer labels the upvalue number of Lua 5.4 `GETUPVAL`, `SETUPVAL`,
+  `GETTABUP` and `SETTABUP` as a register.
+- `callees` and the commands built on it name calls such as `os.execute` in large Lua 5.1
+  functions. With more than 256 constants, `luac` puts the name in a register first, and luad
+  reported those calls as `dynamic-key`. `origins` also describes tables filled that way.
+- `origins` no longer reports a table's old fields after a write under an unknown key. After
+  `t = {a = 1}` and `t[k] = 2`, a call that got `t` still showed `a` as 1.
+
 ## 0.6.0 — 2026-12-24
 
 - `luad convert FILE -o COPY` writes a standard Lua 5.1 copy of a router's compiled Lua, for

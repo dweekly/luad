@@ -255,3 +255,48 @@ fn test_lua53_setupval_register_a_and_upvalue_b_stay_bounded() {
     assert_eq!(verdict, Verdict::Invalid);
     assert!(diags.iter().any(|d| d.code == "L53-UPVAL-002"));
 }
+
+#[test]
+fn test_lua53_register_operands_use_all_nine_bits() {
+    // Bit 9 of B or C marks a constant only where the instruction takes one. MOVE's B and
+    // GETTABLE's B are always registers, so 256 is not register 0.
+    let ret = RawInstruction53::encode_iabc(Opcode53::Return, 0, 1, 0);
+    for op in [Opcode53::Move, Opcode53::GetTable] {
+        let mut chunk = create_valid_chunk_53();
+        let word = RawInstruction53::encode_iabc(op, 0, 256, 0);
+        chunk.main_proto.instructions = vec![make_inst(0, word), make_inst(1, ret)];
+        let (_, diags) = validate_chunk_lua53(&chunk);
+        assert!(diags.iter().any(|d| d.code == "L53-REG-002"), "{op:?}");
+    }
+}
+
+#[test]
+fn test_lua53_extended_setlist_needs_its_extension() {
+    let list = RawInstruction53::encode_iabc(Opcode53::SetList, 0, 1, 0);
+    let extra = RawInstruction53::encode_iax(Opcode53::ExtraArg, 1);
+    let ret = RawInstruction53::encode_iabc(Opcode53::Return, 0, 1, 0);
+    for (code, valid) in [(vec![list, ret], false), (vec![list, extra, ret], true)] {
+        let mut chunk = create_valid_chunk_53();
+        let words = code.iter().enumerate();
+        chunk.main_proto.instructions = words.map(|(pc, word)| make_inst(pc, *word)).collect();
+        let (_, diags) = validate_chunk_lua53(&chunk);
+        assert_eq!(diags.is_empty(), valid, "{diags:?}");
+    }
+}
+
+#[test]
+fn test_lua53_captured_variable_must_exist() {
+    let mut chunk = create_valid_chunk_53();
+    let mut child = chunk.main_proto.clone();
+    child.upvalues[0].instack = 1;
+    chunk.main_proto.protos = vec![child];
+    let closure = RawInstruction53::encode_iabx(Opcode53::Closure, 0, 0);
+    let ret = RawInstruction53::encode_iabc(Opcode53::Return, 0, 1, 0);
+    chunk.main_proto.instructions = vec![make_inst(0, closure), make_inst(1, ret)];
+    let registers = chunk.main_proto.maxstacksize;
+    for (register, valid) in [(registers, false), (registers - 1, true)] {
+        chunk.main_proto.protos[0].upvalues[0].idx = register;
+        let (_, diags) = validate_chunk_lua53(&chunk);
+        assert_eq!(!diags.iter().any(|d| d.code == "L53-UPVAL-002"), valid);
+    }
+}

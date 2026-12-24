@@ -212,7 +212,7 @@ impl XrefIndex {
                                 for (upval_idx, u) in child_proto.upvalues.iter().enumerate() {
                                     let child_upval_id =
                                         StableId::upvalue(child_proto.path.clone(), upval_idx);
-                                    if u.instack == 1 {
+                                    if u.instack != 0 {
                                         let parent_loc_id =
                                             StableId::local(proto.path.clone(), u.idx as usize);
                                         self.entries.push(XrefEntry {

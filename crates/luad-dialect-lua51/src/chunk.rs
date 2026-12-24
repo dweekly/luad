@@ -203,9 +203,9 @@ fn load_string_51(
     let size_pos = reader.position();
     let size_cursor = reader.cursor_offset();
     let size = if sizeof_sizet == 4 {
-        reader.read_u32_le()? as usize
+        reader.read_u32()? as usize
     } else {
-        reader.read_u64_le()? as usize
+        reader.read_u64()? as usize
     };
     let size_raw = reader.slice_from_cursor(size_cursor)?;
     let size_loc = SourceLocation::new(size_pos, size_raw);
@@ -253,8 +253,8 @@ fn load_proto_51(
     let source_name = source_name_opt.or_else(|| parent_source.cloned());
 
     // 2. Lines & stack
-    let linedefined = reader.read_i32_le()? as usize;
-    let lastlinedefined = reader.read_i32_le()? as usize;
+    let linedefined = reader.read_i32()? as usize;
+    let lastlinedefined = reader.read_i32()? as usize;
     let nups = reader.read_u8()? as usize;
     let numparams = reader.read_u8()?;
     let is_vararg = reader.read_u8()?;
@@ -263,7 +263,7 @@ fn load_proto_51(
     // 3. Instructions
     let sizecode_pos = reader.position();
     let sizecode_cursor = reader.cursor_offset();
-    let sizecode = reader.read_i32_le()? as usize;
+    let sizecode = reader.read_i32()? as usize;
     let sizecode_raw = reader.slice_from_cursor(sizecode_cursor)?;
     let sizecode_loc = SourceLocation::new(sizecode_pos, sizecode_raw);
     if sizecode > reader.limits().max_instructions_per_proto {
@@ -281,7 +281,7 @@ fn load_proto_51(
     let mut instructions = Vec::with_capacity(reader.safe_capacity(sizecode, 4));
     for pc in 0..sizecode {
         let inst_cursor = reader.cursor_offset();
-        let raw_word = reader.read_u32_le()?;
+        let raw_word = reader.read_u32()?;
         let raw_hex = hex::encode(raw_word.to_le_bytes());
         let source = reader.source_since(inst_cursor)?;
         instructions.push(InstructionWord {
@@ -297,7 +297,7 @@ fn load_proto_51(
     // 4. Constants
     let sizek_pos = reader.position();
     let sizek_cursor = reader.cursor_offset();
-    let sizek = reader.read_i32_le()? as usize;
+    let sizek = reader.read_i32()? as usize;
     let sizek_raw = reader.slice_from_cursor(sizek_cursor)?;
     let sizek_loc = SourceLocation::new(sizek_pos, sizek_raw);
     if sizek > reader.limits().max_constants_per_proto {
@@ -344,20 +344,20 @@ fn load_proto_51(
             3 => {
                 if layout.integral_flag == 1 {
                     if layout.lua_number_size == 4 {
-                        let i_val = reader.read_i32_le()?;
+                        let i_val = reader.read_i32()?;
                         ConstantValue::Integer {
                             val: i64::from(i_val),
                             raw_hex: hex::encode(i_val.to_le_bytes()),
                         }
                     } else {
-                        let i_val = reader.read_i64_le()?;
+                        let i_val = reader.read_i64()?;
                         ConstantValue::Integer {
                             val: i_val,
                             raw_hex: hex::encode(i_val.to_le_bytes()),
                         }
                     }
                 } else if layout.lua_number_size == 4 {
-                    let raw_bits = reader.read_u32_le()?;
+                    let raw_bits = reader.read_u32()?;
                     let f32_val = f32::from_bits(raw_bits);
                     let f_val = f64::from(f32_val);
                     ConstantValue::Float {
@@ -367,7 +367,7 @@ fn load_proto_51(
                         is_inf: f_val.is_infinite(),
                     }
                 } else {
-                    let f_val = reader.read_f64_le()?;
+                    let f_val = reader.read_f64()?;
                     ConstantValue::Float {
                         val: f_val,
                         raw_hex: hex::encode(f_val.to_le_bytes()),
@@ -395,7 +395,7 @@ fn load_proto_51(
             // constant. Explicitly gated behind the LNUM32 profiles.
             9 => {
                 if layout.profile.is_lnum32() {
-                    let i_val = reader.read_i32_le()?;
+                    let i_val = reader.read_i32()?;
                     ConstantValue::Integer {
                         val: i_val as i64,
                         raw_hex: hex::encode(i_val.to_le_bytes()),
@@ -437,7 +437,7 @@ fn load_proto_51(
     // 5. Child Prototypes
     let sizep_pos = reader.position();
     let sizep_cursor = reader.cursor_offset();
-    let sizep = reader.read_i32_le()? as usize;
+    let sizep = reader.read_i32()? as usize;
     let sizep_raw = reader.slice_from_cursor(sizep_cursor)?;
     let sizep_loc = SourceLocation::new(sizep_pos, sizep_raw);
     if sizep > reader.limits().max_total_prototypes {
@@ -461,26 +461,26 @@ fn load_proto_51(
     }
 
     // 6. Debug line info
-    let sizelineinfo = reader.read_i32_le()? as usize;
+    let sizelineinfo = reader.read_i32()? as usize;
     let mut line_info = Vec::with_capacity(reader.safe_capacity(sizelineinfo, 4) * 4);
     let mut abs_line_info = Vec::with_capacity(reader.safe_capacity(sizelineinfo, 4));
     for pc in 0..sizelineinfo {
         let line_cursor = reader.cursor_offset();
-        let line = reader.read_i32_le()? as usize;
+        let line = reader.read_i32()? as usize;
         line_info.extend_from_slice(&(line as u32).to_le_bytes());
         let source = reader.source_since(line_cursor)?;
         abs_line_info.push(AbsLineInfo { pc, line, source });
     }
 
     // 7. Local variables
-    let sizelocvars = reader.read_i32_le()? as usize;
+    let sizelocvars = reader.read_i32()? as usize;
     let mut loc_vars = Vec::with_capacity(reader.safe_capacity(sizelocvars, 8));
     for idx in 0..sizelocvars {
         let loc_cursor = reader.cursor_offset();
         let varname = load_string_51(reader, layout.sizeof_sizet)?
             .unwrap_or_else(|| LuaString::from_bytes(b"?"));
-        let startpc = reader.read_i32_le()? as usize;
-        let endpc = reader.read_i32_le()? as usize;
+        let startpc = reader.read_i32()? as usize;
+        let endpc = reader.read_i32()? as usize;
         let source = reader.source_since(loc_cursor)?;
 
         loc_vars.push(LocalVar {
@@ -494,7 +494,7 @@ fn load_proto_51(
     }
 
     // 8. Upvalue Names
-    let sizeupvalnames = reader.read_i32_le()? as usize;
+    let sizeupvalnames = reader.read_i32()? as usize;
     let mut upvalue_names = Vec::with_capacity(reader.safe_capacity(sizeupvalnames, 1));
     let mut upvalues = Vec::with_capacity(reader.safe_capacity(nups, 1));
 

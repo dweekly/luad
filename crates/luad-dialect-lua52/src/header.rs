@@ -5,7 +5,7 @@ use luad_core::dialect::DetectionResult;
 use luad_core::id::StableId;
 use luad_core::model::Header;
 use luad_core::provenance::{Confidence, SourceLocation};
-use luad_core::reader::SafeReader;
+use luad_core::reader::{ByteOrder, SafeReader};
 
 pub const LUA_SIGNATURE: &[u8; 4] = b"\x1bLua";
 pub const LUAC_VERSION_52: u8 = 0x52;
@@ -87,17 +87,21 @@ pub fn parse_header_lua52(reader: &mut SafeReader) -> Result<Header, Diagnostic>
         return Err(diag);
     }
 
-    // 4. Endianness (1 byte, 1 for Little Endian)
+    // 4. Endianness (1 byte: 1 for little-endian, 0 for big-endian)
     let endianness = reader.read_u8()?;
-    if endianness != 1 {
+    if endianness == ByteOrder::Big.header_byte() {
+        reader.set_byte_order(ByteOrder::Big);
+    } else if endianness != 1 {
         let diag = Diagnostic::error(
             "L52-HEADER-004",
             DiagnosticCategory::Structure,
             StableId::Chunk,
-            format!("Unsupported endianness: expected 1 (little-endian), found {endianness}"),
+            format!(
+                "Invalid endianness: expected 1 (little-endian) or 0 (big-endian), found {endianness}"
+            ),
         )
         .with_source(SourceLocation::new(reader.position() - 1, &[endianness]))
-        .with_suggested_action("Big-endian bytecode chunks are not supported");
+        .with_suggested_action("Check the seventh byte of the file for damage");
         reader.record_diagnostic(diag.clone())?;
         return Err(diag);
     }
