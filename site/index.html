@@ -325,8 +325,9 @@ Callers of proto:0/28
 
   <div class="callout">
     <p>
-      For Lua 5.2, 5.3 and 5.5, luad reads raw instruction words and how functions nest,
-      through <code>inspect</code> and <code>export --facts prototype,constant,upvalue</code>.
+      For Lua 5.2, 5.3 and 5.5, <code>inspect -f json</code> gives the raw instruction
+      words and how functions nest, and <code>export --facts prototype,constant,upvalue</code>
+      gives functions, constants and upvalues.
       You can also get a text listing (without <code>--effects</code>; unchecked on 5.2 and 5.3), but structured
       disassembly, effects, <code>explain</code> and the other export facts refuse these
       versions with an error. Passing the layout and malformed-file tests doesn't mean
