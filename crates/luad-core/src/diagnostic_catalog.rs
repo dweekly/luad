@@ -320,7 +320,7 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L51-PROFILE-001",
         severity: Severity::Warning,
         category: DiagnosticCategory::Structure,
-        semantics: "A chunk that is invalid as 'lua5.1-lnum32' is valid under a vendor profile with the same header and different opcode numbers.",
+        semantics: "A chunk that is invalid as 'lua5.1-lnum32' is valid under a vendor profile with the same header and different opcode numbers, or checking that profile stopped at the diagnostic limit.",
         suggested_action: "If the file comes from that vendor's firmware, select the named profile with --dialect.",
     },
     StaticDiagnosticDescriptor {

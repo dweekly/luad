@@ -4,6 +4,7 @@ use luad_core::diagnostic::{
     truncate_and_dedup_diagnostics, Diagnostic, DiagnosticCategory, Severity, Verdict,
 };
 use luad_core::model::{Chunk, Prototype};
+use luad_core::provenance::SourceLocation;
 
 use crate::opcodes::{Opcode55, RawInstruction55};
 
@@ -71,7 +72,8 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
             proto.id.clone(),
             format!("Unusually large maxstacksize: {}", proto.maxstacksize),
         )
-        .with_source(proto.source.clone());
+        // The start only: the whole source repeats the bytes of every nested function.
+        .with_source(SourceLocation::new(proto.source.byte_offset, &[]));
         diags.push(diag);
     }
 

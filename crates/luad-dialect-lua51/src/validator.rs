@@ -4,6 +4,7 @@ use luad_core::diagnostic::{
     truncate_and_dedup_diagnostics, Diagnostic, DiagnosticCategory, Severity, Verdict,
 };
 use luad_core::model::{Chunk, ConstantValue, Prototype};
+use luad_core::provenance::SourceLocation;
 
 use crate::opcodes::{OpMode51, Opcode51, RawInstruction51};
 use crate::roles::{discover_roles_lua51, Lua51RoleFault};
@@ -93,7 +94,8 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
             proto.id.clone(),
             format!("Unusually large maxstacksize: {}", proto.maxstacksize),
         )
-        .with_source(proto.source.clone());
+        // The start only: the whole source repeats the bytes of every nested function.
+        .with_source(SourceLocation::new(proto.source.byte_offset, &[]));
         diags.push(diag);
     }
 
@@ -106,7 +108,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
             proto.id.clone(),
             format!("Line table has {lines} entries for {num_insts} instructions"),
         )
-        .with_source(proto.source.clone());
+        .with_source(proto.abs_line_info[0].source.clone());
         diags.push(diag);
     }
 

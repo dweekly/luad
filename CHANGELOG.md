@@ -42,6 +42,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
   the official loader refuses both. A string constant stored without a string fails to parse
   (`L51-CONST-007`); it used to be reported as nil. A header with a nonzero format byte or an
   8-byte `int` exits 4, because luad can't read those layouts.
+- The large-stack warning for Lua 5.1, 5.2, 5.3 and 5.5 gives the function's offset and no longer
+  its bytes. With many nested functions, those made the output far larger than the file.
 - Two new warnings mark values Lua accepts but its compiler never writes: a boolean stored as
   something other than 0 or 1 (`L51-CONST-009`), and a string that doesn't end in a zero byte
   (`L51-STR-002`). `validate --strict` fails on them.

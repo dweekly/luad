@@ -264,7 +264,9 @@ something is exploitable, or keep notes between runs. Other tools do those jobs,
 Memory use isn't bounded by file size alone. Each instruction that uses a constant gets its
 own copy of it in structured output, so a hostile file that uses one large string many
 times can take far more memory than its size: a 1 MB file took about 2 GB in a test, and
-4 GB with `disasm --effects`. Run luad under a memory limit on files you don't trust.
+4 GB with `disasm --effects`. JSON from `inspect` also repeats the bytes of each nested
+function in every function around it: another 1 MB file produced about 800 MB. Run
+luad under a memory limit on files you don't trust.
 
 "Valid" from `luad validate` means the file fits the selected format and passes the
 listed checks. It doesn't mean the chunk is safe to run, or tell you who made it.

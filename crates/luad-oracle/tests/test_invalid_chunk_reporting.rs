@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 
 use luad_core::diagnostic::{Severity, Verdict};
 use luad_core::limits::{ParseMode, ResourceLimits};
-use luad_core::model::{ConstantValue, Prototype};
+use luad_core::model::{ConstantValue, LuaString, Prototype};
 use luad_core::reader::SafeReader;
 use luad_core::Dialect;
 use luad_oracle::luad_binary_path;
@@ -530,13 +530,23 @@ fn malformed_constants_are_reported() {
                 constant,
             ))
         };
-        let value = |constant: &[u8]| {
-            let mut main = decode(&chunk(constant), number(END) != END).main_proto;
-            main.constants.remove(0).value
-        };
-        assert_eq!(value(b"\x01\x02"), ConstantValue::Boolean(true));
-        assert_eq!(value(b"\x04\x02\0\0\0AB"), value(b"\x04\x02\0\0\0A\0"));
-        for odd in [&b"\x01\x02"[..], b"\x04\x02\0\0\0AB"] {
+        let boolean = ConstantValue::Boolean(true);
+        let string = ConstantValue::ShortString(LuaString {
+            raw_bytes: b"A".to_vec(),
+            display: "A".to_string(),
+            is_utf8: true,
+        });
+        for (odd, value) in [(&b"\x01\x02"[..], boolean), (b"\x04\x02\0\0\0AB", string)] {
+            let main = decode(&chunk(odd), number(END) != END).main_proto;
+            assert_eq!(main.constants[0].value, value);
+            assert_eq!(main.constants[0].source.raw_hex, hex::encode(odd));
+            let file = saved(&chunk(odd));
+            let (output, records) = export(&[file.path().to_str().unwrap()]);
+            assert_eq!(output.status.code(), Some(0));
+            let rows = of_type(&records, "constant");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["data"]["value"], serde_json::json!(value));
+            assert_eq!(rows[0]["data"]["source"]["raw_hex"], hex::encode(odd));
             let (strict, inspect, message) = outcome(&chunk(odd));
             assert_eq!((strict, inspect), (Some(1), Some(0)), "{message}");
         }
@@ -598,6 +608,46 @@ fn a_validation_that_ran_out_of_room_says_nothing_about_numbering() {
         message.contains("(it stopped at its diagnostic limit)"),
         "{message}"
     );
+}
+
+#[test]
+fn an_unfinished_check_of_the_other_numbering_is_not_a_failed_one() {
+    // As Archer code, 9,999 odd booleans and a stack warning fill the list too early.
+    let odd = b"\x01\x02".repeat(9_999);
+    let mut child = function_with_constants(&[archer(END)], 9_999, &odd);
+    child[15] = 251;
+    let bytes = lnum32_chunk(function(&[archer(END)], &[child]));
+    let chunk = decode(&bytes, false);
+    assert_eq!(chunk.verdict, Verdict::Invalid);
+    assert_eq!(chunk.diagnostics[0].code, "L51-PROFILE-001");
+    assert_eq!(chunk.diagnostics[0].suggested_action, None);
+    let hint = &chunk.diagnostics[0].message;
+    assert!(hint.contains("stopped at the diagnostic limit"), "{hint}");
+    let good = saved(&lnum32_chunk(function(&[END], &[])));
+    let full = saved(&bytes);
+    let (output, _) = export(&[&good, &full].map(|file| file.path().to_str().unwrap()));
+    let message = text(&output.stderr);
+    assert!(!message.contains("no known opcode numbering"), "{message}");
+    assert!(!message.contains("--dialect"), "{message}");
+}
+
+#[test]
+fn a_terminator_at_the_last_offset_does_not_overflow() {
+    let mut bytes = lnum32_chunk(function(&[END], &[]));
+    bytes[STACK_SIZE - 3] = 1; // one upvalue, named "x"
+    let at = bytes.len() - 4;
+    bytes.truncate(at);
+    bytes.extend(b"\x01\0\0\0\x02\0\0\0x\0");
+    let mut reader = SafeReader::with_options(
+        &bytes,
+        usize::MAX - (bytes.len() - 1),
+        ResourceLimits::default(),
+        ParseMode::Strict,
+    );
+    let dialect = luad_dialect_lua51::Lua51Dialect {
+        profile: luad_dialect_lua51::Lua51Profile::Lnum32,
+    };
+    dialect.decode_chunk(&mut reader).expect("decode");
 }
 
 #[test]
@@ -670,6 +720,31 @@ fn nested_empty_functions_do_not_multiply_the_output() {
     // Each nested function's bytes used to be repeated by every function around it.
     let repeated = hex::encode(&bytes[bytes.len() / 2..bytes.len() / 2 + 64]);
     assert!(!text(&output.stdout).contains(&repeated));
+}
+
+#[test]
+fn nested_line_and_stack_diagnostics_do_not_multiply_the_output() {
+    let depth = 16;
+    let layer = |children: &[Vec<u8>]| {
+        let mut bytes = function(&[END], children);
+        bytes[15] = 251; // L51-STACK-001
+        let at = bytes.len() - 12;
+        bytes[at] = 2; // two lines for one instruction, L51-LINE-001
+        bytes.splice(at + 4..at + 4, [1, 0, 0, 0, 1, 0, 0, 0]);
+        bytes
+    };
+    let mut nested = layer(&[]);
+    for _ in 1..depth {
+        nested = layer(&[nested]);
+    }
+    let chunk = decode(&lnum32_chunk(nested), false);
+    for code in ["L51-LINE-001", "L51-STACK-001"] {
+        let found = chunk.diagnostics.iter().filter(|d| d.code == code);
+        assert_eq!(found.count(), depth, "{code}");
+    }
+    for diagnostic in &chunk.diagnostics {
+        assert!(diagnostic.source.as_ref().unwrap().byte_length <= 4);
+    }
 }
 
 #[test]

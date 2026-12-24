@@ -117,17 +117,19 @@ pub fn decode_chunk_lua51_with_profile(
         trailing_bytes,
     };
 
+    let parse_warnings = chunk.diagnostics.clone();
     let (v, d) = validate_chunk_lua51(&chunk);
     chunk.verdict = v;
     chunk.diagnostics = d;
     if profile == Lua51Profile::Lnum32 && chunk.verdict == Verdict::Invalid {
-        suggest_renumbered_profile(&mut chunk);
+        suggest_renumbered_profile(&mut chunk, parse_warnings);
     }
 
     Ok(chunk)
 }
 
-/// Point to the TP-Link profile when a chunk that is invalid as LNUM32 is valid under it.
+/// Point to the TP-Link profile when a chunk that is invalid as LNUM32 is valid under it, or
+/// say that the check could not finish.
 ///
 /// This decoder was asked for LNUM32, so the chunk keeps that reading and its failed verdict.
 /// A caller that wasn't given a profile can decode again with the suggested one.
@@ -135,20 +137,25 @@ pub fn decode_chunk_lua51_with_profile(
 /// At most one profile can fit. Every function must end in RETURN, and the profiles that
 /// share this header give RETURN different numbers. A profile that reuses a RETURN number
 /// would need an ambiguous outcome here.
-fn suggest_renumbered_profile(chunk: &mut Chunk) {
+fn suggest_renumbered_profile(chunk: &mut Chunk, parse_warnings: Vec<Diagnostic>) {
     let candidate = Lua51Profile::Lnum32Tplink;
-    let diagnostics = std::mem::take(&mut chunk.diagnostics);
+    let diagnostics = std::mem::replace(&mut chunk.diagnostics, parse_warnings);
     renumber_opcodes(&mut chunk.main_proto, candidate);
     let (verdict, _) = validate_chunk_lua51(chunk);
     renumber_opcodes(&mut chunk.main_proto, Lua51Profile::Lnum32);
     chunk.diagnostics = diagnostics;
-    if verdict != Verdict::ValidForParser {
-        return;
-    }
-    let mut message = format!(
-        "This chunk is invalid as 'lua5.1-lnum32' but valid as '{}', which has the same header",
-        candidate.name()
-    );
+    let fits = verdict == Verdict::ValidForParser;
+    let mut message = match verdict {
+        Verdict::ValidForParser => format!(
+            "This chunk is invalid as 'lua5.1-lnum32' but valid as '{}', which has the same header",
+            candidate.name()
+        ),
+        Verdict::Incomplete => format!(
+            "This chunk is invalid as 'lua5.1-lnum32'. '{}' has the same header, but checking it stopped at the diagnostic limit",
+            candidate.name()
+        ),
+        _ => return,
+    };
     // Make room, so that the hint can't push the list past the diagnostic limit. Drop a
     // warning if there is one, and always keep the record that validation stopped early.
     if chunk.diagnostics.len() >= MAX_DIAGNOSTICS {
@@ -167,13 +174,15 @@ fn suggest_renumbered_profile(chunk: &mut Chunk) {
             message.push_str(". One other diagnostic was left out to stay within the limit");
         }
     }
-    let hint = Diagnostic::warning(
+    let mut hint = Diagnostic::warning(
         "L51-PROFILE-001",
         DiagnosticCategory::Structure,
         StableId::Chunk,
         message,
-    )
-    .with_suggested_action(format!("Try --dialect {}", candidate.name()));
+    );
+    if fits {
+        hint = hint.with_suggested_action(format!("Try --dialect {}", candidate.name()));
+    }
     chunk.diagnostics.insert(0, hint);
 }
 
@@ -207,10 +216,9 @@ fn load_string_51(
         let content_len = size.saturating_sub(1);
         reader.check_string_limit(content_len as u64, |target, message| {
             Diagnostic::error("L51-STR-001", DiagnosticCategory::Parse, target, message)
-                .with_source(size_loc)
+                .with_source(size_loc.clone())
         })?;
         let bytes_with_null = reader.read_exact(size)?;
-        let end_pos = reader.position() - 1;
         let string = LuaString::from_bytes(&bytes_with_null[..content_len]);
         let terminator = bytes_with_null[content_len];
         if terminator != 0 {
@@ -221,7 +229,10 @@ fn load_string_51(
                 StableId::Chunk,
                 format!("String at offset {size_pos} ends with byte 0x{terminator:02x}, not zero; Lua drops that byte"),
             )
-            .with_source(SourceLocation::new(end_pos, &[terminator]));
+            .with_source(SourceLocation::new(
+                size_loc.byte_offset + size_loc.byte_length + content_len,
+                &[terminator],
+            ));
             reader.record_diagnostic(diag)?;
         }
         Ok(Some(string))

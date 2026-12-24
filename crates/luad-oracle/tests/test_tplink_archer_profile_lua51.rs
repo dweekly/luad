@@ -8,12 +8,10 @@
 use std::collections::BTreeSet;
 use std::process::{Command, Output};
 
-use luad_analysis::{analyze_corpus_links, LinkConvention, LinkStatus};
 use luad_core::diagnostic::Verdict;
 use luad_core::dialect::SelectionMode;
-use luad_core::envelope::InputIdentity;
 use luad_core::limits::{ParseMode, ResourceLimits};
-use luad_core::model::{Chunk, Prototype};
+use luad_core::model::{Chunk, ConstantValue, Prototype};
 use luad_core::reader::SafeReader;
 use luad_core::Dialect;
 use luad_dialect_lua51::{
@@ -586,46 +584,81 @@ fn every_exported_record_says_the_profile_was_inferred() {
     }
 }
 
+/// Write a decoded 64-bit chunk as the LNUM32 chunk a 32-bit compiler would, without lines
+/// or names.
+fn as_lnum32(chunk: &Chunk) -> Vec<u8> {
+    fn write(proto: &Prototype, out: &mut Vec<u8>) {
+        out.extend([0; 12]); // no source name, line 0, last line 0
+        let nups = proto.upvalues.len() as u8;
+        out.extend([nups, proto.numparams, proto.is_vararg, proto.maxstacksize]);
+        out.extend((proto.instructions.len() as u32).to_le_bytes());
+        for word in &proto.instructions {
+            out.extend(word.raw_word.to_le_bytes());
+        }
+        out.extend((proto.constants.len() as u32).to_le_bytes());
+        for constant in &proto.constants {
+            let ConstantValue::ShortString(value) = &constant.value else {
+                panic!("the sources use only short strings");
+            };
+            out.push(4);
+            out.extend((value.raw_bytes.len() as u32 + 1).to_le_bytes());
+            out.extend(&value.raw_bytes);
+            out.push(0);
+        }
+        out.extend((proto.protos.len() as u32).to_le_bytes());
+        proto.protos.iter().for_each(|child| write(child, out));
+        out.extend([0; 12]); // lines, locals, upvalue names
+    }
+    let mut out = b"\x1bLua\x51\x00\x01\x04\x04\x04\x08\x04".to_vec();
+    write(&chunk.main_proto, &mut out);
+    out
+}
+
 #[test]
 fn modules_link_as_in_the_standard_control() {
-    fn renumber_words(proto: &mut Prototype) {
-        for word in &mut proto.instructions {
-            let encoded = archer_number(word.raw_word & 0x3f);
-            word.raw_word = (word.raw_word & !0x3f) | encoded;
-            word.standard_opcode = Lua51Profile::Lnum32Tplink.standard_opcode(encoded as u8);
-        }
-        proto.protos.iter_mut().for_each(renumber_words);
-    }
     let sources = [
-        (
-            "module",
-            "module('luci.sys')\nfunction exec(cmd) return cmd end",
-        ),
-        ("caller", "luci.sys.exec('uname -a')"),
+        "module('luci.sys')\nfunction exec(cmd) return cmd end",
+        "luci.sys.exec('uname -a')",
     ];
-    let control = sources.map(|(name, source)| {
-        let bytes = luad_oracle::compile_source_lua51(source, false).expect("compile");
-        let identity = InputIdentity {
-            path: name.to_string(),
-            sha256: hex::encode(Sha256::digest(&bytes)),
-            byte_length: bytes.len(),
-        };
-        (identity, decode(&bytes, Lua51Profile::Stock))
+    let standard = sources.map(|source| {
+        let bytes = luad_oracle::compile_source_lua51(source, true).expect("compile");
+        as_lnum32(&decode(&bytes, Lua51Profile::Stock))
     });
-    let mut archer = control.clone();
-    for (_, chunk) in &mut archer {
-        chunk.dialect = PROFILE.to_string();
-        renumber_words(&mut chunk.main_proto);
-    }
-    let links = |chunks: &[(InputIdentity, Chunk)]| {
-        analyze_corpus_links(chunks, LinkConvention::LuciModuleSetglobal)
+    let links = |files: [Vec<u8>; 2], profile: &str, mode: &str| {
+        let files = files.map(|bytes| saved(&bytes));
+        let [module, caller] = [&files[0], &files[1]].map(|file| file.path().to_str().unwrap());
+        let convention = "luci-module-setglobal";
+        let output = run(&["export", "--link-convention", convention, module, caller]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let text = String::from_utf8(output.stdout).unwrap();
+        let rows: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|row: &Value| row["record_type"] == "cross_chunk_link")
+            .collect();
+        assert_eq!(rows.len(), 1, "{text}");
+        let chosen = &rows[0]["context"]["interpretation"];
+        assert_eq!(chosen["profile"], profile);
+        assert_eq!(chosen["selection_mode"], mode);
+        let link = rows[0]["data"].clone();
+        assert_eq!(link["status"], "resolved");
+        assert_eq!(link["target_artifact"]["path"], module);
+        assert_eq!(link["caller_path"], caller);
+        [
+            "call_id",
+            "call_pc",
+            "label_segments",
+            "target_proto",
+            "evidence",
+        ]
+        .map(|key| link[key].clone())
     };
-    let expected = links(&control);
-    let resolved = expected
-        .iter()
-        .filter(|link| link.status == LinkStatus::Resolved);
-    assert_eq!(resolved.count(), 1);
-    assert_eq!(links(&archer), expected);
+    let archer = standard
+        .clone()
+        .map(|bytes| renumber(&bytes, archer_number));
+    let expected = links(standard, "lua5.1-lnum32", "detected");
+    assert_eq!(expected[2], serde_json::json!(["luci", "sys", "exec"]));
+    assert_eq!(links(archer, PROFILE, "inferred"), expected);
 }
 
 #[test]
@@ -673,13 +706,22 @@ fn semantic_diff_reads_archer_words_with_archer_numbers() {
         let (old, new) = (saved(old), saved(new));
         let paths = [&old, &new].map(|file| file.path().to_str().unwrap().to_string());
         let output = run(&["diff", &paths[0], &paths[1], "--semantic", "-f", "json"]);
-        let mut data = serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].take();
-        normalize(&mut data);
-        data.to_string()
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"]["proto_diffs"].take()
     };
     let archer = |bytes: &[u8]| renumber(bytes, archer_number);
     let report = diff(&archer(&standard), &archer(&changed));
-    assert!(report.contains("ADD") && report.contains("SUB"), "{report}");
+    assert_eq!(report.as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report[0]["path"], "0");
+    let changes = report[0]["instruction_diffs"].as_array().unwrap();
+    assert_eq!(changes.len(), 1, "{report}");
+    assert_eq!(changes[0]["pc"], add.pc);
+    for (side, name, word) in [
+        ("old", "ADD ", "physical_word=0x00c04151"),
+        ("new", "SUB ", "physical_word=0x00c04150"),
+    ] {
+        let text = changes[0][side].as_str().unwrap();
+        assert!(text.starts_with(name) && text.contains(word), "{text}");
+    }
 }
 
 #[test]
