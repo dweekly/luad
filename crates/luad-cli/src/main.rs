@@ -378,14 +378,14 @@ fn script_line_length(bytes: &[u8]) -> usize {
     }
 }
 
-/// Whether unreadable input looks like Lua source text rather than a compiled chunk.
-fn looks_like_lua_source(bytes: &[u8]) -> bool {
+/// Whether unreadable input looks like text, such as Lua source, rather than a compiled chunk.
+fn looks_like_text(bytes: &[u8]) -> bool {
     let bytes = &bytes[script_line_length(bytes)..];
     let start = &bytes[..bytes.len().min(256)];
-    // The cut at 256 bytes may split a character, which leaves the error without a length.
     let is_text = match std::str::from_utf8(start) {
-        Ok(_) => true,
-        Err(error) => error.error_len().is_none(),
+        Ok(_) => !start.is_empty(),
+        // The cut at 256 bytes may split a character, which leaves the error without a length.
+        Err(error) => error.error_len().is_none() && start.len() < bytes.len(),
     };
     !start.starts_with(b"\x1b") && (start.starts_with(b"--") || is_text && !start.contains(&0))
 }
@@ -396,7 +396,7 @@ fn unknown_format_hint(bytes: &[u8]) -> &'static str {
         ": the file is empty"
     } else if bytes.starts_with(b"\x1bLJ") {
         ": this is LuaJIT bytecode, which luad doesn't read"
-    } else if looks_like_lua_source(bytes) {
+    } else if looks_like_text(bytes) {
         ": this looks like plain text, such as Lua source, not compiled Lua"
     } else {
         " (header did not match known dialects)"
@@ -2147,9 +2147,9 @@ fn handle_batch_query(
                     interpretation: None,
                 };
                 render::print_json_line(&start_rec, writer)?;
-                let is_source = looks_like_lua_source(&bytes);
+                let is_source = looks_like_text(&bytes);
                 let (diag, msg) = if is_source {
-                    let msg = format!("Plain Lua source text is unsupported for bytecode query; compile with luac first: '{path_str}'");
+                    let msg = format!("'{path_str}' looks like plain text, such as Lua source, not compiled Lua; compile Lua source with luac first");
                     let diag = Diagnostic::error(
                         "PARSE-SOURCE-001",
                         DiagnosticCategory::Parse,
@@ -2191,7 +2191,9 @@ fn handle_batch_query(
                     (diag, msg)
                 };
                 let stderr_reason = match diag.code.as_str() {
-                    "PARSE-SOURCE-001" => "plain Lua source text is unsupported",
+                    "PARSE-SOURCE-001" => {
+                        "looks like plain text, such as Lua source, not compiled Lua"
+                    }
                     "PARSE-UNKNOWN-001" => "unknown or unsupported bytecode format",
                     _ => "failed to parse Lua bytecode chunk",
                 };
@@ -3085,9 +3087,9 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     interpretation: None,
                 };
                 render::print_json_line(&start_rec, writer)?;
-                let is_source = looks_like_lua_source(&bytes);
+                let is_source = looks_like_text(&bytes);
                 let (diag, msg) = if is_source {
-                    let msg = format!("Plain Lua source text is unsupported for bytecode export; compile with luac first: '{path_str}'");
+                    let msg = format!("'{path_str}' looks like plain text, such as Lua source, not compiled Lua; compile Lua source with luac first");
                     let diag = Diagnostic::error(
                         "PARSE-SOURCE-001",
                         DiagnosticCategory::Parse,
@@ -3129,7 +3131,9 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     (diag, msg)
                 };
                 let stderr_reason = match diag.code.as_str() {
-                    "PARSE-SOURCE-001" => "plain Lua source text is unsupported",
+                    "PARSE-SOURCE-001" => {
+                        "looks like plain text, such as Lua source, not compiled Lua"
+                    }
                     "PARSE-UNKNOWN-001" => "unknown or unsupported bytecode format",
                     _ => "failed to parse Lua bytecode chunk",
                 };

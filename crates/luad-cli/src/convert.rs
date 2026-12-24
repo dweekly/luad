@@ -45,8 +45,10 @@ pub(crate) fn convert_folder(args: &ConvertArgs, writer: &mut impl Write) -> io:
     }
     if inputs.is_empty() {
         report(format_args!(
-            "{} holds no compiled Lua, only {} other files, {} of them named .lua",
-            args.file, others.count, others.named_lua
+            "{} holds no compiled Lua. It has {}, {} named .lua",
+            args.file,
+            file_count(others.count),
+            others.named_lua
         ));
         return Ok(ExitCode::InvalidInput);
     }
@@ -147,7 +149,7 @@ impl Summary {
         if self.others.count > 0 {
             writeln!(
                 writer,
-                "Skipped {} without compiled Lua in them, {} named .lua.",
+                "Skipped {} without compiled Lua, {} named .lua.",
                 file_count(self.others.count),
                 self.others.named_lua
             )?;

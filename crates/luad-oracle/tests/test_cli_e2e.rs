@@ -388,6 +388,7 @@ fn an_unknown_file_is_named_for_what_it_looks_like() {
         (long_text.as_bytes(), "plain text"),
         (b"\x7fELF\x01\x01\x01\x00\x00", "header did not match"),
         (b"\x1bXYZ", "header did not match"),
+        (b"abc\xe6\x96", "header did not match"),
     ] {
         std::fs::write(&file, bytes).unwrap();
         let output = std::process::Command::new(luad_oracle::luad_binary_path())
