@@ -2907,3 +2907,28 @@ fn a_local_without_a_value_is_nil_at_the_top_of_a_function() {
     let source = "local function f(x, ...) local a sink(arg) end";
     assert_eq!(kinds_at_sinks(source), ["unknown"]);
 }
+
+#[test]
+fn a_table_filled_after_it_went_into_another_is_not_described_inside_it() {
+    let start =
+        "{'k','k','k','k','k','k','k','k','k','k','k','k','k','k','k','k','k','k','k','k','k',
+        'k','k','k','k','k','k','k','k','k','k','k','k','k','k','k','k','k','k','k','k','k','k','k',
+        'k','k','k','k','k','k'";
+    for source in [
+        "local a = {} local u = {a} a.x = 'new' sink(u)".to_string(),
+        "local a = {} local u = {'k', a} a[1] = 'new' sink(u)".to_string(),
+        "local a = {} local u = {a} a.sub = u sink(u)".to_string(),
+        "local a = {} local u = {a} a.x = 'new' sink({u = u})".to_string(),
+        "local a = {} local b = {} local u = {a} b.x = 'new' a.x = 'new' sink(u)".to_string(),
+        // A longer table that looks like the first one halfway through its construction.
+        format!(
+            "local a = {start}}} local u = {{a}} local b = {start}, 'k'}} a[1] = 'new' sink(u)"
+        ),
+    ] {
+        let chunk = luad_oracle::compile_and_parse_lua51(&source, false).expect("compile");
+        let analysis = analyze_chunk_origins(&chunk);
+        let origins = fixed_origins(&analysis);
+        let holder = origins.last().expect("an argument");
+        assert!(luad_analysis::has_unknown(holder), "{source}: {holder:?}");
+    }
+}
