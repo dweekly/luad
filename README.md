@@ -22,7 +22,7 @@ embedded firmware.
 It doesn't decompile. If you want source code back from a router's Lua and your decompiler
 refuses the file, `luad convert` can usually write a standard copy for it to read.
 
-## Status: 0.5.0, experimental
+## Status: 0.6.0, experimental
 
 This is an early release of a tool built for fun. It works and gives real answers on
 real firmware, but no Lua version is officially supported yet, and you shouldn't base
@@ -57,8 +57,8 @@ Verdict:           ValidForParser
 ```
 
 Look at the `Layout` line. This chunk is an OpenWrt-style build with a 32-bit `size_t`
-and an integer-based number format. Stock desktop Lua never produces that, and tools
-built on the stock loader either refuse it or misread it. The command goes on to print
+and a number format that has both 32-bit integers and 8-byte floating-point numbers.
+Stock desktop Lua never produces that, and tools built on the stock loader either refuse it or misread it. The command goes on to print
 the full header and a summary of each function; the overview above is just the first
 block.
 
@@ -117,7 +117,7 @@ fuzz suite, follow [docs/BRINGUP.md](docs/BRINGUP.md) instead.
 luad inspect chunk.luac                     # identify format and summarize
 luad disasm chunk.luac --raw --effects      # faithful listing with byte provenance
 luad validate chunk.luac --strict           # structural and VM-invariant checks
-luad explain chunk.luac 'proto:0:pc:3'      # explain one field or instruction
+luad explain chunk.luac 'proto:0:pc:3'      # explain one instruction
 luad export firmware/*.lua --format jsonl   # deterministic batch export
 luad convert chunk.luac -o copy.luac        # a copy that decompilers can read
 luad convert rootfs/ -o copies/             # the same for a whole folder
@@ -238,9 +238,9 @@ file hashes for that. See the
 Linking calls across files only happens when you ask for it with
 `--link-convention luci-module-setglobal`. That convention accepts a module only if its
 top level runs straight through, with one `module("name")` declaration and plain
-function definitions. It uses each function's final assignment, refuses modules whose
-setup it can't follow or that overwrite functions, and won't name a single target when
-its index is incomplete. A link means "this is what the convention says," not that the
+function definitions. If a module defines a function twice, it uses the last definition.
+It refuses modules whose setup it can't follow, and won't name a single target when its
+index is incomplete. A link means "this is what the convention says," not that the
 call happens at run time. The
 [exact accepted shapes, statuses and limits](docs/MACHINE-INTERFACE.md#export) and the
 [tests behind them](crates/luad-oracle/tests/test_cross_chunk_linking.rs) have details.
@@ -263,24 +263,35 @@ reflection or the debug library, and anything a metamethod might do, aren't cove
 Capture analysis can also get less precise after a closed-over variable's register is
 reused. None of these records promise that a call actually happens at run time.
 
+`query --where 'effect.read.register == 4'` misses instructions that read a range of
+registers, such as a call's arguments, and doesn't say so.
+
+A few embedded formats can't be told apart from the header alone. luad marks its choice
+`inferred` when it settles on TP-Link's opcode numbering or OpenTX's constant types. A file
+that is valid as ordinary OpenWrt Lua is read that way and marked `detected`, even though the
+header doesn't rule out TP-Link's numbering. Files from EdgeTX's desktop compiler can, in rare
+cases, show wrong constants; the
+[machine interface](docs/MACHINE-INTERFACE.md#exit-codes) explains why.
+
 In JSON output, finite floats are JSON numbers, and the other values are the strings
 `nan`, `inf` and `-inf`. The raw bits from the file are kept separately, including any
 NaN payload; the decoded value doesn't promise a NaN's payload or sign. Finite values
 round-trip exactly. The check numbers in Lua 5.3 to 5.5 headers must match exactly.
 [Machine float semantics](docs/MACHINE-INTERFACE.md#floating-values) has the details.
 
-For Lua 5.2, 5.3 and 5.5, `inspect` and `export --facts prototype,constant,upvalue`
-give you the raw instruction words and how functions nest. You can also get a text
+For Lua 5.2, 5.3 and 5.5, `inspect -f json` gives you the raw instruction words and how
+functions nest, and `export --facts prototype,constant,upvalue` gives functions, constants
+and upvalues, with a count of instructions. You can also get a text
 listing, unchecked on 5.2 and 5.3, as long as you leave off `--effects`; structured
 disassembly, instruction effects and `explain` refuse these versions. A plain `export`
-includes instruction facts, so it reports these files as failed; asking for an
-unavailable fact type fails before any output. When sorting files from mixed Lua versions, use the `--facts` list
-above. The analysis commands refuse these versions outright.
+includes instruction facts, so it reports these files as failed; asking for a
+fact type that a version doesn't have does the same. When sorting files from mixed Lua
+versions, use the `--facts` list above. The analysis commands refuse these versions outright.
 
-Regression tests cover the fixes made through 0.5.0 to layout handling, operands, which
+Regression tests cover the fixes made through 0.6.0 to layout handling, operands, which
 files get analyzed, caller attribution and malformed input. They don't prove every instruction is
 interpreted correctly or that every vendor layout works. The
-[changelog](CHANGELOG.md#050--2026-12-24) has release details.
+[changelog](CHANGELOG.md#060--2026-12-24) has release details.
 
 `luad` also doesn't extract firmware, decompile, rebuild source, judge whether
 something is exploitable, or keep notes between runs. Other tools do those jobs, and
@@ -312,7 +323,7 @@ luad schema chunk
 If you're writing code against luad, read
 [docs/MACHINE-INTERFACE.md](docs/MACHINE-INTERFACE.md) for exit codes, which IDs stay
 stable and across what, what happens when output is cut short, and what goes to stdout versus stderr.
-Schemas have version numbers, but as of 0.5.0 none of them is promised to stay
+Schemas have version numbers, but as of 0.6.0 none of them is promised to stay
 compatible.
 
 [docs/examples/RECIPES.md](docs/examples/RECIPES.md) has recipes for combining
