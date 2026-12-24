@@ -528,9 +528,13 @@ fn lift_instruction_53(
                 value: raw.c as usize,
                 is_variable: false,
             });
-            reads.push(EffectTarget::RegisterRange {
-                start: raw.a.saturating_add(1),
-                end: range_end(raw.a, raw.b.max(1), 0),
+            let start = raw.a.saturating_add(1);
+            reads.push(match raw.b {
+                0 => EffectTarget::RegisterRangeToTop { start },
+                count => EffectTarget::RegisterRange {
+                    start,
+                    end: range_end(raw.a, count, 0),
+                },
             });
             writes.push(EffectTarget::Register { index: raw.a });
             explanation = format!("Set list elements into table R({})", raw.a);

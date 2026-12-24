@@ -214,7 +214,7 @@ const CONTRIBUTOR_FILES: [&str; 22] = [
     "crates/luad-dialect-lua55/src/validator.rs",
 ];
 
-const WARNING_CODES: [&str; 14] = [
+const WARNING_CODES: [&str; 13] = [
     "L51-CHUNK-001",
     "L51-CONST-009",
     "L51-PROFILE-001",
@@ -226,7 +226,6 @@ const WARNING_CODES: [&str; 14] = [
     "L53-STACK-001",
     "L54-CHUNK-001",
     "L54-HEADER-003",
-    "L54-VAL-REG-001",
     "L55-CHUNK-001",
     "L55-STACK-001",
 ];

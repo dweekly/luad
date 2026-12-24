@@ -345,3 +345,39 @@ fn test_string_constant_without_a_value_is_refused() {
         assert_eq!(result.expect_err("refused").code, code);
     }
 }
+
+#[test]
+fn setlist_and_vararg_must_fit_the_frame() {
+    let source = "local a, b = ... ; local t = {a, b, a} ; for k, v in pairs(t) do f(k, v) end";
+    let bytes = luad_oracle::compile_source_lua55(source, true).expect("compile");
+    let decode = || {
+        let mut reader = SafeReader::new(&bytes);
+        luad_dialect_lua55::decode_chunk_lua55(&mut reader).expect("decode")
+    };
+    assert_ne!(validate_chunk_lua55(&decode()).0, Verdict::Invalid);
+    // A + number of values for SETLIST, A + C - 2 for VARARG, A + 3 for the loop's fourth register.
+    let last_register = |raw: &RawInstruction55| match raw.opcode? {
+        Opcode55::Setlist => Some(raw.a + raw.vb),
+        Opcode55::Vararg => Some(raw.a + raw.c - 2),
+        Opcode55::Tforprep | Opcode55::Tforloop => Some(raw.a + 3),
+        _ => None,
+    };
+    let mut checked = 0;
+    for word in &decode().main_proto.instructions {
+        let raw = RawInstruction55::decode(word.raw_word);
+        let Some(last) = last_register(&raw) else {
+            continue;
+        };
+        for (frame, refused) in [(last, true), (last + 1, false)] {
+            let mut chunk = decode();
+            chunk.main_proto.maxstacksize = frame;
+            let (_, diags) = validate_chunk_lua55(&chunk);
+            let found = diags
+                .iter()
+                .any(|d| d.code == "L55-REG-SPAN-001" && d.target == word.id);
+            assert_eq!(found, refused, "{:?} with frame {frame}", raw.opcode);
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 4);
+}

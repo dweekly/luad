@@ -1032,10 +1032,10 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
     },
     StaticDiagnosticDescriptor {
         code: "L54-VAL-REG-001",
-        severity: Severity::Warning,
+        severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "Lua 5.4 instruction target register exceeds declared prototype maxstacksize.",
-        suggested_action: "Verify register operand A against the prototype maxstacksize allocation.",
+        semantics: "Lua 5.4 instruction uses a register beyond the declared prototype maxstacksize.",
+        suggested_action: "Check the instruction's registers against the prototype's maxstacksize.",
     },
     StaticDiagnosticDescriptor {
         code: "L54-VAL-TABLE-001",

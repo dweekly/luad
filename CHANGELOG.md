@@ -22,6 +22,10 @@ is promoted to a supported tier and no interface carries a compatibility promise
   their extension, captures of variables that don't exist, register numbers over 255 and
   string constants without a value. On 5.5 it also checks that arithmetic is followed by its
   metamethod instruction, and that stored constants and table sizes are possible.
+- `validate` refuses instructions that use more registers than their function has. On Lua 5.4 it
+  checked one register of each instruction and only warned. On 5.2 and 5.3, `CALL`, `TAILCALL`,
+  `TFORCALL` and `SETLIST` could go one register too far, and on 5.5 `SETLIST` and `VARARG`
+  weren't checked. `cfg`, `xrefs` and `query` refuse such Lua 5.4 files too.
 - `cfg`, `xrefs`, `query` and `diff` no longer say that a good Lua 5.2, 5.3 or 5.5 file "failed
   validation checks". They say that the command doesn't support its Lua version.
 - On damaged Lua 5.4 files, `companion_pc` in `disasm` links two instructions only when their

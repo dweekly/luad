@@ -744,21 +744,32 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                     );
                 }
             }
-            Opcode55::Tforloop if (raw.a as u16 + 3) >= proto.maxstacksize as u16 => {
-                diags.push(
-                    Diagnostic::error(
-                        "L55-REG-SPAN-001",
-                        DiagnosticCategory::Instruction,
-                        inst_id.clone(),
-                        format!(
-                            "TFORLOOP register span R({})..R({}) exceeds maxstacksize {}",
-                            raw.a,
-                            raw.a as u16 + 3,
-                            proto.maxstacksize
-                        ),
-                    )
-                    .with_source(inst.source.clone()),
-                );
+            Opcode55::Setlist | Opcode55::Vararg | Opcode55::Tforprep | Opcode55::Tforloop => {
+                let a = u16::from(raw.a);
+                let last = match op {
+                    Opcode55::Setlist => a + u16::from(raw.vb),
+                    // With k, B holds the vararg table.
+                    Opcode55::Vararg if raw.k != 0 => {
+                        u16::from(raw.b).max(a + u16::from(raw.c).saturating_sub(2))
+                    }
+                    Opcode55::Vararg => a + u16::from(raw.c).saturating_sub(2),
+                    _ => a + 3,
+                };
+                if last >= u16::from(proto.maxstacksize) {
+                    diags.push(
+                        Diagnostic::error(
+                            "L55-REG-SPAN-001",
+                            DiagnosticCategory::Instruction,
+                            inst_id.clone(),
+                            format!(
+                                "{} register span R({a})..R({last}) exceeds maxstacksize {}",
+                                op.name(),
+                                proto.maxstacksize
+                            ),
+                        )
+                        .with_source(inst.source.clone()),
+                    );
+                }
             }
             _ => {}
         }

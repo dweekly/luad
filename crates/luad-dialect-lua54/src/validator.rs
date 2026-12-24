@@ -113,6 +113,98 @@ fn uses_register_a(op: Opcode54) -> bool {
     )
 }
 
+/// The highest register the VM touches for an instruction, not counting open ranges.
+fn last_register(op: Opcode54, raw: &RawInstruction54) -> Option<u16> {
+    let (a, b, c) = (u16::from(raw.a), u16::from(raw.b), u16::from(raw.c));
+    let from_a = match op {
+        // An empty RETURN reads no register. The compiler then sets A to the first free one,
+        // which is one past the end when every register holds a local.
+        Opcode54::Return if raw.b == 1 => Some(a.saturating_sub(1)),
+        Opcode54::Return => Some(a + b.saturating_sub(2)),
+        Opcode54::Loadnil | Opcode54::Setlist => Some(a + b),
+        Opcode54::Concat => Some(a + b.saturating_sub(1)),
+        Opcode54::SelfOp => Some(a + 1),
+        Opcode54::Call => Some(a + b.saturating_sub(1).max(c.saturating_sub(2))),
+        Opcode54::Tailcall => Some(a + b.saturating_sub(1)),
+        Opcode54::Vararg => Some(a + c.saturating_sub(2)),
+        Opcode54::Forprep | Opcode54::Forloop | Opcode54::Tforprep => Some(a + 3),
+        // The call's three values are copied to A+4 and up, where its C results land.
+        Opcode54::Tforcall => Some(a + 3 + c.max(3)),
+        Opcode54::Tforloop => Some(a + 4),
+        _ => uses_register_a(op).then_some(a),
+    };
+    let in_b = match op {
+        Opcode54::Move
+        | Opcode54::Gettable
+        | Opcode54::Geti
+        | Opcode54::Getfield
+        | Opcode54::Settable
+        | Opcode54::SelfOp
+        | Opcode54::Addi
+        | Opcode54::Addk
+        | Opcode54::Subk
+        | Opcode54::Mulk
+        | Opcode54::Modk
+        | Opcode54::Powk
+        | Opcode54::Divk
+        | Opcode54::Idivk
+        | Opcode54::Bandk
+        | Opcode54::Bork
+        | Opcode54::Bxork
+        | Opcode54::Shri
+        | Opcode54::Shli
+        | Opcode54::Add
+        | Opcode54::Sub
+        | Opcode54::Mul
+        | Opcode54::Mod
+        | Opcode54::Pow
+        | Opcode54::Div
+        | Opcode54::Idiv
+        | Opcode54::Band
+        | Opcode54::Bor
+        | Opcode54::Bxor
+        | Opcode54::Shl
+        | Opcode54::Shr
+        | Opcode54::Mmbin
+        | Opcode54::Unm
+        | Opcode54::Bnot
+        | Opcode54::Not
+        | Opcode54::Len
+        | Opcode54::Eq
+        | Opcode54::Lt
+        | Opcode54::Le
+        | Opcode54::Testset => Some(b),
+        _ => None,
+    };
+    let in_c = match op {
+        Opcode54::Gettable
+        | Opcode54::Add
+        | Opcode54::Sub
+        | Opcode54::Mul
+        | Opcode54::Mod
+        | Opcode54::Pow
+        | Opcode54::Div
+        | Opcode54::Idiv
+        | Opcode54::Band
+        | Opcode54::Bor
+        | Opcode54::Bxor
+        | Opcode54::Shl
+        | Opcode54::Shr => Some(c),
+        // These name a constant instead when k is set.
+        Opcode54::SelfOp
+        | Opcode54::Settabup
+        | Opcode54::Settable
+        | Opcode54::Seti
+        | Opcode54::Setfield
+            if raw.k == 0 =>
+        {
+            Some(c)
+        }
+        _ => None,
+    };
+    from_a.max(in_b).max(in_c)
+}
+
 /// Constant-table indices an instruction names in its B and C operands.
 fn constant_operands(op: Opcode54, raw: &RawInstruction54) -> [Option<u8>; 2] {
     let c_if_k = (raw.k != 0).then_some(raw.c);
@@ -372,20 +464,17 @@ fn validate_proto_lua54(
             continue;
         };
 
-        // Stack size validation: check destination register A
-        // An empty RETURN reads no register. The compiler then sets A to the first free one,
-        // which is one past the end when every register holds a local.
-        let register_limit =
-            u16::from(proto.maxstacksize) + u16::from(op == Opcode54::Return && raw.b == 1);
-        if uses_register_a(op) && u16::from(raw.a) >= register_limit {
+        if let Some(register) =
+            last_register(op, &raw).filter(|last| *last >= u16::from(proto.maxstacksize))
+        {
             diagnostics.push(
-                Diagnostic::warning(
+                Diagnostic::error(
                     "L54-VAL-REG-001",
                     DiagnosticCategory::Instruction,
                     inst_id.clone(),
                     format!(
-                        "Register R({}) at PC {} exceeds maxstacksize {}",
-                        raw.a, inst.pc, proto.maxstacksize
+                        "Register R({register}) at PC {} exceeds maxstacksize {}",
+                        inst.pc, proto.maxstacksize
                     ),
                 )
                 .with_source(inst.source.clone()),
