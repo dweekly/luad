@@ -30,6 +30,10 @@ is promoted to a supported tier and no interface carries a compatibility promise
   took 4.6 s.
 - Comments in Lua 5.4 `disasm` cut upvalue names over 64 bytes and give the length, as they
   do for strings. JSON operands keep the whole name.
+- `query --where 'effect.read.register == 4'` and its `write` counterpart now find
+  instructions that use the register as part of a range, such as a call's arguments. They
+  were left out without a word, and `!=` listed them by mistake. Lua 5.1
+  still misses ranges that run up to the stack top.
 
 ## 0.6.0 — 2026-12-24
 
