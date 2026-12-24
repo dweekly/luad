@@ -25,6 +25,7 @@
     <article class="release-post">
       <p class="blog-meta">luad 0.3.1 · Released <time datetime="2026-09-19T18:21:04Z">September 19, 2026</time></p>
       <h1>Recover a call argument after a Lua loop</h1>
+      <p class="blog-byline">AI wrote this post.</p>
       <p>A loop updates a running total. Afterward, one call receives that total and another builds a string from a fixed directory and a field of the function’s first argument. If you’re reconstructing those two calls, the second one can be useful even when the final total is unknown.</p>
       <p>Here’s how to inspect the small example that shipped with 0.3.1. From that release’s source tree, compile it with stock Lua 5.1.5 and drop the debug names.</p>
       <pre><code>luac5.1 -s -o loop.luac tests/fixtures/origins_loop_widening.lua

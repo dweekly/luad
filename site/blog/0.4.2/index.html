@@ -25,6 +25,7 @@
     <article class="release-post">
       <p class="blog-meta">luad 0.4.2 · Released <time datetime="2026-11-23T03:49:50Z">November 22, 2026</time></p>
       <h1>Which VLC playlist reader mentions /dev/radio0?</h1>
+      <p class="blog-byline">AI wrote this post.</p>
       <p>Debian’s VLC package ships 16 compiled playlist readers. Suppose all you have to go on is the tuner path <code>/dev/radio0</code>. Which reader should you open, and what filename does it look for? From the extracted root of the amd64 <code>vlc-plugin-base</code> package, version 3.0.23-0+deb12u1, export the constants, then pick out the strings that contain the path.</p>
       <pre><code>luad export usr/lib/x86_64-linux-gnu/vlc/lua/playlist/*.luac --facts constant |
   jq -r 'select(.record_type == "constant")

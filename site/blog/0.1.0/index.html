@@ -25,6 +25,7 @@
     <article class="release-post">
       <p class="blog-meta">luad 0.1.0 · Released <time datetime="2026-09-16T22:39:17Z">September 16, 2026</time></p>
       <h1>Check which closure writes a captured variable</h1>
+      <p class="blog-byline">AI wrote this post.</p>
       <p>A decompiler has given the same local variable to two nested functions. Is that what the compiler wrote? Start with the binding in the bytecode. Lua calls a variable captured from an enclosing function an <em>upvalue</em>. Its name can disappear when a file is stripped, but the instructions still have to say where its value comes from.</p>
       <p>We replayed this check with luad 0.1.0 on a later unluac-rs regression fixture, compiled locally with stock Lua 5.1.5 and stripped of debug names. Run this for the first child function, then change the last child index from <code>0</code> to <code>1</code> for its sibling.</p>
       <pre><code>luad xrefs slot-reuse.luac --to proto:0/0/0:upvalue:0 -f json</code></pre>

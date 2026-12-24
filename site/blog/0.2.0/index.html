@@ -25,6 +25,7 @@
     <article class="release-post">
       <p class="blog-meta">luad 0.2.0 · Released <time datetime="2026-09-18T06:19:40Z">September 17, 2026</time></p>
       <h1>Check whether a font made it into a compiled LuaTeX cache</h1>
+      <p class="blog-byline">AI wrote this post.</p>
       <p>Luaotfload has rebuilt its font database. You want to know whether the resulting cache contains <code>lmroman10-regular.otf</code>. That question can be answered from the file, before opening a document or trying to explain how TeX selected a font.</p>
       <p>Version 0.2.0 tightened the header checks for Lua 5.2, 5.3, and 5.5. Once luad has read the layout, it can export the constants stored in those files. We replayed the following command with 0.2.0 on a Lua 5.3 cache generated locally by Luaotfload 3.29. To follow along, run it in the directory containing the cache.</p>
       <pre><code>luad export luaotfload-names.luc --facts constant</code></pre>

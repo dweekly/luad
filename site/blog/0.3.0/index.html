@@ -25,6 +25,7 @@
     <article class="release-post">
       <p class="blog-meta">luad 0.3.0 · Released <time datetime="2026-09-18T21:47:44Z">September 18, 2026</time></p>
       <h1>Find which stripped Lua module contains an error message</h1>
+      <p class="blog-byline">AI wrote this post.</p>
       <p>You have a directory of compiled libraries and an error that mentions a line and column. Which file is worth opening first? Version 0.3.0 added a file list to <code>query</code>, so you can put the same question to every file and keep a record of which ones luad could read.</p>
       <p>For this retrospective we used the released binary on locally compiled, stripped Lua 5.1.5 copies of json.lua, LuaSocket’s URL module, and argparse. Put their paths in <code>inputs.txt</code>, one per line. The <a href="https://github.com/dweekly/luad/blob/v0.4.2/docs/PRIOR-ART-AND-CORPORA.md#agent-project-trials-2026-11-21">trial notes</a> identify the exact source and compiler for each file. Search for the formatter as it would appear in the program, before Lua fills in the numbers.</p>
       <pre><code>luad query --input-list inputs.txt --where 'string == "%s at line %d col %d"'</code></pre>

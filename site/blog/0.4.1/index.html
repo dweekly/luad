@@ -25,6 +25,7 @@
     <article class="release-post">
       <p class="blog-meta">luad 0.4.1 · Released <time datetime="2026-10-28T18:38:25Z">October 28, 2026</time></p>
       <h1>Trace calls across LuCI modules that load helpers</h1>
+      <p class="blog-byline">AI wrote this post.</p>
       <p>You’ve found <code>luci.http.prepare_content</code> in OpenWrt’s web interface and want to know which other modules call it. Several of the modules run <code>require</code> while loading. The helper they load could change which function an exported name points to. That matters when you want to attach a name to a call in a different file.</p>
       <p>The release walkthrough builds 13 files from LuCI 23.05 with stock Lua 5.1.5. With those builds in <code>luci-build</code>, ask for the callers of prototype <code>0/8</code> in the HTTP module. Run the command again with <code>luci-module-setglobal</code> to compare the strict result.</p>
       <pre><code>luad callers luci-build/libs_luci-lib-base_luasrc_http.luac --proto 0/8 \

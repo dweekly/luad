@@ -25,6 +25,7 @@
     <article class="release-post">
       <p class="blog-meta">luad 0.4.0 · Released <time datetime="2026-10-27T18:17:56Z">October 27, 2026</time></p>
       <h1>Find the callers of a stripped JSON error formatter</h1>
+      <p class="blog-byline">AI wrote this post.</p>
       <p>Once you’ve found the function that formats an error, the more useful question is often which parser paths can produce it. In our stripped Lua 5.1.5 build of json.lua, the formatter lives at <code>proto:0/9</code>. Version 0.4.0 added <code>callers</code> so you can start there and look one call back.</p>
       <pre><code>luad callers json.luac --proto 0/9 -f json</code></pre>
       <p>We replayed the command with the 0.4.0 binary. It listed twelve call sites, matching all twelve calls to the formatter in the pinned source. This was a local build of the public library. If your copy has a different hash, locate the format string and its owning function again before reusing the prototype number.</p>
