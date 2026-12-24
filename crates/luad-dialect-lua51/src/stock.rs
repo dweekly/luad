@@ -3,14 +3,16 @@
 //! This changes how a chunk is stored, not what it says: function order, instruction order,
 //! registers, constant order and debug data are kept. It reconstructs no source.
 
-use luad_core::model::{Chunk, ConstantValue, LuaString, Prototype};
+use luad_core::model::{Chunk, ConstantValue, LocalVar, LuaString, Prototype};
 use luad_core::reader::SafeReader;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::chunk::decode_chunk_lua51_with_profile;
 use crate::header::{is_lua51_profile, Lua51Profile};
 use crate::opcodes::RawInstruction51;
 use crate::roles::{discover_roles_lua51, Lua51PhysicalRole};
+use crate::stock_loader::stock_loader_fault;
 
 /// Why a chunk has no faithful standard copy.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -19,19 +21,29 @@ pub enum StockCopyError {
     UnsupportedDialect(String),
     #[error("numbers are stored as {0}, and the standard layout stores 8-byte floats")]
     UnsupportedNumbers(String),
+    #[error("the standard layout has a size_t of 4 or 8 bytes, not {0}")]
+    UnsupportedSizeT(u8),
     #[error("{0} has no equivalent in the standard layout")]
     Unrepresentable(String),
+    #[error("standard Lua would refuse to load the copy ({0})")]
+    Refused(String),
     #[error("the copy did not match the original: {0}")]
     Mismatch(String),
 }
 
-/// Encode `chunk` with 8-byte floating-point numbers and the given `size_t` width, then read
-/// the result back and require every function, instruction, constant and debug entry to match.
+/// Encode `chunk` with 8-byte floating-point numbers and a `size_t` of 4 or 8 bytes, then read
+/// the result back and require every function, instruction, constant and debug entry to match,
+/// and stock Lua's loader to accept it.
 ///
-/// The caller must have validated `chunk`.
-pub fn write_stock_chunk_lua51(chunk: &Chunk, size_t: u8) -> Result<Vec<u8>, StockCopyError> {
+/// The caller must have validated `chunk`, which is freed before the copy is read back.
+pub fn write_stock_chunk_lua51(chunk: Chunk, size_t: u8) -> Result<Vec<u8>, StockCopyError> {
+    let profile = match size_t {
+        8 => Lua51Profile::Stock,
+        4 => Lua51Profile::Stock32,
+        other => return Err(StockCopyError::UnsupportedSizeT(other)),
+    };
     if !is_lua51_profile(&chunk.dialect) {
-        return Err(StockCopyError::UnsupportedDialect(chunk.dialect.clone()));
+        return Err(StockCopyError::UnsupportedDialect(chunk.dialect));
     }
     if chunk.header.lua_number_size != 8 {
         return Err(StockCopyError::UnsupportedNumbers(format!(
@@ -48,23 +60,58 @@ pub fn write_stock_chunk_lua51(chunk: &Chunk, size_t: u8) -> Result<Vec<u8>, Sto
     }
     let mut out = b"\x1bLua\x51\x00\x01\x04".to_vec();
     out.extend([size_t, 4, 8, 0]);
-    let writer = Writer { size_t };
-    writer.function(&chunk.main_proto, None, &mut out)?;
-
-    let mut reader = SafeReader::new(&out);
-    let profile = if size_t == 8 {
-        Lua51Profile::Stock
-    } else {
-        Lua51Profile::Stock32
+    let source_size_t = usize::from(chunk.header.sizeof_sizet);
+    let writer = Writer {
+        size_t,
+        source_size_t,
     };
+    writer.function(&chunk.main_proto, None, &mut out)?;
+    let mut original = Vec::new();
+    fingerprint(&chunk.main_proto, source_size_t, &mut original);
+    drop(chunk);
+    require_faithful(&out, profile, &original)?;
+    Ok(out)
+}
+
+/// Reads `bytes` back and compares every function with the `original` fingerprints.
+fn require_faithful(
+    bytes: &[u8],
+    profile: Lua51Profile,
+    original: &[[u8; 32]],
+) -> Result<(), StockCopyError> {
+    let mut reader = SafeReader::new(bytes);
     let copy = decode_chunk_lua51_with_profile(&mut reader, profile)
         .map_err(|error| StockCopyError::Mismatch(error.message))?;
-    require_same(&chunk.main_proto, &copy.main_proto)?;
-    Ok(out)
+    if copy.trailing_bytes.is_some() {
+        return Err(StockCopyError::Mismatch("bytes follow the chunk".into()));
+    }
+    let mut found = Vec::new();
+    let size_t = usize::from(copy.header.sizeof_sizet);
+    fingerprint(&copy.main_proto, size_t, &mut found);
+    if found != original {
+        let changed = found.iter().zip(original).position(|(a, b)| a != b);
+        let changed = changed.unwrap_or(found.len().min(original.len()));
+        return Err(StockCopyError::Mismatch(format!(
+            "function number {changed} changed"
+        )));
+    }
+    match stock_loader_fault(&copy.main_proto) {
+        Some(problem) => Err(StockCopyError::Refused(problem)),
+        None => Ok(()),
+    }
+}
+
+/// The name stored for a local variable. The model shows `?` for one that was left out, which
+/// only its stored length tells apart from a variable that is really called `?`.
+fn local_name(local: &LocalVar, size_t: usize) -> Option<&LuaString> {
+    const TWO_POSITIONS: usize = 8;
+    (local.source.byte_length > size_t + TWO_POSITIONS).then_some(&local.name)
 }
 
 struct Writer {
     size_t: u8,
+    /// The width in the file being copied.
+    source_size_t: usize,
 }
 
 impl Writer {
@@ -150,7 +197,7 @@ impl Writer {
         }
         self.count(proto.loc_vars.len(), out)?;
         for local in &proto.loc_vars {
-            self.string(Some(&local.name), out);
+            self.string(local_name(local, self.source_size_t), out);
             self.count(local.startpc, out)?;
             self.count(local.endpc, out)?;
         }
@@ -162,69 +209,146 @@ impl Writer {
     }
 }
 
-fn require_same(old: &Prototype, new: &Prototype) -> Result<(), StockCopyError> {
-    let require = |same: bool, what: &str| {
-        if same {
-            Ok(())
-        } else {
-            Err(StockCopyError::Mismatch(format!("{what} of {}", old.id)))
-        }
-    };
-    let declarations = |p: &Prototype| {
-        (
-            (p.source_name.clone(), p.line_defined, p.last_line_defined),
-            (p.numparams, p.is_vararg, p.maxstacksize, p.upvalues.len()),
-        )
-    };
-    require(declarations(old) == declarations(new), "the declarations")?;
+/// Adds one digest for each function, outermost first, of everything a copy must keep.
+///
+/// Digests stand in for the original so that both decoded files are never in memory together.
+fn fingerprint(proto: &Prototype, size_t: usize, digests: &mut Vec<[u8; 32]>) {
+    let mut digest = Fields(Sha256::new());
+    digest.text(proto.source_name.as_ref());
+    digest.number(proto.line_defined);
+    digest.number(proto.last_line_defined);
+    digest.number(proto.upvalues.len());
+    digest
+        .0
+        .update([proto.numparams, proto.is_vararg, proto.maxstacksize]);
 
-    let roles = discover_roles_lua51(old);
-    require(roles == discover_roles_lua51(new), "instruction roles")?;
-    let words = old.instructions.iter().zip(&new.instructions);
-    let same_words = words.enumerate().all(|(pc, (a, b))| {
-        if matches!(roles.get(pc), Lua51PhysicalRole::SetlistExtra { .. }) {
-            return a.raw_word == b.raw_word;
-        }
-        RawInstruction51::from_word(a).opcode == RawInstruction51::from_word(b).opcode
-            && a.raw_word >> 6 == b.raw_word >> 6
-    });
-    require(
-        same_words && old.instructions.len() == new.instructions.len(),
-        "the instructions",
-    )?;
+    let roles = discover_roles_lua51(proto);
+    digest.number(proto.instructions.len());
+    for (pc, word) in proto.instructions.iter().enumerate() {
+        let is_number = matches!(roles.get(pc), Lua51PhysicalRole::SetlistExtra { .. });
+        let opcode = RawInstruction51::from_word(word).opcode;
+        let meaning = match opcode {
+            Some(opcode) if !is_number => word.raw_word & !0x3f | opcode as u32,
+            _ => word.raw_word,
+        };
+        digest
+            .0
+            .update([u8::from(is_number), u8::from(opcode.is_some())]);
+        digest.0.update(meaning.to_le_bytes());
+    }
 
-    let same_constant = |a: &ConstantValue, b: &ConstantValue| match (a, b) {
-        (ConstantValue::Integer { val: a, .. }, ConstantValue::Float { val: b, .. }) => {
-            (*a as f64).to_bits() == b.to_bits()
+    digest.number(proto.constants.len());
+    for constant in &proto.constants {
+        match &constant.value {
+            ConstantValue::Nil => digest.0.update([0]),
+            ConstantValue::Boolean(value) => digest.0.update([1, u8::from(*value)]),
+            ConstantValue::Integer { val, .. } => digest.float(*val as f64),
+            ConstantValue::Float { val, .. } => digest.float(*val),
+            ConstantValue::ShortString(value) | ConstantValue::LongString(value) => {
+                digest.0.update([4]);
+                digest.text(Some(value));
+            }
         }
-        (ConstantValue::Float { val: a, .. }, ConstantValue::Float { val: b, .. }) => {
-            a.to_bits() == b.to_bits()
-        }
-        _ => a == b,
-    };
-    let mut constants = old.constants.iter().zip(&new.constants);
-    require(
-        old.constants.len() == new.constants.len()
-            && constants.all(|(a, b)| same_constant(&a.value, &b.value)),
-        "the constants",
-    )?;
+    }
 
-    let lines = |p: &Prototype| -> Vec<usize> { p.abs_line_info.iter().map(|l| l.line).collect() };
-    let locals = |p: &Prototype| -> Vec<(LuaString, usize, usize)> {
-        let locals = p.loc_vars.iter();
-        locals
-            .map(|l| (l.name.clone(), l.startpc, l.endpc))
-            .collect()
-    };
-    require(
-        lines(old) == lines(new)
-            && locals(old) == locals(new)
-            && old.upvalue_names == new.upvalue_names,
-        "the debug data",
-    )?;
-    require(old.protos.len() == new.protos.len(), "the nested functions")?;
-    old.protos
-        .iter()
-        .zip(&new.protos)
-        .try_for_each(|(a, b)| require_same(a, b))
+    digest.number(proto.abs_line_info.len());
+    for entry in &proto.abs_line_info {
+        digest.number(entry.line);
+    }
+    digest.number(proto.loc_vars.len());
+    for local in &proto.loc_vars {
+        digest.text(local_name(local, size_t));
+        digest.number(local.startpc);
+        digest.number(local.endpc);
+    }
+    digest.number(proto.upvalue_names.len());
+    for name in &proto.upvalue_names {
+        digest.text(name.as_ref());
+    }
+    digest.number(proto.protos.len());
+    digests.push(digest.0.finalize().into());
+    for child in &proto.protos {
+        fingerprint(child, size_t, digests);
+    }
+}
+
+/// A digest of fields that cannot run into each other.
+struct Fields(Sha256);
+
+impl Fields {
+    fn number(&mut self, value: usize) {
+        self.0.update((value as u64).to_le_bytes());
+    }
+
+    fn float(&mut self, value: f64) {
+        self.0.update([3]);
+        self.0.update(value.to_bits().to_le_bytes());
+    }
+
+    fn text(&mut self, value: Option<&LuaString>) {
+        self.0.update([u8::from(value.is_some())]);
+        if let Some(value) = value {
+            self.number(value.raw_bytes.len());
+            self.0.update(&value.raw_bytes);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OPENWRT_FILE: &[u8] = include_bytes!(
+        "../../../tests/fixtures/authority/lua51-openwrt-lnum32/authority_lnum32.luac"
+    );
+
+    fn decode(bytes: &[u8], profile: Lua51Profile) -> Chunk {
+        decode_chunk_lua51_with_profile(&mut SafeReader::new(bytes), profile).unwrap()
+    }
+
+    fn fingerprints(chunk: &Chunk) -> Vec<[u8; 32]> {
+        let mut digests = Vec::new();
+        let size_t = usize::from(chunk.header.sizeof_sizet);
+        fingerprint(&chunk.main_proto, size_t, &mut digests);
+        digests
+    }
+
+    /// Without the readback check this would fail for nearly every byte.
+    #[test]
+    fn a_copy_with_any_byte_changed_is_rejected() {
+        for (size_t, profile) in [(8, Lua51Profile::Stock), (4, Lua51Profile::Stock32)] {
+            let original = decode(OPENWRT_FILE, Lua51Profile::Lnum32);
+            let expected = fingerprints(&original);
+            let copy = write_stock_chunk_lua51(original, size_t).unwrap();
+            require_faithful(&copy, profile, &expected).unwrap();
+
+            let mut terminators = 0;
+            for at in 0..copy.len() {
+                let mut damaged = copy.clone();
+                damaged[at] ^= 1;
+                if require_faithful(&damaged, profile, &expected).is_ok() {
+                    // Lua drops the byte that ends a string without looking at it.
+                    assert_eq!(copy[at], 0, "byte {at}");
+                    terminators += 1;
+                }
+                assert!(require_faithful(&copy[..at], profile, &expected).is_err());
+            }
+            assert!(terminators * 10 < copy.len());
+
+            let mut longer = copy.clone();
+            longer.push(0);
+            assert!(require_faithful(&longer, profile, &expected).is_err());
+        }
+    }
+
+    #[test]
+    fn a_size_t_that_lua_does_not_use_is_an_error() {
+        for size_t in [0, 1, 5, 16, 255] {
+            let chunk = decode(OPENWRT_FILE, Lua51Profile::Lnum32);
+            assert_eq!(
+                write_stock_chunk_lua51(chunk, size_t),
+                Err(StockCopyError::UnsupportedSizeT(size_t))
+            );
+        }
+    }
 }

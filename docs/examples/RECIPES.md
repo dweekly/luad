@@ -645,7 +645,8 @@ its folders:
 
 ```bash
 cd rootfs
-find . -type f \( -name '*.lua' -o -name '*.luac' \) | while IFS= read -r file; do
+find . -type f \( -name '*.lua' -o -name '*.luac' \) -print0 |
+while IFS= read -r -d '' file; do
   mkdir -p "../standard/$(dirname "$file")"
   luad convert "$file" -o "../standard/$file" || echo "not converted: $file" >&2
 done

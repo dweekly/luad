@@ -2,8 +2,17 @@
 
 use std::process::{Command, Output};
 
-use luad_dialect_lua51::TPLINK_STANDARD_OPCODES;
+use luad_core::diagnostic::Verdict;
+use luad_core::reader::SafeReader;
+use luad_core::Dialect;
+use luad_dialect_lua51::{
+    validate_chunk_lua51, write_stock_chunk_lua51, Lua51Dialect, Opcode51, StockCopyError,
+};
 use luad_oracle::{compile_source_lua51, luad_binary_path, require_luac51};
+
+#[path = "common/tplink_order.rs"]
+mod tplink_order;
+use tplink_order::PUBLISHED_ORDER;
 
 const SOURCES: [&str; 3] = [
     include_str!("../../../tests/corpus/luci-23.05/libs/luci-lib-base/luasrc/util.lua"),
@@ -22,10 +31,27 @@ struct Vendor<'a> {
     at: usize,
     out: Vec<u8>,
     renumber: bool,
+    /// Leave every number a float, as a stock 32-bit compiler would.
+    keep_numbers: bool,
     batch_words: usize,
+    /// Offsets of each function's line numbers and code, and its instruction count.
+    functions: Vec<(usize, usize, usize)>,
 }
 
-impl Vendor<'_> {
+impl<'a> Vendor<'a> {
+    fn new(input: &'a [u8], renumber: bool) -> Self {
+        assert_eq!(input[..12], *b"\x1bLua\x51\x00\x01\x04\x08\x04\x08\x00");
+        Self {
+            input,
+            at: 12,
+            out: b"\x1bLua\x51\x00\x01\x04\x04\x04\x08\x04".to_vec(),
+            renumber,
+            keep_numbers: false,
+            batch_words: 0,
+            functions: Vec::new(),
+        }
+    }
+
     fn take(&mut self, count: usize) -> &[u8] {
         self.at += count;
         &self.input[self.at - count..self.at]
@@ -47,17 +73,17 @@ impl Vendor<'_> {
         self.copy(size as usize);
     }
 
-    fn code(&mut self) {
+    fn code(&mut self, declarations: usize) {
         let mut is_batch_word = false;
-        for _ in 0..self.count() {
+        let length = self.count();
+        self.functions.push((declarations, self.at, length));
+        for _ in 0..length {
             let word = u32::from_le_bytes(self.take(4).try_into().unwrap());
             let opcode = (word & 0x3f) as u8;
             let stored = if self.renumber && !is_batch_word {
-                let map = TPLINK_STANDARD_OPCODES.iter();
-                let number = map
-                    .clone()
-                    .position(|&standard| standard == opcode)
-                    .unwrap();
+                let name = Opcode51::from_u8(opcode).unwrap().name();
+                let mut order = PUBLISHED_ORDER.iter();
+                let number = order.position(|&published| published == name).unwrap();
                 word & !0x3f | number as u32
             } else {
                 word
@@ -70,14 +96,17 @@ impl Vendor<'_> {
 
     fn function(&mut self) {
         self.string();
+        let declarations = self.at;
         self.copy(12);
-        self.code();
+        self.code(declarations);
         for _ in 0..self.count() {
             let tag = self.take(1)[0];
             match tag {
                 3 => {
                     let value = f64::from_le_bytes(self.take(8).try_into().unwrap());
-                    if value == f64::from(value as i32) && value.to_bits() != (-0.0f64).to_bits() {
+                    let whole = value == f64::from(value as i32);
+                    let negative_zero = value.to_bits() == (-0.0f64).to_bits();
+                    if whole && !negative_zero && !self.keep_numbers {
                         self.out.push(9);
                         self.out.extend((value as i32).to_le_bytes());
                     } else {
@@ -112,14 +141,7 @@ impl Vendor<'_> {
 }
 
 fn vendor_build(stock: &[u8], renumber: bool) -> (Vec<u8>, usize) {
-    assert_eq!(stock[..12], *b"\x1bLua\x51\x00\x01\x04\x08\x04\x08\x00");
-    let mut vendor = Vendor {
-        input: stock,
-        at: 12,
-        out: b"\x1bLua\x51\x00\x01\x04\x04\x04\x08\x04".to_vec(),
-        renumber,
-        batch_words: 0,
-    };
+    let mut vendor = Vendor::new(stock, renumber);
     vendor.function();
     assert_eq!(vendor.at, stock.len());
     (vendor.out, vendor.batch_words)
@@ -181,6 +203,120 @@ fn a_real_openwrt_build_becomes_listable_by_stock_luac() {
     assert!(!accepts(&input));
     assert!(convert(&input, &output, &[]).status.success());
     assert!(accepts(&output));
+}
+
+/// A chunk with a 4-byte `size_t`, written by moving a 64-bit one's string sizes.
+#[test]
+fn a_copy_can_use_32_bit_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    for (index, source) in SOURCES.iter().enumerate() {
+        let source = source.replace("LIST", &"1,".repeat(26_000));
+        let stock = compile_source_lua51(&source, false).unwrap();
+        let mut expected = Vendor {
+            keep_numbers: true,
+            ..Vendor::new(&stock, false)
+        };
+        expected.function();
+        expected.out[11] = 0;
+        let input = dir.path().join(format!("{index}.luac"));
+        let output = dir.path().join(format!("{index}.stock32.luac"));
+        std::fs::write(&input, vendor_build(&stock, true).0).unwrap();
+        let result = convert(&input, &output, &["--size-t", "4"]);
+        assert!(result.status.success(), "{result:?}");
+        assert!(std::fs::read(&output).unwrap() == expected.out);
+    }
+}
+
+/// luad accepts some files that Lua's loader refuses. None of them may come out as a copy,
+/// and no file may be turned away on the loader's account when the loader takes it.
+#[test]
+fn a_copy_is_refused_exactly_when_stock_lua_would_not_load_it() {
+    const SOURCE: &str = "local a, b = ...
+        local t = {1, 2, a, b, ...}
+        for i = 1, 3 do t[i] = a and b or i .. 'x' .. b end
+        for k, v in pairs(t) do print(k, v) end
+        while b < 3 do b = b + 1; t[b] = function(x, ...) a = x; return x:y(...) end end
+        return function(...) local p, q, r = ...; return (...), -r, a, {...} end, a == b, f(t)";
+    let stock = compile_source_lua51(SOURCE, true).unwrap();
+    let functions = {
+        let mut walk = Vendor::new(&stock, false);
+        walk.function();
+        walk.functions
+    };
+    let file = tempfile::NamedTempFile::new().unwrap();
+    // xorshift64: the same changes on every run.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut pick = |choices: &[u32]| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        choices[state as usize % choices.len()]
+    };
+    let operands = [0, 1, 2, 3, 4, 8, 255, 256, 257, 262, 300];
+    let (mut accepted, mut refused) = (0, 0);
+    for case in 0..1_500 {
+        let mut bytes = stock.clone();
+        let numbers: Vec<u32> = (0..functions.len() as u32).collect();
+        let (declarations, code, length) = functions[pick(&numbers) as usize];
+        if pick(&[0, 0, 0, 0, 1]) == 1 {
+            let field = [3, 7, 8, 9, 10, 11][pick(&[0, 1, 2, 3, 4, 5]) as usize];
+            let value = pick(&[0, 1, 2, 3, 4, 5, 6, 7, 128, 249, 250, 251, 255]);
+            bytes[declarations + field] = value as u8;
+        } else {
+            let pcs: Vec<u32> = (0..length as u32).collect();
+            let at = code + 4 * pick(&pcs) as usize;
+            let word = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            let opcodes: Vec<u32> = (0..38).collect();
+            let word = match pick(&[0, 1, 2, 3]) {
+                0 => word & !0x3f | pick(&opcodes),
+                1 => word & !(0xff << 6) | pick(&[0, 1, 2, 3, 5, 8, 12, 250]) << 6,
+                2 => word & !(0x1ff << 14) | pick(&operands) << 14,
+                _ => word & !(0x1ff << 23) | pick(&operands) << 23,
+            };
+            bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let decoded = Lua51Dialect::default().decode_chunk(&mut SafeReader::new(&bytes));
+        let Ok(chunk) = decoded else { continue };
+        if validate_chunk_lua51(&chunk).0 != Verdict::ValidForParser {
+            continue;
+        }
+        let copy = write_stock_chunk_lua51(chunk, 8);
+        std::fs::write(file.path(), &bytes).unwrap();
+        let loads = Command::new(require_luac51())
+            .arg("-p")
+            .arg(file.path())
+            .output();
+        if loads.unwrap().status.success() {
+            assert!(copy.as_deref() == Ok(&bytes), "case {case}");
+            accepted += 1;
+        } else {
+            assert!(
+                matches!(copy, Err(StockCopyError::Refused(_))),
+                "case {case}"
+            );
+            refused += 1;
+        }
+    }
+    assert!(accepted > 100 && refused > 100, "{accepted} {refused}");
+}
+
+/// Lua keeps "no name" and a variable called `?` apart, so a copy has to as well.
+#[test]
+fn a_missing_variable_name_stays_missing() {
+    let stock = compile_source_lua51("local name = 1", false).unwrap();
+    let at = stock.windows(5).position(|w| w == b"name\0").unwrap();
+    let named = [
+        &stock[..at - 8],
+        &[2, 0, 0, 0, 0, 0, 0, 0],
+        b"?\0",
+        &stock[at + 5..],
+    ]
+    .concat();
+    let missing = [&stock[..at - 8], &[0; 8][..], &stock[at + 5..]].concat();
+    for bytes in [named, missing] {
+        let chunk = Lua51Dialect::default().decode_chunk(&mut SafeReader::new(&bytes));
+        assert!(write_stock_chunk_lua51(chunk.unwrap(), 8).unwrap() == bytes);
+    }
 }
 
 #[test]

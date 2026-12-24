@@ -20,7 +20,7 @@ sits in the original bytes. It's a Rust command-line tool and library, written w
 embedded firmware.
 
 It doesn't decompile. If you want source code back from a router's Lua and your decompiler
-refuses the file, `luad convert` writes a copy it can read.
+refuses the file, `luad convert` can usually write a standard copy for it to read.
 
 ## Status: 0.5.0, experimental
 

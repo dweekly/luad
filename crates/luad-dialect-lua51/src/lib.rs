@@ -10,6 +10,7 @@ pub mod lifter;
 pub mod opcodes;
 pub mod roles;
 pub mod stock;
+mod stock_loader;
 pub mod validator;
 
 use luad_core::diagnostic::Diagnostic;

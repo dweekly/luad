@@ -2513,7 +2513,9 @@ fn handle_convert(args: &ConvertArgs, writer: &mut impl io::Write) -> io::Result
     if let Err(diagnostics) = validate_for_analysis(&chunk) {
         return Ok(handle_analysis_validation_failure("chunk", &diagnostics));
     }
-    let copy = match luad_dialect_lua51::write_stock_chunk_lua51(&chunk, args.size_t) {
+    let dialect = chunk.dialect.clone();
+    let has_trailing_bytes = chunk.trailing_bytes.is_some();
+    let copy = match luad_dialect_lua51::write_stock_chunk_lua51(chunk, args.size_t) {
         Ok(copy) => copy,
         Err(error) => {
             eprintln!("{}: {error}", "error".red());
@@ -2541,9 +2543,9 @@ fn handle_convert(args: &ConvertArgs, writer: &mut impl io::Write) -> io::Result
     writeln!(
         writer,
         "Wrote {} ({} to lua5.1, {}-byte size_t). Instructions, constants and debug data match the original.",
-        args.output, chunk.dialect, args.size_t
+        args.output, dialect, args.size_t
     )?;
-    if chunk.trailing_bytes.is_some() {
+    if has_trailing_bytes {
         writeln!(writer, "Left out the bytes after the end of the chunk.")?;
     }
     Ok(ExitCode::Success)
