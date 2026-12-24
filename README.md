@@ -179,6 +179,9 @@ $ luad calls example.luac --to os.execute
 example.luac proto:0/0:pc:3 os.execute(param[0])
 ```
 
+[This recipe](docs/examples/RECIPES.md#14-check-a-decompilers-source-against-the-original)
+compares every call in the original with the decompiled source.
+
 `convert` only works on Lua 5.1, and only on formats luad reads itself. The
 [comparison](docs/PRIOR-ART-AND-CORPORA.md#decompiling-openwrt-lua-2026-12-24) has the details.
 

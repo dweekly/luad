@@ -674,3 +674,34 @@ alone does not prove correct decompilation; validate recovered source against th
 fixture's source and behavior before making that claim. No external decompiler
 compatibility result is asserted by this walkthrough. luad's disassembly remains available
 independently.
+
+## 14. Check a decompiler's source against the original
+
+Decompilers can drop or change code without saying so. To check one, compile its source and
+compare the calls in both files. This works on Lua 5.1, in `bash`:
+
+```bash
+calls() { luad calls "$1" | sed -n 's/^.* proto:[0-9/]*:pc:[0-9]* //p' | sort; }
+luac5.1 -s -o rebuilt.luac recovered.lua
+diff <(calls original.luac) <(calls rebuilt.luac)
+```
+
+`original.luac` can be the router's own file or the copy from `luad convert`. A line that starts
+with `<` is a call the decompiled source no longer makes in the same way. These come from two
+small stripped files, decompiled with unluac-rs 2.0.0 and unluac 1.3.0 on 2026-12-24:
+
+```text
+< os.execute(param[0])
+
+< print("q: " .. <"" | os.getenv("Q")>)
+---
+> print("q: " .. "")
+```
+
+The first decompiler left out an unused function. The second lost a value read from the
+environment. `<a | b>` means the argument can be either.
+
+Some differences are harmless. `luad` names a function by its position, so a dropped function
+changes the names of the ones after it, and `a.b(a)` is another way to write `a:b()`. On 13 LuCI
+files decompiled with unluac-rs, 15 of 1,017 calls showed up as different. The check covers calls
+and their arguments. It doesn't cover other code, or the order in which calls run.
