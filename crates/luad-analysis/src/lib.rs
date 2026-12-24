@@ -69,7 +69,7 @@ pub fn validate_for_analysis(
         "lua5.4" => luad_dialect_lua54::validate_chunk_lua54(chunk),
         "lua5.3" => luad_dialect_lua53::validate_chunk_lua53(chunk),
         "lua5.2" => luad_dialect_lua52::validate_chunk_lua52(chunk),
-        "lua5.1" | "lua5.1-lnum32" | "lua5.1-stock32" => {
+        profile if luad_dialect_lua51::is_lua51_profile(profile) => {
             luad_dialect_lua51::validate_chunk_lua51(chunk)
         }
         _ => (chunk.verdict, chunk.diagnostics.clone()),
@@ -86,8 +86,8 @@ pub fn validate_for_analysis(
     }
 
     // Explicit analysis qualification: only recognized Lua 5.1 profiles and Lua 5.4 are qualified for semantic analysis.
-    const QUALIFIED_DIALECTS: &[&str] = &["lua5.1", "lua5.1-lnum32", "lua5.1-stock32", "lua5.4"];
-    let is_qualified = QUALIFIED_DIALECTS.contains(&chunk.dialect.as_str());
+    let is_qualified =
+        luad_dialect_lua51::is_lua51_profile(&chunk.dialect) || chunk.dialect == "lua5.4";
     if !is_qualified {
         diagnostics.push(
             luad_core::diagnostic::Diagnostic::error(
@@ -118,7 +118,7 @@ pub fn lift_proto_for_dialect(
         "lua5.4" => luad_dialect_lua54::lift_proto_lua54(proto),
         "lua5.3" => luad_dialect_lua53::lift_proto_lua53(proto),
         "lua5.2" => luad_dialect_lua52::lift_proto_lua52(proto),
-        "lua5.1" | "lua5.1-lnum32" | "lua5.1-stock32" => {
+        profile if luad_dialect_lua51::is_lua51_profile(profile) => {
             luad_dialect_lua51::lift_proto_lua51(proto)
         }
         _ => Vec::new(),

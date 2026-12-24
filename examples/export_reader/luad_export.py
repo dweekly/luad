@@ -65,11 +65,12 @@ FAMILIES = frozenset(
     }
 )
 PROFILES = {
-    p: p if p not in {"lua5.1-stock32", "lua5.1-lnum32"} else "lua5.1"
+    p: p if not p.startswith("lua5.1-") else "lua5.1"
     for p in [
         "lua5.1",
         "lua5.1-stock32",
         "lua5.1-lnum32",
+        "lua5.1-lnum32-tplink",
         "lua5.2",
         "lua5.3",
         "lua5.4",
@@ -355,7 +356,7 @@ def _interpretation(value):
     )
     require(value["parse_mode"] in {"strict", "permissive"}, "unknown parse mode")
     require(
-        value["selection_mode"] in {"detected", "explicit"}, "unknown selection mode"
+        value["selection_mode"] in {"detected", "inferred", "explicit"}, "unknown selection mode"
     )
     require(
         isinstance(value.get("validated_layout"), str) and value["validated_layout"],
@@ -748,7 +749,7 @@ def verify_bundle(directory: Path, limits=DEFAULT_LIMITS, retain=frozenset()):
 
 
 CALLER_FAMILIES = frozenset({"prototype", "callee", "origin", "call_relation"})
-LUA51_PROFILES = frozenset({"lua5.1", "lua5.1-lnum32", "lua5.1-stock32"})
+LUA51_PROFILES = frozenset(p for p, base in PROFILES.items() if base == "lua5.1")
 LIMIT_REASONS = frozenset({"path-limit", "analysis-limit"})
 LABEL_ONLY_RELATIONS = frozenset({"symbolic-path-only", "lookup-label-only"})
 CALLER_RECORDS = frozenset(

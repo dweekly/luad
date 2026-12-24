@@ -190,10 +190,6 @@ enum ModuleDeclaration {
     Limited,
 }
 
-fn is_lua51(dialect: &str) -> bool {
-    matches!(dialect, "lua5.1" | "lua5.1-lnum32" | "lua5.1-stock32")
-}
-
 fn string_bytes(value: &ConstantValue) -> Option<&[u8]> {
     match value {
         ConstantValue::ShortString(s) | ConstantValue::LongString(s) => Some(&s.raw_bytes),
@@ -220,7 +216,7 @@ fn has_module_lookup(chunk: &Chunk) -> bool {
     while let Some(proto) = pending.pop() {
         let roles = luad_dialect_lua51::roles::discover_roles_lua51(proto);
         for (pc, word) in proto.instructions.iter().enumerate() {
-            let raw = RawInstruction51::decode(word.raw_word);
+            let raw = RawInstruction51::from_word(word);
             if roles.is_executable(pc)
                 && raw.opcode == Some(Opcode51::GetGlobal)
                 && proto
@@ -242,7 +238,7 @@ fn has_module_lookup(chunk: &Chunk) -> bool {
 /// closure values and aliases remain the shared store authority's responsibility.
 fn detect_module_declaration(chunk: &Chunk) -> Option<ModuleDeclaration> {
     use luad_dialect_lua51::{Opcode51 as Op, RawInstruction51};
-    if !is_lua51(&chunk.dialect) {
+    if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
         return None;
     }
     let refused = || ModuleDeclaration::Dynamic {
@@ -281,7 +277,7 @@ fn detect_module_declaration(chunk: &Chunk) -> Option<ModuleDeclaration> {
         if returned {
             return Some(refused());
         }
-        let raw = RawInstruction51::decode(word.raw_word);
+        let raw = RawInstruction51::from_word(word);
         let key = match raw.opcode {
             Some(Op::LoadK | Op::GetGlobal | Op::SetGlobal) => Some(raw.bx as usize),
             Some(Op::GetTable) if raw.c >= 256 => Some((raw.c - 256) as usize),
@@ -481,7 +477,7 @@ pub fn index_chunk_module_exports_bounded(
         return;
     }
 
-    if !is_lua51(&chunk.dialect) {
+    if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
         return;
     }
 
@@ -781,7 +777,7 @@ pub fn resolve_chunk_links_bounded(
         return ChunkLinkResult::default();
     }
 
-    if !is_lua51(&chunk.dialect) {
+    if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
         return ChunkLinkResult {
             facts: vec![CrossChunkLinkFact {
                 call_id: StableId::Chunk,

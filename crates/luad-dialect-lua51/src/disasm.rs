@@ -63,7 +63,7 @@ pub fn disassemble_proto_lua51_v1(proto: &Prototype) -> DisassembledPrototype {
 
     let mut binding_descriptors: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
     for (pc, inst) in proto.instructions.iter().enumerate() {
-        let raw = RawInstruction51::decode(inst.raw_word);
+        let raw = RawInstruction51::from_word(inst);
         if raw.opcode == Some(Opcode51::Closure) {
             let child_bx = raw.bx as usize;
             let nups = proto
@@ -122,7 +122,10 @@ pub fn disassemble_instruction_lua51(
     raw_word: u32,
     role: Lua51PhysicalRole,
 ) -> DisassembledInstruction {
-    let raw = RawInstruction51::decode(raw_word);
+    let raw = match proto.instructions.get(pc) {
+        Some(word) if word.raw_word == raw_word => RawInstruction51::from_word(word),
+        _ => RawInstruction51::decode(raw_word),
+    };
     let raw_hex = format!("0x{:08x}", raw_word);
     let inst_id = match &proto.id {
         StableId::Proto(path) => StableId::Instruction {

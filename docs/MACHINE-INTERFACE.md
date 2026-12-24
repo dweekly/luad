@@ -177,6 +177,29 @@ Validation can't detect every such change. Swapping two opcodes that take the sa
 operands, such as ADD and SUB, leaves a valid chunk, so exit 0 doesn't prove that the
 opcode numbering is standard.
 
+One such numbering has a profile, `lua5.1-lnum32-tplink`, for
+[TP-Link Archer files](TPLINK-ARCHER-PROFILE.md). Its files have the same header as
+`lua5.1-lnum32`, so `luad` uses validation to choose:
+
+- A file that is valid as `lua5.1-lnum32` is read that way.
+- A file that is invalid as `lua5.1-lnum32` but valid as `lua5.1-lnum32-tplink` is read as
+  the latter and exits 0. `interpretation.selection_mode` is `inferred`,
+  `detection_evidence` says what was ruled out, and stderr has a note.
+- A file that fits neither fails as `lua5.1-lnum32`.
+- `--dialect` always wins. A file that is invalid under an explicit `lua5.1-lnum32` but fits
+  the other profile fails, with the warning `L51-PROFILE-001` naming it.
+
+`luad` only tries profiles it already knows and never works out an unknown numbering. A file
+with an unknown numbering can fit a known profile by chance, most likely when it uses few
+different opcodes. If exit 0 must not depend on inference, check `selection_mode` or pass
+`--dialect`. `export` chooses for each file separately. It warns on stderr
+when some files with an LNUM32 header fit no known profile and others do, because files from
+the same firmware that do fit may then be misread.
+
+Under `lua5.1-lnum32-tplink`, `raw_word`, `raw_hex` and `opcode_num` keep the stored values,
+instruction words in chunk JSON add `standard_opcode`, and
+`interpretation.profile_version_or_hash` identifies the mapping.
+
 Operational diagnostics use stderr. A mixed `export` follows its separately documented
 aggregate rule and emits a terminal record for every requested input.
 
@@ -371,7 +394,8 @@ Expose analysis results with schemas and bounded query pagination. The query gra
 is intentionally narrow and rejects malformed expressions, unsupported operators,
 trailing tokens, nonexistent targets, and invalid cursors with a usage error.
 
-`diff OLD NEW` is an experimental, positional decoded-content comparison. A successful
+`diff OLD NEW` is an experimental, positional decoded-content comparison. `--dialect`
+applies to both files. A successful
 command exits 0 whether equal or changed; JSON `data.is_identical` is the result.
 Equality means no differences in the following compared fields under the selected
 options, never runtime or behavioral equivalence:

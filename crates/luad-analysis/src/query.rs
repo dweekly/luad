@@ -503,8 +503,7 @@ fn validate_expr(expr: &QueryExpr, chunk: &Chunk) -> Result<(), QueryError> {
         }
         QueryExpr::MnemonicDirect(_) => Ok(()),
         QueryExpr::Comparison { field, op, value } => {
-            const LUA51_PROFILES: &[&str] = &["lua5.1", "lua5.1-lnum32", "lua5.1-stock32"];
-            if !LUA51_PROFILES.contains(&chunk.dialect.as_str())
+            if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect)
                 && matches!(
                     field,
                     QueryField::CalleeStatus
@@ -715,16 +714,10 @@ fn validate_expr(expr: &QueryExpr, chunk: &Chunk) -> Result<(), QueryError> {
                     }
                 }
                 QueryField::InterpretationProfile => {
-                    const VALID: &[&str] = &[
-                        "lua5.1",
-                        "lua5.1-lnum32",
-                        "lua5.1-stock32",
-                        "lua5.2",
-                        "lua5.3",
-                        "lua5.4",
-                        "lua5.5",
-                    ];
-                    if !VALID.contains(&value.as_str()) {
+                    const OTHER: &[&str] = &["lua5.2", "lua5.3", "lua5.4", "lua5.5"];
+                    if !luad_dialect_lua51::is_lua51_profile(value.as_str())
+                        && !OTHER.contains(&value.as_str())
+                    {
                         return Err(QueryError::InvalidOperand(
                             field.name().to_string(),
                             value.as_str().to_string(),
@@ -957,8 +950,7 @@ pub fn execute_query_with_total(
         _ => None,
     };
 
-    const LUA51_PROFILES: &[&str] = &["lua5.1", "lua5.1-lnum32", "lua5.1-stock32"];
-    let is_lua51 = LUA51_PROFILES.contains(&chunk.dialect.as_str());
+    let is_lua51 = luad_dialect_lua51::is_lua51_profile(&chunk.dialect);
     let callee_analysis = (is_lua51
         && expr_uses(parsed_ast.as_ref(), |field| {
             matches!(

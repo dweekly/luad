@@ -118,6 +118,10 @@ pub struct InstructionWord {
     pub pc: usize,
     /// Raw 32-bit instruction integer.
     pub raw_word: u32,
+    /// Standard opcode number for the encoded one. Present only under a profile that
+    /// renumbers opcodes; `raw_word` always keeps the bytes as stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standard_opcode: Option<u8>,
     /// Hex representation.
     pub raw_hex: String,
     /// Source byte location.

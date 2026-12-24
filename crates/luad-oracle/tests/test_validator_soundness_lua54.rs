@@ -58,6 +58,7 @@ fn test_all_83_opcodes_parse_and_validate_without_false_positives() {
             id: StableId::instruction(ProtoPath::root(), op_num as usize),
             pc: op_num as usize,
             raw_word,
+            standard_opcode: None,
             raw_hex: hex::encode(raw_word.to_le_bytes()),
             source: SourceLocation::new(0, &raw_word.to_le_bytes()),
         });
@@ -89,6 +90,7 @@ fn test_jmp_with_high_a_slot_bits_does_not_fail_stack_size_check() {
             id: StableId::instruction(ProtoPath::root(), 0),
             pc: 0,
             raw_word: raw_jmp,
+            standard_opcode: None,
             raw_hex: hex::encode(raw_jmp.to_le_bytes()),
             source: SourceLocation::new(0, &raw_jmp.to_le_bytes()),
         },
@@ -96,6 +98,7 @@ fn test_jmp_with_high_a_slot_bits_does_not_fail_stack_size_check() {
             id: StableId::instruction(ProtoPath::root(), 1),
             pc: 1,
             raw_word: Opcode54::Return0 as u32,
+            standard_opcode: None,
             raw_hex: hex::encode((Opcode54::Return0 as u32).to_le_bytes()),
             source: SourceLocation::new(4, &(Opcode54::Return0 as u32).to_le_bytes()),
         },
@@ -125,6 +128,7 @@ fn test_register_a_out_of_bounds_on_instruction_using_a_triggers_warning() {
         id: StableId::instruction(ProtoPath::root(), 0),
         pc: 0,
         raw_word: raw_move,
+        standard_opcode: None,
         raw_hex: hex::encode(raw_move.to_le_bytes()),
         source: SourceLocation::new(0, &raw_move.to_le_bytes()),
     }];
@@ -145,6 +149,7 @@ fn test_corrupted_forward_jump_target_fails() {
         id: StableId::instruction(ProtoPath::root(), 0),
         pc: 0,
         raw_word: raw_jmp,
+        standard_opcode: None,
         raw_hex: hex::encode(raw_jmp.to_le_bytes()),
         source: SourceLocation::new(0, &raw_jmp.to_le_bytes()),
     }];
@@ -163,6 +168,7 @@ fn test_corrupted_negative_jump_before_instruction_zero_fails() {
         id: StableId::instruction(ProtoPath::root(), 0),
         pc: 0,
         raw_word: raw_jmp,
+        standard_opcode: None,
         raw_hex: hex::encode(raw_jmp.to_le_bytes()),
         source: SourceLocation::new(0, &raw_jmp.to_le_bytes()),
     }];
@@ -183,6 +189,7 @@ fn test_constant_index_out_of_bounds_fails() {
         id: StableId::instruction(ProtoPath::root(), 0),
         pc: 0,
         raw_word: raw_loadk,
+        standard_opcode: None,
         raw_hex: hex::encode(raw_loadk.to_le_bytes()),
         source: SourceLocation::new(0, &raw_loadk.to_le_bytes()),
     }];
@@ -203,6 +210,7 @@ fn test_upvalue_index_out_of_bounds_fails() {
         id: StableId::instruction(ProtoPath::root(), 0),
         pc: 0,
         raw_word: raw_getupval,
+        standard_opcode: None,
         raw_hex: hex::encode(raw_getupval.to_le_bytes()),
         source: SourceLocation::new(0, &raw_getupval.to_le_bytes()),
     }];
@@ -259,6 +267,7 @@ fn test_diagnostic_exhaustion_must_never_authorize_invalid_bytecode() {
             id: StableId::instruction(ProtoPath::root(), pc),
             pc,
             raw_word: raw_warn,
+            standard_opcode: None,
             raw_hex: hex::encode(raw_warn.to_le_bytes()),
             source: SourceLocation::new(0, &raw_warn.to_le_bytes()),
         });
@@ -270,6 +279,7 @@ fn test_diagnostic_exhaustion_must_never_authorize_invalid_bytecode() {
         id: StableId::instruction(ProtoPath::root(), 10_000),
         pc: 10_000,
         raw_word: bad_raw,
+        standard_opcode: None,
         raw_hex: hex::encode(bad_raw.to_le_bytes()),
         source: SourceLocation::new(0, &bad_raw.to_le_bytes()),
     });
@@ -341,6 +351,7 @@ fn test_diagnostic_truncation_preserves_error_and_rejects() {
             id: StableId::instruction(ProtoPath::root(), pc),
             pc,
             raw_word: raw_warn,
+            standard_opcode: None,
             raw_hex: hex::encode(raw_warn.to_le_bytes()),
             source: SourceLocation::new(0, &raw_warn.to_le_bytes()),
         });
@@ -352,6 +363,7 @@ fn test_diagnostic_truncation_preserves_error_and_rejects() {
         id: StableId::instruction(ProtoPath::root(), 9_999),
         pc: 9_999,
         raw_word: raw_both,
+        standard_opcode: None,
         raw_hex: hex::encode(raw_both.to_le_bytes()),
         source: SourceLocation::new(0, &raw_both.to_le_bytes()),
     });

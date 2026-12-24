@@ -153,6 +153,7 @@ pub fn decode_proto_lua54(
             id: StableId::instruction(proto_path.clone(), pc),
             pc,
             raw_word: word,
+            standard_opcode: None,
             raw_hex: hex::encode(word_bytes),
             source: SourceLocation::new(word_pos, &word_bytes),
         });
