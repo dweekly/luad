@@ -83,10 +83,6 @@ fn equivalent_code_has_the_same_calls() {
             "local x = 'b' if q then x = 'a' end f(x, g())",
             "if q then f('a', g()) else f('b', g()) end",
         ),
-        (
-            "f({q and 1 or 2, k = {r or s}})",
-            "if q then f({1, k = {r or s}}) else f({2, k = {r or s}}) end",
-        ),
         ("a.b:m(x)", "a.b.m(a.b, x)"),
         ("local s = 'x' s:rep(n)", "local s = 'x' s.rep(s, n)"),
         (
@@ -248,7 +244,9 @@ fn a_function_that_only_one_file_has_can_be_any_other() {
         local function b(x) local m = 30 return x + m * 10 end if q then a(1) else b(1) end";
     let new = "local function a(x) return x + 200 end local function b(x) return x + 300 end
         local g = a if not q then g = b end g(1)";
-    assert!(compare(old, new).fewer_places.is_empty());
+    let found = compare(old, new);
+    assert!(found.fewer_places.is_empty());
+    assert_eq!(found.unsure_old.len(), 1);
 }
 
 #[test]
@@ -259,6 +257,24 @@ fn a_chosen_function_is_called_like_any_other() {
         counts(&old, &format!("{two} if q then b(1) else a(1) end")),
         [0, 0, 0]
     );
+}
+
+#[test]
+fn a_call_with_an_unknown_part_in_fewer_places_is_not_certain() {
+    let old = "function run(f, q, a, b, i, j) if q then f(a[i]) else f(b[j]) end end";
+    let new = "function run(f, q, a, b, i, j)
+        local v if q then v = a[i] else v = b[j] end f(v) end";
+    let lost = "function run(f, q, a, b, i, j) if q then f(a[i]) end end";
+    let table = "f({q and 1 or 2, k = {r or s}})";
+    let tables = "if q then f({1, k = {r or s}}) else f({2, k = {r or s}}) end";
+    assert_same(table, table);
+    assert_eq!(counts(table, tables), [0, 0, 1]);
+    assert_eq!(counts(tables, table), [0, 1, 1]);
+    for new in [new, lost] {
+        let found = compare(old, new);
+        assert!(found.fewer_places.is_empty() && found.only_old.is_empty());
+        assert_eq!((found.unsure_old.len(), found.partly_known.len()), (1, 1));
+    }
 }
 
 #[test]

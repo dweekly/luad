@@ -67,11 +67,13 @@ pub struct CallComparison {
     pub only_old: Vec<UnmatchedCall>,
     /// Calls that only the new file makes.
     pub only_new: Vec<UnmatchedCall>,
-    /// Calls that the new file makes in fewer places than the old one. It still makes each.
+    /// Calls without an unknown part that the new file makes in fewer places than the old one. It
+    /// still makes each.
     pub fewer_places: Vec<RepeatedCall>,
     /// Calls of either file whose only match has a part that luad can't tell, or that have such
     /// a part themselves and match nothing in the same words. Also calls with several choices of
-    /// which the other file has each value, but not every combination.
+    /// which the other file has each value, but not every combination, and calls with an unknown
+    /// part that the new file has in fewer places.
     pub unsure_old: Vec<UnmatchedCall>,
     pub unsure_new: Vec<UnmatchedCall>,
     /// Calls of the old file that read the same in the new one but have a part that luad can't
@@ -617,17 +619,17 @@ pub fn compare_calls(old: &Chunk, new: &Chunk) -> CallComparison {
     ) = compare(&old, &new_index);
     (comparison.only_new, comparison.unsure_new, _) = compare(&new, &old_index);
     let mut seen = HashSet::new();
+    let mut perhaps_fewer = HashSet::new();
     for (call, forms, _) in &old.calls {
-        // Functions that only one file has read the same, so calls to two of them can look like one
-        // call in two places.
-        let other_function = format!("function{UNKNOWN}");
-        for form in forms
-            .iter()
-            .filter(|form| !form.text.contains(&other_function))
-        {
+        for form in forms {
             let old_places = old_index.all[&form.text[..]];
             let new_places = new_index.all.get(&form.text[..]).copied().unwrap_or(0);
             if new_places == 0 || new_places >= old_places || !seen.insert(&form.text) {
+                continue;
+            }
+            // Two different calls can read the same here, so perhaps none is missing.
+            if form.text.contains(UNKNOWN) {
+                perhaps_fewer.insert(call.call_id.clone());
                 continue;
             }
             comparison.fewer_places.push(RepeatedCall {
@@ -642,6 +644,13 @@ pub fn compare_calls(old: &Chunk, new: &Chunk) -> CallComparison {
             });
         }
     }
+    let partly_known = std::mem::take(&mut comparison.partly_known);
+    let (perhaps_fewer, partly_known) = partly_known
+        .into_iter()
+        .partition(|call| perhaps_fewer.contains(&call.call_id));
+    comparison.partly_known = partly_known;
+    comparison.unsure_old.extend::<Vec<_>>(perhaps_fewer);
+    comparison.unsure_old.sort_by_key(|call| call.byte_offset);
     comparison.is_limited = left == 0;
     comparison
 }

@@ -732,7 +732,8 @@ What to know about the result:
 - The last lines say how many calls look the same but have a part that `luad` can't tell, such as
   an argument `a == b` or a table that changed after it was made. A change there goes unseen.
   `-f json` lists these calls under `partly_known`.
-- In `f(a == 1 and "x" or "y")` only `"x"` and `"y"` are compared, not the condition that chooses.
+- In `f(a == 1 and "x" or "y")` or `f(a == 1 and x)` only the values are compared, not the
+  condition that chooses between them.
 - `luad` can't tell two captured variables apart, the variables of two loops over the same values,
   or two functions of the file with the same parameters and constants. If one was swapped for the
   other, that goes unseen.
@@ -740,7 +741,8 @@ What to know about the result:
   call with a chosen value, `a.f(a, x)` for `a:f(x)`, a table filled one entry at a time, or
   `14 * 8` worked out. Calls that can't run are left out.
 - Lines with `?` are calls where `luad` can't say whether they match, because it can't follow a
-  value in one of the files, or because it doesn't know which chosen values go together. Read the original with `luad disasm` before you call one a mistake.
+  value in one of the files, or because it doesn't know which chosen values go together. This
+  includes calls with such a value that are now in fewer places. Read the original with `luad disasm` before you call one a mistake.
 - `In fewer places` lists calls that are still there, but not as often. One of them may be lost.
 - Not every lost call matters. Decompilers leave out a local function that nothing uses.
 - `luad` leaves out the call that a `for x in iterator do` loop makes to its iterator.

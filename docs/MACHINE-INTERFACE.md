@@ -500,8 +500,9 @@ upvalues of one function are alike, and so are the variables of loops over the s
   follow, and `1 out:param[0]` is a parameter of the enclosing function.
 - `unsure_old` and `unsure_new`: the only match depends on such an unknown value, or the call has
   several choices and the other file has each value but not every combination. Some combinations
-  may never happen, because two choices can depend on one condition.
-- `fewer_places`: a form is in both files, but fewer calls of the new one have it.
+  may never happen, because two choices can depend on one condition. `unsure_old` also has calls
+  with an unknown value that fewer calls of the new file read like.
+- `fewer_places`: a form without unknown values is in both files, but fewer calls of the new one have it.
 - `partly_known`: calls of the old file that read the same in the new one, unknown values included.
   Those values can differ. So can what a condition such as `a == b` in an argument compares. The text output only says how many there are. A call described in more
   than 8,000 bytes is unknown past that.
