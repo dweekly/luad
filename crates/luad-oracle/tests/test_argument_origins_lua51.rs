@@ -2824,6 +2824,26 @@ fn a_full_table_still_takes_a_new_value_for_a_known_field() {
 }
 
 #[test]
+fn a_long_run_of_calls_does_not_reach_a_limit() {
+    // Each call gets a value and a table from before the first call.
+    let calls = "f(p, t) ".repeat(6_000);
+    let source = format!("local f, p = ... local t = {{}} t.x = 'old' {calls}");
+    let chunk = luad_oracle::compile_and_parse_lua51(&source, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    let calls = &analysis.prototypes[0].calls;
+    assert_eq!(calls.len(), 6_000);
+    let kinds = |call: usize| match &calls[call].argument_window {
+        CallArgumentWindow::Fixed { arguments } => {
+            assert!(!format!("{arguments:?}").contains("Limit"), "{call}");
+            root_kind(&arguments[1].origin)
+        }
+        CallArgumentWindow::Open { .. } => panic!("fixed window"),
+    };
+    assert_eq!(kinds(0), "table-literal");
+    assert_eq!([kinds(1), kinds(5_999)], ["unknown", "unknown"]);
+}
+
+#[test]
 fn a_loop_in_one_of_many_branches_decides_what_they_join_to() {
     let changed = "while w do r = r + 1 end";
     for count in [8, 16, 23, 24, 40] {

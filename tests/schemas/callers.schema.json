@@ -294,6 +294,10 @@
                 "$ref": "#/definitions/StableId"
               }
             },
+            "evidence_incomplete": {
+              "description": "True when a limit left only the evidence from the calling site. The callee is certain.",
+              "type": "boolean"
+            },
             "label_segments": {
               "type": "array",
               "items": {

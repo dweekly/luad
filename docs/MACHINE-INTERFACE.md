@@ -614,6 +614,10 @@ Relations through global stores share a budget for the evidence they copy from t
 A relation past the budget keeps its result and is marked `evidence_incomplete: true`; it cites
 the one store without the instructions behind the stored value, or none of several stores.
 
+Cross-chunk links have such a budget for the evidence they copy from the index of modules, for
+each calling file. A link past it keeps its status and target and is marked
+`evidence_incomplete: true`; it cites only the instructions at the calling site.
+
 When a limit stops an analysis, what depends on it is unknown for the same reason, also in the
 functions nested inside. `callees`, `callgraph` and `origins` give the reason with each call: it
 is `analysis-limit`, `path-limit` or another that ends in `-limit`. (`path-limit` is a path of

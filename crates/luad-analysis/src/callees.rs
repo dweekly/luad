@@ -36,7 +36,7 @@ const MAX_VALUE_WORK: usize = 4_000_000;
 /// A small function can cost as much as `MAX_VALUE_WORK`, and a file can repeat it.
 const MAX_FILE_VALUE_WORK: usize = 24_000_000;
 
-/// Registers compared where paths meet, for each unit of work.
+/// Registers compared where paths meet, or copied for an instruction, for each unit of work.
 const REGISTERS_MET_PER_WORK: usize = 16;
 
 /// Nodes or evidence IDs compared for each unit of work.
@@ -63,7 +63,8 @@ impl<'a> ValueWork<'a> {
         Self {
             file,
             left: Cell::new(MAX_VALUE_WORK),
-            exceeded: Cell::new(false),
+            // Nothing is left for the functions after the one that reached the limit.
+            exceeded: Cell::new(file.0.get() == 0),
         }
     }
 
@@ -84,6 +85,11 @@ impl<'a> ValueWork<'a> {
     /// Count the comparison of every register in each state that reaches a block.
     pub(crate) fn charge_meet(&self, predecessors: usize, frame_size: usize) {
         self.charge((predecessors * frame_size).div_ceil(REGISTERS_MET_PER_WORK));
+    }
+
+    /// Count the copy of every register made for one instruction.
+    pub(crate) fn charge_step(&self, frame_size: usize) {
+        self.charge(frame_size.div_ceil(REGISTERS_MET_PER_WORK));
     }
 
     pub(crate) fn exceeded(&self) -> bool {
@@ -123,6 +129,13 @@ impl EvidenceBudget {
     /// Whether `count` more IDs fit for a call or a capture.
     fn keep(&self, count: usize) -> bool {
         self.charge(&self.values, count)
+    }
+
+    /// Whether nothing more fits for a call or a capture, so there is no use in building one.
+    fn is_used_up(&self) -> bool {
+        let is_used_up = self.values.get() == 0;
+        self.stopped.set(self.stopped.get() || is_used_up);
+        is_used_up
     }
 
     /// Whether `count` more IDs fit for a global store.
@@ -528,6 +541,8 @@ fn run_dataflow(
                 break;
             }
             if let Some(inst) = instructions.get(pc) {
+                work.charge_step(frame_size);
+                work.charge(read_cost(inst, &state));
                 transfer(inst, &mut state, captures, frame_size);
                 if let Some(value) =
                     register_operand(inst, 0).and_then(|index| state.get(usize::from(index)))
@@ -583,6 +598,25 @@ fn value_cost(value: &FlowValue) -> usize {
     }
 }
 
+/// Evidence in the registers that a lookup or a call reads its result from, which it copies.
+fn read_cost(inst: &SemanticInstruction, state: &RegisterState) -> usize {
+    let registers = match inst.mnemonic.as_str() {
+        "GETTABLE" | "SELF" => [register_operand(inst, 1), None],
+        // The function and the argument that `require` takes.
+        "CALL" => {
+            let base = register_operand(inst, 0);
+            [base, base.and_then(|base| base.checked_add(1))]
+        }
+        _ => return 0,
+    };
+    registers
+        .into_iter()
+        .flatten()
+        .filter_map(|register| state.get(usize::from(register)))
+        .map(FlowValue::evidence_len)
+        .sum()
+}
+
 /// Most evidence IDs looked at to compare two values, or nothing if they are one value.
 fn comparison_cost(left: &FlowValue, right: &FlowValue) -> usize {
     match (left, right) {
@@ -610,7 +644,9 @@ fn meet_predecessors(
 ) -> RegisterState {
     let meet = |left: &FlowValue, right: &FlowValue| {
         work.charge_compared(comparison_cost(left, right));
-        meet_value(left, right)
+        let joined = meet_value(left, right);
+        work.charge(value_cost(&joined));
+        joined
     };
     let mut result = vec![FlowValue::Bottom; frame_size];
     let states = || {
@@ -1985,25 +2021,30 @@ fn derive_child_captures(
 
         for slot in 0..child.upvalues.len() {
             let descriptor_pc = closure.pc + 1 + slot;
-            let value = instructions.get(descriptor_pc).map_or(
-                CaptureValue::Unknown {
-                    reason: CalleeUnresolvedReason::AmbiguousCapture,
-                },
-                |descriptor| {
-                    capture_from_descriptor(
-                        descriptor,
-                        &derivation,
-                        summary.is_child_slot_mutated(&child_path, slot as u8),
-                        summary,
-                        &proto.path,
-                    )
-                },
-            );
-            let value = if budget.keep(value.evidence_len()) {
-                value
+            let limited = CaptureValue::Unknown {
+                reason: CalleeUnresolvedReason::AnalysisLimit,
+            };
+            let value = if budget.is_used_up() {
+                limited
             } else {
-                CaptureValue::Unknown {
-                    reason: CalleeUnresolvedReason::AnalysisLimit,
+                let value = instructions.get(descriptor_pc).map_or(
+                    CaptureValue::Unknown {
+                        reason: CalleeUnresolvedReason::AmbiguousCapture,
+                    },
+                    |descriptor| {
+                        capture_from_descriptor(
+                            descriptor,
+                            &derivation,
+                            summary.is_child_slot_mutated(&child_path, slot as u8),
+                            summary,
+                            &proto.path,
+                        )
+                    },
+                );
+                if budget.keep(value.evidence_len()) {
+                    value
+                } else {
+                    limited
                 }
             };
             candidate

@@ -13,15 +13,26 @@ pub(crate) struct IndexSet([u128; 2]);
 
 impl IndexSet {
     pub(crate) fn range(start: u8, end: u8) -> Self {
-        let mut set = Self::default();
-        for index in start..=end {
-            set.0[usize::from(index >> 7)] |= 1 << (index & 127);
-        }
-        set
+        // The bits below `end`, of the 128 from `first` on.
+        let upto = |end: usize, first: usize| match end.saturating_sub(first) {
+            0 => 0,
+            count @ 1..=127 => (1u128 << count) - 1,
+            _ => u128::MAX,
+        };
+        let (start, end) = (usize::from(start), usize::from(end) + 1);
+        Self([0, 128].map(|first| upto(end, first) & !upto(start, first)))
     }
 
     pub(crate) fn contains(self, index: u8) -> bool {
         self.0[usize::from(index >> 7)] & (1 << (index & 127)) != 0
+    }
+
+    pub(crate) fn insert(&mut self, index: u8) {
+        self.0[usize::from(index >> 7)] |= 1 << (index & 127);
+    }
+
+    pub(crate) fn remove(&mut self, index: u8) {
+        self.0[usize::from(index >> 7)] &= !(1 << (index & 127));
     }
 
     /// The indices of this set that are lower than `end`.
@@ -200,6 +211,25 @@ mod tests {
     use luad_core::{Confidence, SourceLocation, TypedOperand};
 
     use super::*;
+
+    #[test]
+    fn a_range_holds_the_indices_from_start_to_end() {
+        let ends = [0, 1, 63, 64, 126, 127, 128, 129, 254, 255];
+        for start in ends {
+            for end in ends {
+                let set = IndexSet::range(start, end);
+                assert!(set.iter().eq(start..=end), "{start} {end}");
+                assert!((0..=u8::MAX).all(|i| set.contains(i) == (start..=end).contains(&i)));
+                let below = (start..=end).filter(|index| *index < 100);
+                assert!(set.below(100).iter().eq(below), "{start} {end}");
+                let mut fewer = set;
+                fewer.remove(start);
+                assert!(!fewer.contains(start));
+                fewer.insert(start);
+                assert!(fewer.contains(start));
+            }
+        }
+    }
 
     fn instruction(pc: usize, mnemonic: &str, writes: Vec<EffectTarget>) -> SemanticInstruction {
         SemanticInstruction {
