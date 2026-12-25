@@ -687,8 +687,8 @@ A name matches whole parts from the end, so `exec` finds `luci.sys.exec` but not
 `expression` joins the callee with its `origins`, so results of other calls appear in
 place. It looks like Lua but is not source: `param[0]` is the first parameter of the
 calling function, `0/1:param[0]` belongs to another function, `<a | b>` means either value
-can arrive, `<item 2 of ipairs(t)>` is the second variable of a `for` loop, `<number from 1.0
-to #t>` is the variable of a numeric one, and `<dynamic-key>` and similar are the reasons `origins` gives for an unknown
+can arrive, `<item 2 of ipairs(t)>` is the second variable of a `for` loop, `<number from 1
+to #t>` is the variable of a numeric one, `f(…)` is a call that is already being described, and `<dynamic-key>` and similar are the reasons `origins` gives for an unknown
 value. After 2,000 bytes it is cut and ends in `…`. `argument_window` has the full tree.
 `constant_arguments` is true when every argument is a constant; `--computed` leaves those
 calls out.

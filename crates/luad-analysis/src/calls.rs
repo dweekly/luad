@@ -12,7 +12,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::call_frame::runs_functions_from;
-use crate::value_view::{self, captured_variables, is_closure_binding};
+use crate::closure_writes::ClosureWrites;
+use crate::value_view::{self, is_closure_binding};
 use crate::{
     analyze_chunk_callees, analyze_chunk_origins, CallArgumentWindow, CallOriginFact,
     CalleeResolution, ControlFlowGraph, LoopKind, OriginExpression, OriginExpressionKind,
@@ -23,6 +24,9 @@ use crate::{
 const MAX_EXPRESSION: usize = 2_000;
 /// Longest name in bytes that calls can be selected by.
 pub const MAX_CALL_NAME: usize = 1_000;
+/// Values looked at for one description. Those of a choice that turn out the same don't count
+/// towards its length.
+const MAX_VALUES: usize = 8_000;
 /// How deeply results of other calls are described inside an argument.
 const MAX_NESTING: usize = 12;
 
@@ -175,15 +179,7 @@ fn is_open(instruction: &SemanticInstruction, place: usize) -> bool {
 fn find_shapes(dialect: &str, proto: &Prototype, shapes: &mut Shapes) {
     let instructions = value_view::lift(dialect, proto);
     let cfg = ControlFlowGraph::build(proto, &instructions);
-    let captured: HashSet<u16> = instructions
-        .iter()
-        .filter(|instruction| instruction.mnemonic == "CLOSURE")
-        .flat_map(|closure| captured_variables(&instructions, closure.pc))
-        .filter_map(|captured| match captured.variable {
-            EffectTarget::Register { index } => Some(u16::from(*index)),
-            _ => None,
-        })
-        .collect();
+    let closure_writes = ClosureWrites::new(&instructions, &cfg, |_, _| true);
     let sources = jump_sources(&cfg, instructions.len());
     let mut lookups: Vec<Lookup> = Vec::new();
     for (pc, instruction) in instructions.iter().enumerate() {
@@ -234,18 +230,22 @@ fn find_shapes(dialect: &str, proto: &Prototype, shapes: &mut Shapes) {
             }
         }
 
+        if runs_functions_from(instruction).is_some() {
+            let changed = closure_writes.registers_changed_by(pc);
+            lookups.retain(|lookup| {
+                let both = [lookup.register, lookup.register.saturating_add(1)];
+                !both.iter().any(|register| changed.contains(*register))
+            });
+        }
         if let Some(lowest) = lowest_write(instruction) {
             lookups.retain(|lookup| lookup.register.saturating_add(1) < lowest);
         }
         if let ("SELF", Some(base)) = (instruction.mnemonic.as_str(), base) {
-            let own = [u16::from(base), u16::from(base) + 1];
-            if !own.iter().any(|register| captured.contains(register)) {
-                lookups.push(Lookup {
-                    register: base,
-                    pc,
-                    last_source: pc,
-                });
-            }
+            lookups.push(Lookup {
+                register: base,
+                pc,
+                last_source: pc,
+            });
         }
     }
     for child in &proto.protos {
@@ -391,6 +391,10 @@ struct Describer<'a> {
     caller: &'a ProtoPath,
     out: String,
     full: bool,
+    /// How many more values this description may look at.
+    values: usize,
+    /// The calls whose description is under way, one inside the other.
+    inside: Vec<StableId>,
 }
 
 impl Describer<'_> {
@@ -412,7 +416,35 @@ impl Describer<'_> {
     fn literal(&mut self, value: &OriginLiteral) {
         match value {
             OriginLiteral::String { value } => self.quoted(value),
-            other => self.push(&other.render()),
+            other => {
+                let text = other.render();
+                // Every number of Lua 5.1 is a float, and it prints whole ones like this.
+                let whole = text.strip_suffix(".0").filter(|_| !self.has_env);
+                self.push(whole.unwrap_or(&text));
+            }
+        }
+    }
+
+    /// The values that a branch chooses between, each once. They are sorted, because their
+    /// order in the file depends on how the branches are laid out.
+    fn choice(&mut self, options: &[OriginExpression], depth: usize) {
+        let before = std::mem::take(&mut self.out);
+        let mut texts = Vec::new();
+        for option in options {
+            self.value(option, depth);
+            texts.push(std::mem::take(&mut self.out));
+            self.full = false;
+        }
+        self.out = before;
+        texts.sort();
+        texts.dedup();
+        match &texts[..] {
+            [only] => self.push(only),
+            _ => {
+                self.push("<");
+                self.list(&texts, " | ", |d, text| d.push(text));
+                self.push(">");
+            }
         }
     }
 
@@ -480,6 +512,12 @@ impl Describer<'_> {
         if self.full {
             return;
         }
+        let Some(left) = self.values.checked_sub(1) else {
+            self.push("…");
+            self.full = true;
+            return;
+        };
+        self.values = left;
         match &expression.kind {
             Kind::Literal { value, .. } => self.literal(value),
             Kind::Parameter { owner, index } => self.owned(owner, &format!("param[{index}]")),
@@ -499,10 +537,8 @@ impl Describer<'_> {
                 result_index,
             } => {
                 match self.calls.get(call_id) {
-                    Some(call) if depth < MAX_NESTING => {
-                        self.call(call, depth + 1);
-                    }
-                    _ => self.push(&format!("<result of {call_id}>")),
+                    Some(call) => self.call(call_id, call, depth + 1),
+                    None => self.push(&format!("<result of {call_id}>")),
                 }
                 if *result_index > 0 {
                     self.push(&format!("<result {}>", result_index + 1));
@@ -600,11 +636,7 @@ impl Describer<'_> {
                 self.value(right, depth);
                 self.push(")");
             }
-            Kind::Alternatives { options } => {
-                self.push("<");
-                self.list(options, " | ", |d, option| d.value(option, depth));
-                self.push(">");
-            }
+            Kind::Alternatives { options } => self.choice(options, depth),
             // The last entry of a table that takes every result of a call.
             Kind::Unknown {
                 reason: OriginUnknownReason::OpenResultWindow,
@@ -619,13 +651,22 @@ impl Describer<'_> {
     /// All values that a call or `...` supplies at the end of a list.
     fn tail(&mut self, producer: &StableId, depth: usize) {
         match self.calls.get(producer) {
-            Some(call) if depth < MAX_NESTING => self.call(call, depth + 1),
-            Some(_) => self.push(&format!("<result of {producer}>")),
+            Some(call) => self.call(producer, call, depth + 1),
             None => self.push("..."),
         }
     }
 
-    fn call(&mut self, call: &Call<'_>, depth: usize) {
+    fn call(&mut self, call_id: &StableId, call: &Call<'_>, depth: usize) {
+        // A loop can pass a result back to the call it came from.
+        if depth > MAX_NESTING || self.inside.contains(call_id) {
+            match call.callee {
+                CalleeResolution::ResolvedPath { segments, .. } => self.path(segments),
+                _ => self.push("<function>"),
+            }
+            self.push("(…)");
+            return;
+        }
+        self.inside.push(call_id.clone());
         let mut arguments: Vec<Option<&OriginExpression>> =
             arguments(call.window).map(Some).collect();
         if let Some(tail) = call.tail {
@@ -708,6 +749,7 @@ impl Describer<'_> {
             }
         }
         self.push(")");
+        self.inside.pop();
     }
 }
 
@@ -890,8 +932,10 @@ pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallLis
             caller: &fact.proto_path,
             out: String::new(),
             full: false,
+            values: MAX_VALUES,
+            inside: Vec::new(),
         };
-        describer.call(call, 0);
+        describer.call(&fact.call_id, call, 0);
         listing.calls.push(ListedCall {
             call_id: fact.call_id.clone(),
             caller_proto: fact.proto_path.clone(),
