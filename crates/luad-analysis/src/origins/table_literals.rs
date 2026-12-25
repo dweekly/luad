@@ -15,6 +15,7 @@ use super::{
 };
 use crate::call_frame::{changed_in_place, runs_functions_from};
 use crate::closure_writes::ClosureWrites;
+use crate::escaped_tables::Changed;
 use crate::later_writes::IndexSet;
 use crate::value_view::{captured_variables, hex, immediate_constant, is_close};
 
@@ -66,7 +67,7 @@ pub(super) struct BlockTables<'a> {
     pcs: &'a [usize],
     instructions: &'a [SemanticInstruction],
     closure_writes: &'a ClosureWrites,
-    tables_within_reach: Option<&'a BTreeMap<usize, IndexSet>>,
+    tables_within_reach: Option<&'a BTreeMap<usize, Changed>>,
     /// How many of `pcs` came before the current one.
     position: usize,
     /// For each register that holds a table of this block, the position of its `NEWTABLE`.
@@ -85,7 +86,7 @@ impl<'a> BlockTables<'a> {
         block: &'a crate::BasicBlock,
         instructions: &'a [SemanticInstruction],
         closure_writes: &'a ClosureWrites,
-        tables_within_reach: Option<&'a BTreeMap<usize, IndexSet>>,
+        tables_within_reach: Option<&'a BTreeMap<usize, Changed>>,
     ) -> Self {
         Self {
             tables_within_reach,
@@ -235,10 +236,10 @@ impl<'a> BlockTables<'a> {
             if let Some(inst) = inst {
                 if !scan.lost {
                     let within_reach = self.tables_within_reach;
-                    let within_reach = within_reach.and_then(|tables| tables.get(&inst.pc));
-                    let is_changed = within_reach.is_some_and(|tables| {
-                        scan.aliases.intersection(*tables) != IndexSet::EMPTY
-                    });
+                    let changed = within_reach.and_then(|changed| changed.get(&inst.pc));
+                    let changed = changed.copied().unwrap_or_default();
+                    let has_any = |set| scan.aliases.intersection(set) != IndexSet::EMPTY;
+                    let (this, inner) = (has_any(changed.tables), has_any(changed.with_inner));
                     scan.pass(
                         inst,
                         self.instructions,
@@ -247,7 +248,12 @@ impl<'a> BlockTables<'a> {
                         &created.id,
                     );
                     // A metamethod may have changed any field, or how later ones are written.
-                    scan.lost |= is_changed;
+                    scan.lost |= this;
+                    if inner {
+                        for (key, _) in scan.nested.drain(..) {
+                            forget_nested_table(&mut scan.fields, &key, inst);
+                        }
+                    }
                 }
             }
             scan.next += 1;

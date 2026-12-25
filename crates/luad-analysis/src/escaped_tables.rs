@@ -13,6 +13,15 @@ use crate::later_writes::IndexSet;
 use crate::value_view::{captured_variables, is_close};
 use crate::ControlFlowGraph;
 
+/// The registers with tables that a metamethod may change.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Changed {
+    /// The table in the register itself.
+    pub(crate) tables: IndexSet,
+    /// That one, or one inside it.
+    pub(crate) with_inner: IndexSet,
+}
+
 /// How often to go through a block again before assuming the worst of what its registers hold.
 const MAX_VISITS: usize = 8;
 
@@ -29,11 +38,15 @@ struct Held {
     /// Registers of `tables` whose table may be in another one, or may have another one in it, or
     /// may be in more than one register. What one of them can reach, others may too.
     linked: IndexSet,
-    /// Registers of `tables` whose table, or one in it, other code may have.
+    /// Registers of `linked`, except those whose table only has others in it.
+    shared: IndexSet,
+    /// Registers of `tables` whose table other code may have.
     escaped: IndexSet,
+    /// Registers of `tables` for which that is so of the table or of one in it.
+    with_escaped: IndexSet,
     /// Registers of `escaped` whose table may have a metatable, because other code ran since.
     changeable: IndexSet,
-    /// Registers that a closure can read.
+    /// Registers that a closure can read. Other code has what they hold only if it runs then.
     captured: IndexSet,
 }
 
@@ -42,7 +55,9 @@ impl Held {
         tables: IndexSet::EMPTY,
         always: IndexSet::EMPTY,
         linked: IndexSet::EMPTY,
+        shared: IndexSet::EMPTY,
         escaped: IndexSet::EMPTY,
+        with_escaped: IndexSet::EMPTY,
         changeable: IndexSet::EMPTY,
         captured: IndexSet::EMPTY,
     };
@@ -51,7 +66,9 @@ impl Held {
         tables: IndexSet::ALL,
         always: IndexSet::EMPTY,
         linked: IndexSet::ALL,
+        shared: IndexSet::ALL,
         escaped: IndexSet::ALL,
+        with_escaped: IndexSet::ALL,
         changeable: IndexSet::ALL,
         captured: IndexSet::ALL,
     };
@@ -61,7 +78,9 @@ impl Held {
             tables: self.tables.union(other.tables),
             always: self.always.intersection(other.always),
             linked: self.linked.union(other.linked),
+            shared: self.shared.union(other.shared),
             escaped: self.escaped.union(other.escaped),
+            with_escaped: self.with_escaped.union(other.with_escaped),
             changeable: self.changeable.union(other.changeable),
             captured: self.captured.union(other.captured),
         };
@@ -72,14 +91,17 @@ impl Held {
     /// Other code may get what is in `registers`.
     fn escape(&mut self, registers: IndexSet) {
         self.escaped = self.escaped.union(registers.intersection(self.tables));
-        if self.linked.intersection(self.escaped) != IndexSet::EMPTY {
-            self.escaped = self.escaped.union(self.linked);
+        self.with_escaped = self.with_escaped.union(self.escaped);
+        if self.linked.intersection(self.with_escaped) != IndexSet::EMPTY {
+            self.escaped = self.escaped.union(self.shared);
+            self.with_escaped = self.with_escaped.union(self.linked);
         }
     }
 
-    /// The tables in `registers` can be reached from each other.
-    fn link(&mut self, registers: IndexSet) {
-        self.linked = self.linked.union(registers.intersection(self.tables));
+    /// The tables in `registers` are now in another table or register too.
+    fn share(&mut self, registers: IndexSet) {
+        self.shared = self.shared.union(registers.intersection(self.tables));
+        self.linked = self.linked.union(self.shared);
         self.escape(IndexSet::EMPTY);
     }
 
@@ -87,7 +109,9 @@ impl Held {
         self.tables = self.tables.intersection(registers);
         self.always = self.always.intersection(registers);
         self.linked = self.linked.intersection(registers);
+        self.shared = self.shared.intersection(registers);
         self.escaped = self.escaped.intersection(registers);
+        self.with_escaped = self.with_escaped.intersection(registers);
         self.changeable = self.changeable.intersection(registers);
     }
 
@@ -96,13 +120,9 @@ impl Held {
         self.always.contains(register) && !self.changeable.contains(register)
     }
 
-    /// Go past an instruction. Returns the registers with tables that a metamethod which it runs
-    /// may change, from before it writes its results.
-    fn pass(
-        &mut self,
-        instruction: &SemanticInstruction,
-        code: &[SemanticInstruction],
-    ) -> IndexSet {
+    /// Go past an instruction. Returns what a metamethod that it runs may change in the registers,
+    /// from before it writes its results.
+    fn pass(&mut self, instruction: &SemanticInstruction, code: &[SemanticInstruction]) -> Changed {
         let name = instruction.mnemonic.as_str();
         let mut operands = instruction.operands.iter();
         let operands = [(); 3].map(|()| match operands.next() {
@@ -116,7 +136,7 @@ impl Held {
         let mut moved = None;
         match name {
             "MOVE" | "TESTSET" => {
-                self.link(one(operands[1]));
+                self.share(one(operands[1]));
                 moved = operands[0].zip(operands[1]);
             }
             // The object goes to the register after the method.
@@ -126,7 +146,7 @@ impl Held {
                     self.escape(one(operands[2]));
                 }
                 if name == "SELF" {
-                    self.link(one(operands[1]));
+                    self.share(one(operands[1]));
                 }
                 let holds = |r: &u8| name == "SELF" || self.linked.contains(*r);
                 moved = operands[0].zip(operands[1].filter(holds));
@@ -141,7 +161,10 @@ impl Held {
                     operands[0].into_iter().for_each(|r| stored.remove(r));
                 }
                 if stored.intersection(self.tables) != IndexSet::EMPTY {
-                    self.link(stored.union(one(operands[0])));
+                    self.linked = self
+                        .linked
+                        .union(one(operands[0]).intersection(self.tables));
+                    self.share(stored);
                 }
                 if !is_plain(self, operands[0]) {
                     self.escape(stored);
@@ -170,15 +193,23 @@ impl Held {
             }
             _ => {}
         }
-        self.escape(self.captured);
         if runs_metamethod || runs_functions_from(instruction).is_some() {
+            self.escape(self.captured);
             self.changeable = self.escaped;
         }
         let changed = if runs_metamethod {
-            self.escaped
+            Changed {
+                tables: self.escaped,
+                with_inner: self.with_escaped,
+            }
         } else {
-            IndexSet::EMPTY
+            Changed::default()
         };
+        if let (true, Some(from)) = (is_close(instruction), operands[0]) {
+            // The closures keep what is in the variables whose scope ends.
+            self.escape(self.captured.intersection(IndexSet::range(from, u8::MAX)));
+            self.captured = self.captured.below(from);
+        }
 
         let source = *self;
         let mut written = IndexSet::EMPTY;
@@ -196,9 +227,6 @@ impl Held {
             self.always = self.always.intersection(written.complement());
         } else {
             self.keep(written.complement());
-        }
-        if let (true, Some(from)) = (is_close(instruction), operands[0]) {
-            self.captured = self.captured.below(from);
         }
         if let ("NEWTABLE", Some(to)) = (name, operands[0]) {
             self.tables.insert(to);
@@ -218,15 +246,15 @@ impl Held {
                 self.receive(object, &source, from);
             }
         }
-        self.escape(self.captured);
         changed
     }
 
     /// Note that `to` may hold the table in `from`, or one in it.
     fn receive(&mut self, to: u8, source: &Self, from: u8) {
         self.tables.insert(to);
-        self.link(IndexSet::range(to, to));
-        if source.escaped.contains(from) {
+        self.share(IndexSet::range(to, to));
+        // Also if it is one inside the other that escaped.
+        if source.with_escaped.contains(from) {
             self.escape(IndexSet::range(to, to));
         }
         if source.changeable.contains(from) {
@@ -286,11 +314,11 @@ fn registers_read(instruction: &SemanticInstruction) -> IndexSet {
 }
 
 /// For each instruction that may run a metamethod which can change tables of the function, the
-/// registers that hold such a table before it.
+/// registers that such a table can be reached from before it.
 pub(crate) fn tables_within_reach(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
-) -> BTreeMap<usize, IndexSet> {
+) -> BTreeMap<usize, Changed> {
     let mut found = BTreeMap::new();
     if !instructions.iter().any(|i| i.mnemonic == "NEWTABLE") {
         return found;
@@ -320,9 +348,10 @@ pub(crate) fn tables_within_reach(
             .filter_map(|&pc| instructions.get(pc))
         {
             let changed = held.pass(instruction, instructions);
-            if changed != IndexSet::EMPTY {
-                let known = found.entry(instruction.pc).or_insert(IndexSet::EMPTY);
-                *known = known.union(changed);
+            if changed.with_inner != IndexSet::EMPTY {
+                let known: &mut Changed = found.entry(instruction.pc).or_default();
+                known.tables = known.tables.union(changed.tables);
+                known.with_inner = known.with_inner.union(changed.with_inner);
             }
         }
         for edge in &block.successors {
