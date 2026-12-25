@@ -6,9 +6,9 @@ use luad_core::{EffectTarget, SemanticInstruction, StableId, TypedOperand};
 
 use super::{
     bounded_expression, contains_table, count_operands, expression_operand, forget_tables,
-    is_table, origin_from_flow, origin_literal, proto_from_instruction, register_operand, unknown,
-    ArgumentBudget, FlowValue, OriginExpression, OriginExpressionKind, OriginLiteral,
-    OriginUnknownReason, TableLiteralField,
+    is_table, number_key, origin_from_flow, origin_literal, proto_from_instruction,
+    register_operand, unknown, ArgumentBudget, FlowValue, OriginExpression, OriginExpressionKind,
+    OriginLiteral, OriginUnknownReason, TableLiteralField,
 };
 use crate::call_frame::runs_functions_from;
 use crate::closure_writes::ClosureWrites;
@@ -171,6 +171,8 @@ struct TableScan {
     field_pcs: BTreeMap<OriginLiteral, usize>,
     /// Fields that hold a table, in the order of the writes.
     nested: Vec<(OriginLiteral, usize)>,
+    /// By value, the number that each numeric key was last written as.
+    number_keys: BTreeMap<u64, OriginLiteral>,
     seen_settable: bool,
 }
 
@@ -188,6 +190,7 @@ impl TableScan {
             fields: BTreeMap::new(),
             field_pcs: BTreeMap::new(),
             nested: Vec::new(),
+            number_keys: BTreeMap::new(),
             seen_settable: false,
         }
     }
@@ -271,6 +274,14 @@ impl TableScan {
                     match key {
                         Some((key, key_id)) => {
                             if let Some(key) = key {
+                                if let Some(number) = number_key(&key) {
+                                    let held = self.number_keys.insert(number, key.clone());
+                                    if let Some(held) = held.filter(|held| *held != key) {
+                                        self.fields.remove(&held);
+                                        self.nested.retain(|(key, _)| *key != held);
+                                        self.incomplete = true;
+                                    }
+                                }
                                 let stored = match from_registers.and_then(|f| f.value.as_ref()) {
                                     Some(value) => Some(origin_from_flow(value.clone())),
                                     None => expression_operand(inst, 2, &[]),

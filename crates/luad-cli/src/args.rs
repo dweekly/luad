@@ -27,6 +27,7 @@ Which command answers which question:
   What values reach a call's arguments?          luad origins
   Which prototypes call which?                   luad callgraph
   Who calls this function, with what arguments?  luad callers
+  Where is os.execute called, and with what?     luad calls --to os.execute FOLDER
   Which instructions use this exact string?      luad xrefs FILE --to-string TEXT
   Which constants contain a fragment?            luad query FILE --where 'string contains \"Usage\"'
   What are the branches and blocks?              luad cfg
@@ -72,6 +73,9 @@ pub enum Commands {
 
     /// List observed one-hop callers of one prototype with argument origins and coverage.
     Callers(CallersArgs),
+
+    /// List calls by function name across files and folders, with their arguments.
+    Calls(CallsArgs),
 
     /// Trace bounded value-expression origins for call arguments.
     Origins(OriginsArgs),
@@ -223,6 +227,37 @@ pub struct CallgraphArgs {
     pub format: OutputFormat,
 
     /// Explicit dialect override (e.g. 'lua5.1', 'lua5.1-lnum32', 'lua5.1-lnum32-tplink', 'lua5.4').
+    #[arg(short, long)]
+    pub dialect: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct CallsArgs {
+    /// Compiled Lua 5.1 files, or folders searched for them.
+    pub paths: Vec<String>,
+
+    /// Only list calls to this name, e.g. 'os.execute'. 'exec' also finds 'luci.sys.exec'.
+    /// Repeat it for more names.
+    #[arg(long, value_name = "NAME")]
+    pub to: Vec<String>,
+
+    /// Also list calls whose function has no known name, which could be to anything.
+    #[arg(long, requires = "to")]
+    pub unnamed: bool,
+
+    /// Only list calls with at least one argument that isn't a constant.
+    #[arg(long)]
+    pub computed: bool,
+
+    /// File listing further paths, one per line.
+    #[arg(long)]
+    pub input_list: Option<String>,
+
+    /// Output format (text or jsonl).
+    #[arg(short, long, value_enum, default_value_t = OutputFormat::Text)]
+    pub format: OutputFormat,
+
+    /// Explicit Lua 5.1 dialect/profile override.
     #[arg(short, long)]
     pub dialect: Option<String>,
 }

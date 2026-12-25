@@ -7,6 +7,7 @@ use luad_core::{EffectTarget, ProtoPath, SemanticInstruction, TypedOperand};
 use crate::call_frame::invalidation_start;
 use crate::key_loads::KeyLoads;
 use crate::later_writes::IndexSet;
+use crate::private_tables::PrivateTables;
 use crate::value_view::{captured_variables, is_close};
 use crate::ControlFlowGraph;
 
@@ -56,6 +57,9 @@ pub(crate) struct Captures<'a, T> {
     pub(crate) globals_are_an_upvalue: bool,
     /// The lookup keys that the function's instructions couldn't name.
     pub(crate) key_loads: &'a KeyLoads,
+    /// Tables of the function that its calls cannot reach. The callee analysis leaves it empty,
+    /// because it does not follow tables.
+    pub(crate) private_tables: &'a PrivateTables,
     /// Whether a limit stopped the search for the closures that change variables.
     pub(crate) limited: bool,
 }

@@ -31,6 +31,7 @@ pub(crate) fn lift(dialect: &str, proto: &Prototype) -> Vec<SemanticInstruction>
             let word = |pc: usize| proto.instructions.get(pc).map(|inst| inst.raw_word);
             if let (Some(word), Some(next)) = (word(pc), word(pc + 1)) {
                 restore_written_order(instruction, word, next);
+                number_list_batch(instruction, word, next);
             }
         }
     }
@@ -56,6 +57,15 @@ fn mark_calling_closes(instructions: &mut [SemanticInstruction]) {
             instruction.mnemonic = CLOSE_AND_CALL.to_string();
         }
     }
+}
+
+/// Whether a `FORPREP` or `FORLOOP` is that of Lua 5.4, which keeps a count of the rounds left
+/// where 5.1 has the limit, and sets the loop's variable before the first round.
+pub(crate) fn is_lua54_numeric_loop(instruction: &SemanticInstruction) -> bool {
+    matches!(
+        instruction.writes.first(),
+        Some(EffectTarget::RegisterRange { .. })
+    )
 }
 
 /// Whether the instruction ends the captures of the variables from its register on.
@@ -104,6 +114,30 @@ fn restore_written_order(instruction: &mut SemanticInstruction, word: u32, next:
         ) if word.b == next.a && next.k != 0 => std::mem::swap(left, right),
         _ => {}
     }
+}
+
+/// Say which batch of a list a `SETLIST` stores, as Lua 5.1 does: 1 for the first fifty entries.
+/// Lua 5.4 has the number of entries before it. A number that is no batch becomes 0.
+fn number_list_batch(instruction: &mut SemanticInstruction, word: u32, next: u32) {
+    use luad_dialect_lua54::RawInstruction54;
+    const ENTRIES: usize = 50;
+    if instruction.mnemonic != "SETLIST" {
+        return;
+    }
+    let word = RawInstruction54::decode(word);
+    let mut before = usize::from(word.c);
+    if word.k != 0 {
+        before += RawInstruction54::decode(next).ax as usize * 256;
+    }
+    let batch = if before % ENTRIES == 0 {
+        before / ENTRIES + 1
+    } else {
+        0
+    };
+    instruction.operands.push(TypedOperand::Count {
+        value: batch,
+        is_variable: false,
+    });
 }
 
 fn translate_lua54(instruction: &mut SemanticInstruction) {

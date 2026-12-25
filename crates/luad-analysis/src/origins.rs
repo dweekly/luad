@@ -9,6 +9,7 @@ use std::sync::Arc;
 use luad_core::diagnostic::{Diagnostic, DiagnosticCategory};
 use luad_core::{
     model::{ConstantValue, LuaString, Prototype},
+    scalar::{render_byte_string, render_float, render_integer},
     EffectTarget, ProtoPath, SemanticInstruction, StableId, TypedOperand,
 };
 use schemars::JsonSchema;
@@ -19,6 +20,7 @@ use crate::closure_writes::{Captures, ClosureWrites};
 use crate::key_loads::KeyLoads;
 use crate::later_writes::LaterWrites;
 use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
+use crate::private_tables::PrivateTables;
 use crate::value_view::{
     self, captured_variables, immediate_constant, is_closure_binding, Captured,
 };
@@ -30,6 +32,8 @@ const MAX_EXPRESSION_NODES: usize = 512;
 const MAX_REGISTER_WINDOW: usize = 256;
 const MAX_TRANSFER_STEPS: usize = 1_000_000;
 const MAX_ALTERNATIVES: usize = 8;
+/// How many entries of a list each `SETLIST` but the last stores, `LFIELDS_PER_FLUSH` in Lua.
+const LIST_BATCH: usize = 50;
 /// Instructions one file may have looked back over to describe tables passed to calls.
 const MAX_TABLE_LOOKBACK_STEPS: usize = 20_000_000;
 /// Expression nodes and evidence IDs one file may keep for the arguments of its calls.
@@ -70,6 +74,49 @@ pub enum OriginLiteral {
     String {
         value: LuaString,
     },
+}
+
+impl OriginLiteral {
+    /// Render one preserved origin literal in the text form the origin expressions use.
+    #[must_use]
+    pub fn render(&self) -> String {
+        match self {
+            OriginLiteral::Nil => "nil".to_string(),
+            OriginLiteral::Boolean { value } => value.to_string(),
+            OriginLiteral::Integer { value, .. } => render_integer(*value),
+            // `OriginLiteral::Float` stores only the preserved bytes because the
+            // enum derives `Eq`. Decode them back to binary64 so the scalar
+            // authority owns this spelling too; a byte width other than the
+            // declared four or eight is not a float this renderer can speak
+            // for, so it shows the bytes.
+            OriginLiteral::Float { raw_hex, .. } => match float_from_raw_hex(raw_hex) {
+                Some(value) => render_float(value),
+                None => format!("float({raw_hex})"),
+            },
+            OriginLiteral::String { value } => render_byte_string(&value.raw_bytes),
+        }
+    }
+}
+
+/// Decode a preserved little-endian `lua_Number` constant back to its value.
+///
+/// A Lua 5.1 header declares `sizeof(lua_Number)` as 4 or 8. The parser widens a
+/// four-byte binary32 to binary64 exactly (`f64::from(f32)`), and this helper
+/// repeats that widening so both widths reach the scalar authority as the same
+/// `f64` the typed constant carries.
+fn float_from_raw_hex(raw_hex: &str) -> Option<f64> {
+    let bytes = hex::decode(raw_hex).ok()?;
+    match bytes.len() {
+        4 => {
+            let bytes: [u8; 4] = bytes.try_into().ok()?;
+            Some(f64::from(f32::from_bits(u32::from_le_bytes(bytes))))
+        }
+        8 => {
+            let bytes: [u8; 8] = bytes.try_into().ok()?;
+            Some(f64::from_bits(u64::from_le_bytes(bytes)))
+        }
+        _ => None,
+    }
 }
 
 /// Closed reasons why the analysis cannot describe a value expression.
@@ -154,6 +201,18 @@ pub enum OriginExpressionKind {
         call_id: StableId,
         result_index: usize,
     },
+    /// A variable of a `for` loop, described by what the loop goes over.
+    LoopVariable {
+        /// The instruction that starts a numeric loop, or that calls a generic loop's
+        /// iterator.
+        loop_id: StableId,
+        loop_kind: LoopKind,
+        /// Position among the variables a generic loop declares. 0 for a numeric loop.
+        variable_index: usize,
+        /// Start, limit and step of a numeric loop. For a generic loop, the iterator and its
+        /// state, or the iterator alone when one call such as `pairs(t)` returned both.
+        over: Vec<OriginExpression>,
+    },
     Concat {
         parts: Vec<OriginExpression>,
     },
@@ -179,6 +238,18 @@ pub enum OriginExpressionKind {
     Unknown {
         reason: OriginUnknownReason,
     },
+}
+
+/// The two forms of Lua's `for`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum LoopKind {
+    /// `for i = start, limit, step do`
+    Numeric,
+    /// `for k, v in iterator, state do`
+    Generic,
 }
 
 /// One constant-key field in a reconstructed table literal expression.
@@ -243,6 +314,11 @@ pub struct CallOriginFact {
     pub call_kind: String,
     pub callee_register: u8,
     pub argument_window: CallArgumentWindow,
+    /// Origin of the called value. Not part of the serialized fact, which leaves naming the
+    /// callee to `callees`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub callee_origin: Option<OriginExpression>,
 }
 
 /// Whether a parameter-rooted table access reads the key or writes it.
@@ -386,6 +462,8 @@ enum FlowValue {
 struct HeldOrigin {
     expression: OriginExpression,
     has_table: bool,
+    /// Whether the entries of this list hold a table. False for any other value.
+    has_nested_table: bool,
 }
 
 impl std::ops::Deref for HeldOrigin {
@@ -399,9 +477,14 @@ impl std::ops::Deref for HeldOrigin {
 impl FlowValue {
     fn origin(expression: OriginExpression) -> Self {
         let has_table = contains_table(&expression);
+        let has_nested_table = match &expression.kind {
+            OriginExpressionKind::Table { entries } => entries.iter().any(contains_table),
+            _ => false,
+        };
         Self::Origin(Arc::new(HeldOrigin {
             expression,
             has_table,
+            has_nested_table,
         }))
     }
 }
@@ -502,10 +585,12 @@ fn analyze_proto_tree(
         summary.assigns_slot(child, slot)
     });
     let key_loads = KeyLoads::new(&instructions, &cfg);
+    let private_tables = PrivateTables::new(&instructions, &cfg);
     let captures = Captures {
         upvalues: captures,
         closure_writes: &closure_writes,
         key_loads: &key_loads,
+        private_tables: &private_tables,
         limited: summary.exhausted,
         // Not if the file assigns something else to it.
         globals_are_an_upvalue: value_view::globals_are_an_upvalue(dialect)
@@ -637,7 +722,7 @@ fn run_dataflow(
     let mut out_states = vec![bottom; cfg.blocks.len()];
     // The out-state for a block whose last instruction writes conditionally, as seen by the
     // successor on the edge where that write does not happen. `None` for every other block.
-    let mut skip_states: Vec<Option<RegisterState>> = vec![None; cfg.blocks.len()];
+    let mut skip_states: Vec<Option<EdgeState>> = vec![None; cfg.blocks.len()];
 
     // The lowest block goes first. Compiled code puts a loop body before what follows the
     // loop, so each loop settles before its results travel on. In any other order a chain of
@@ -668,7 +753,7 @@ fn run_dataflow(
         work.charge(incoming.iter().map(value_cost).sum());
         in_states[block_index] = incoming.clone();
         let mut state = incoming;
-        let mut skip_state: Option<RegisterState> = None;
+        let mut skip_state: Option<EdgeState> = None;
         for &pc in &block.instruction_pcs {
             steps = steps.saturating_add(1);
             if steps > MAX_TRANSFER_STEPS {
@@ -676,13 +761,21 @@ fn run_dataflow(
                 break;
             }
             if let Some(instruction) = instructions.get(pc) {
-                // `TESTSET` is the one Lua 5.1 instruction whose only effect is a register
-                // write that one of its outgoing edges skips. The state entering that
-                // successor is therefore the state right here, before the write.
+                // `TESTSET` only writes a register, and one of its outgoing edges skips that.
+                // The state entering that successor is therefore the state right here,
+                // before the write.
                 if instruction.mnemonic == "TESTSET" {
-                    skip_state = Some(state.clone());
+                    skip_state = Some((crate::CfgEdgeKind::ConditionalSkip, state.clone()));
                 }
+                // `FORLOOP` sets the loop's variable only when it goes round again.
+                let variable = loop_variable_register(instruction)
+                    .map(|register| (register, get_register(&state, register)));
                 transfer(instruction, &mut state, captures, frame_size);
+                if let Some((register, value)) = variable {
+                    let mut ended = state.clone();
+                    set_register(&mut ended, register, value);
+                    skip_state = Some((crate::CfgEdgeKind::Fallthrough, ended));
+                }
                 if let Some(value) =
                     register_operand(instruction, 0).and_then(|index| state.get(usize::from(index)))
                 {
@@ -767,6 +860,18 @@ fn run_dataflow(
         in_states,
         exhausted,
     }
+}
+
+/// A state that only holds on edges of one kind.
+type EdgeState = (crate::CfgEdgeKind, RegisterState);
+
+/// The register a numeric loop shows its body, unless both ways out of this `FORLOOP` lead to
+/// the same place, where the register may or may not have been set.
+fn loop_variable_register(instruction: &SemanticInstruction) -> Option<u8> {
+    if instruction.mnemonic != "FORLOOP" || instruction.jump_target == Some(instruction.pc + 1) {
+        return None;
+    }
+    register_operand(instruction, 0)?.checked_add(3)
 }
 
 /// How often one register's value at the end of a block has changed.
@@ -883,25 +988,29 @@ fn includes(all: &[StableId], part: &[StableId]) -> bool {
 ///
 /// A predecessor ending in an instruction whose write is conditional has two distinct
 /// out-states, and which one reaches this block is a property of the edge, not of the
-/// predecessor. `skip_states` holds the state for the `ConditionalSkip` outcome where one
-/// exists; every other edge takes the ordinary out-state.
+/// predecessor. `skip_states` holds the state for the one kind of edge that differs, where
+/// there is one; every other edge takes the ordinary out-state.
 fn meet_predecessors(
     block: &crate::BasicBlock,
     blocks: &[crate::BasicBlock],
     out_states: &[RegisterState],
-    skip_states: &[Option<RegisterState>],
+    skip_states: &[Option<EdgeState>],
     frame_size: usize,
 ) -> RegisterState {
     let states = block.predecessors.iter().filter_map(|predecessor| {
-        let skipped = blocks.get(*predecessor).is_some_and(|previous| {
-            previous.successors.iter().any(|edge| {
-                edge.to_block == block.index && edge.kind == crate::CfgEdgeKind::ConditionalSkip
-            })
-        });
-        let after_skip = skip_states.get(*predecessor).and_then(Option::as_ref);
-        after_skip
-            .filter(|_| skipped)
-            .or_else(|| out_states.get(*predecessor))
+        let differs = skip_states
+            .get(*predecessor)
+            .and_then(Option::as_ref)
+            .filter(|(kind, _)| {
+                blocks.get(*predecessor).is_some_and(|previous| {
+                    let mut edges = previous.successors.iter();
+                    edges.any(|edge| edge.to_block == block.index && edge.kind == *kind)
+                })
+            });
+        match differs {
+            Some((_, state)) => Some(state),
+            None => out_states.get(*predecessor),
+        }
     });
     let mut result = vec![FlowValue::Bottom; frame_size];
     if block.predecessors.len() >= MANY_PREDECESSORS {
@@ -1274,31 +1383,187 @@ fn transfer(
                 set_register(state, destination, FlowValue::origin(result));
             }
         }
-        "SETLIST" => transfer_setlist(instruction, &before, state),
-        "SETTABLE" => invalidate_table_aliases(
-            state,
-            &before,
-            register_operand(instruction, 0),
-            instruction,
-        ),
+        "SETLIST" => transfer_setlist(instruction, &before, state, captures),
+        "SETTABLE" => {
+            let base = register_operand(instruction, 0);
+            if captures.private_tables.is_own_write(instruction.pc) {
+                if let Some(slot) = base.and_then(|base| state.get_mut(usize::from(base))) {
+                    *slot = FlowValue::origin(unknown(
+                        OriginUnknownReason::UnsupportedValue,
+                        [instruction.id.clone()],
+                    ));
+                }
+            } else {
+                invalidate_table_aliases(
+                    state,
+                    &before,
+                    base,
+                    instruction,
+                    captures.private_tables,
+                );
+            }
+        }
         // The table may be a copy of any in a register, unless it is the table of globals.
         "SETTABUP" => {
             let table = captured_operand(instruction, 0, captures);
             if !table.is_some_and(|table| is_globals(&table, captures)) {
-                invalidate_table_values(state, instruction);
+                invalidate_table_values(state, instruction, captures.private_tables);
             }
         }
         "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "POW" | "IDIV" | "BAND" | "BOR" | "BXOR"
         | "SHL" | "SHR" => transfer_binary(instruction, &before, state),
         "UNM" | "NOT" | "LEN" | "BNOT" => transfer_unary(instruction, &before, state),
         "CONCAT" => transfer_concat(instruction, &before, state),
-        "TFORLOOP" | "TFORCALL" => invalidate_table_values(state, instruction),
-        "CALL" => {
-            invalidate_table_values(state, instruction);
+        // A tail call to a C function goes on with the next instruction.
+        "CALL" | "TAILCALL" => {
+            invalidate_table_values(state, instruction, captures.private_tables);
             transfer_call_results(instruction, state, frame_size);
         }
         "VARARG" => transfer_vararg(instruction, state, frame_size),
+        "FORPREP" => transfer_forprep(instruction, &before, state),
+        "FORLOOP" => transfer_forloop(instruction, &before, state),
+        "TFORLOOP" | "TFORCALL" => {
+            // The iterator is a call like any other, and can change tables.
+            invalidate_table_values(state, instruction, captures.private_tables);
+            transfer_tforloop(instruction, &before, state);
+        }
         _ => {}
+    }
+}
+
+/// The loop's hidden counter stands for its variable until `FORLOOP` copies it there.
+fn transfer_forprep(
+    instruction: &SemanticInstruction,
+    before: &RegisterState,
+    state: &mut RegisterState,
+) {
+    let Some(base) = register_operand(instruction, 0) else {
+        return;
+    };
+    let over = (0..3)
+        .filter_map(|offset| base.checked_add(offset))
+        .map(|register| origin_from_flow(get_register(before, register)))
+        .collect();
+    let counter = bounded_expression(
+        OriginExpressionKind::LoopVariable {
+            loop_id: instruction.id.clone(),
+            loop_kind: LoopKind::Numeric,
+            variable_index: 0,
+            over,
+        },
+        [instruction.id.clone()],
+    );
+    let counter = FlowValue::origin(counter);
+    set_register(state, base, counter.clone());
+    // Lua 5.4 starts the first round from here, without going through `FORLOOP`.
+    if value_view::is_lua54_numeric_loop(instruction) {
+        if let Some(variable) = base.checked_add(3) {
+            set_register(state, variable, counter);
+        }
+    }
+}
+
+fn transfer_forloop(
+    instruction: &SemanticInstruction,
+    before: &RegisterState,
+    state: &mut RegisterState,
+) {
+    let Some(base) = register_operand(instruction, 0) else {
+        return;
+    };
+    let mut counters = Vec::new();
+    collect_candidate_options(&origin_from_flow(get_register(before, base)), &mut counters);
+    // Every way here has to come from the same start of the same loop.
+    let same_start = |counter: &OriginExpression| match (&counter.kind, &counters[0].kind) {
+        (
+            OriginExpressionKind::LoopVariable {
+                loop_id: left,
+                loop_kind: LoopKind::Numeric,
+                over,
+                ..
+            },
+            OriginExpressionKind::LoopVariable {
+                loop_id: right,
+                over: first,
+                ..
+            },
+        ) => left == right && same_shape(&over[0], &first[0]),
+        _ => false,
+    };
+    if !counters.iter().all(same_start) {
+        return;
+    }
+    let mut counter = counters.swap_remove(0);
+    // Lua 5.1 reads the limit and step again each time round. Lua 5.4 counts the rounds before
+    // the first.
+    let reads_again = !value_view::is_lua54_numeric_loop(instruction);
+    if let (true, OriginExpressionKind::LoopVariable { over, .. }) =
+        (reads_again, &mut counter.kind)
+    {
+        for (offset, value) in (1..).zip(&mut over[1..]) {
+            if let Some(register) = base.checked_add(offset) {
+                *value = origin_from_flow(get_register(before, register));
+            }
+        }
+    }
+    counter.evidence.push(instruction.id.clone());
+    counter.evidence.extend(
+        counters
+            .into_iter()
+            .flat_map(|counter| counter.evidence.into_iter()),
+    );
+    let counter = FlowValue::origin(bounded_expression(counter.kind, counter.evidence));
+    set_register(state, base, counter.clone());
+    if let Some(variable) = loop_variable_register(instruction) {
+        set_register(state, variable, counter);
+    }
+}
+
+fn transfer_tforloop(
+    instruction: &SemanticInstruction,
+    before: &RegisterState,
+    state: &mut RegisterState,
+) {
+    let Some(base) = register_operand(instruction, 0) else {
+        return;
+    };
+    let (first, count) = match instruction.operands.get(1) {
+        Some(TypedOperand::Count { value, .. }) => (3, *value),
+        // `TFORCALL`, which leaves a register for the value to close.
+        Some(TypedOperand::ImmediateInt { value }) => (4, usize::try_from(*value).unwrap_or(0)),
+        _ => return,
+    };
+    let value = |offset: u8| {
+        let register = base.checked_add(offset)?;
+        Some(origin_from_flow(get_register(before, register)))
+    };
+    let (Some(iterator), Some(iterator_state)) = (value(0), value(1)) else {
+        return;
+    };
+    let from_one_call = matches!(
+        (&iterator.kind, &iterator_state.kind),
+        (
+            OriginExpressionKind::CallResult { call_id: left, result_index: 0 },
+            OriginExpressionKind::CallResult { call_id: right, result_index: 1 },
+        ) if left == right
+    );
+    let mut over = vec![iterator];
+    over.extend((!from_one_call).then_some(iterator_state));
+    for index in 0..count {
+        let register = u8::try_from(index)
+            .ok()
+            .and_then(|index| base.checked_add(first)?.checked_add(index));
+        let Some(register) = register else { break };
+        let variable = bounded_expression(
+            OriginExpressionKind::LoopVariable {
+                loop_id: instruction.id.clone(),
+                loop_kind: LoopKind::Generic,
+                variable_index: index,
+                over: over.clone(),
+            },
+            [instruction.id.clone()],
+        );
+        set_register(state, register, FlowValue::origin(variable));
     }
 }
 
@@ -1563,10 +1828,21 @@ fn transfer_concat(
     set_register(state, *destination, FlowValue::origin(result));
 }
 
+/// Whether a table's last entry stands for any number of values.
+fn is_open_tail(entry: &OriginExpression) -> bool {
+    matches!(
+        entry.kind,
+        OriginExpressionKind::Unknown {
+            reason: OriginUnknownReason::OpenResultWindow | OriginUnknownReason::OpenArgumentWindow,
+        }
+    )
+}
+
 fn transfer_setlist(
     instruction: &SemanticInstruction,
     before: &RegisterState,
     state: &mut RegisterState,
+    captures: Captures<OriginExpression>,
 ) {
     let Some(base) = register_operand(instruction, 0) else {
         return;
@@ -1575,21 +1851,39 @@ fn transfer_setlist(
     let Some((count, variable)) = counts.first().copied() else {
         return;
     };
+    let count = if variable {
+        determinable_prefix_length(before, base, before.len()).len()
+    } else {
+        count
+    };
     if variable {
-        set_register(
-            state,
-            base,
-            FlowValue::origin(unknown(
-                OriginUnknownReason::OpenArgumentWindow,
-                [instruction.id.clone()],
-            )),
-        );
-        return;
+        close_open_window(state, base, instruction);
     }
     let table = origin_from_flow(get_register(before, base));
+    if !captures.private_tables.is_own_write(instruction.pc) {
+        if matches!(table.kind, OriginExpressionKind::Table { .. }) {
+            forget_copies_of_list(state, base, &table, instruction);
+        } else {
+            invalidate_table_aliases(
+                state,
+                before,
+                Some(base),
+                instruction,
+                captures.private_tables,
+            );
+        }
+    }
     let mut table_evidence = table.evidence.clone();
+    let batch = counts.get(1).map_or(0, |(batch, _)| *batch);
     let mut entries = match table.kind {
-        OriginExpressionKind::Table { entries } => entries,
+        // Each write says which positions it fills. Any but the next ones would replace
+        // entries, leave a gap or, after an open list, start at an unknown place.
+        OriginExpressionKind::Table { entries }
+            if batch.checked_sub(1).map(|filled| filled * LIST_BATCH) == Some(entries.len())
+                && !entries.last().is_some_and(is_open_tail) =>
+        {
+            entries
+        }
         _ => {
             set_register(
                 state,
@@ -1602,34 +1896,6 @@ fn transfer_setlist(
             return;
         }
     };
-    // Copies of this table no longer have all its entries. Another table may look the same, but
-    // the instruction that made it is not in the evidence of this one.
-    let original = OriginExpression {
-        kind: OriginExpressionKind::Table {
-            entries: entries.clone(),
-        },
-        evidence: table_evidence.clone(),
-    };
-    let is_copy = |part: &OriginExpression| {
-        same_shape(part, &original)
-            && part
-                .evidence
-                .iter()
-                .any(|id| original.evidence.binary_search(id).is_ok())
-    };
-    for (index, slot) in state.iter_mut().enumerate() {
-        let FlowValue::Origin(candidate) = &*slot else {
-            continue;
-        };
-        let changes = candidate.has_table && any_part(&candidate.expression, &is_copy);
-        if index == usize::from(base) || !changes {
-            continue;
-        }
-        let mut rewritten = candidate.expression.clone();
-        if forget_tables(&mut rewritten, &is_copy, instruction) {
-            *slot = FlowValue::origin(rewritten);
-        }
-    }
     for offset in 0..count {
         let Some(register) = base
             .checked_add(1)
@@ -1647,6 +1913,23 @@ fn transfer_setlist(
         };
         entries.push(origin_from_flow(get_register(before, register)));
     }
+    if variable {
+        // One last entry stands for however many values the open tail holds.
+        let tail = before
+            .get(usize::from(base) + 1 + count)
+            .cloned()
+            .map(origin_from_flow)
+            .filter(|tail| {
+                let reason = OriginUnknownReason::OpenResultWindow;
+                tail.kind == OriginExpressionKind::Unknown { reason }
+            });
+        entries.push(tail.unwrap_or_else(|| {
+            unknown(
+                OriginUnknownReason::OpenArgumentWindow,
+                [instruction.id.clone()],
+            )
+        }));
+    }
     table_evidence.push(instruction.id.clone());
     set_register(
         state,
@@ -1658,11 +1941,37 @@ fn transfer_setlist(
     );
 }
 
+/// Mark the registers a `SETLIST` took an open result list from.
+///
+/// What is left there are single results, no longer the whole list. All share one value, so a
+/// file that repeats this does not collect evidence in every register.
+fn close_open_window(state: &mut RegisterState, base: u8, instruction: &SemanticInstruction) {
+    let single = FlowValue::origin(unknown(
+        OriginUnknownReason::Overwritten,
+        [instruction.id.clone()],
+    ));
+    for value in state.iter_mut().skip(usize::from(base) + 1) {
+        let is_open = matches!(
+            value,
+            FlowValue::Origin(origin) if matches!(
+                origin.kind,
+                OriginExpressionKind::Unknown {
+                    reason: OriginUnknownReason::OpenResultWindow,
+                }
+            )
+        );
+        if is_open {
+            *value = single.clone();
+        }
+    }
+}
+
 fn invalidate_table_aliases(
     state: &mut RegisterState,
     before: &RegisterState,
     base: Option<u8>,
     instruction: &SemanticInstruction,
+    private_tables: &PrivateTables,
 ) {
     let Some(base) = base else {
         return;
@@ -1684,6 +1993,8 @@ fn invalidate_table_aliases(
                     | OriginUnknownReason::DynamicKey
                     | OriginUnknownReason::MutableCapture
                     | OriginUnknownReason::AmbiguousCapture
+                    // A table given up here may still be described inside another one.
+                    | OriginUnknownReason::UnsupportedValue
             ) || reason.is_limit()
         }
         OriginExpressionKind::Field { .. }
@@ -1692,25 +2003,52 @@ fn invalidate_table_aliases(
         _ => false,
     };
     if aliases.iter().any(may_be_any_copy) {
-        invalidate_table_values(state, instruction);
+        invalidate_table_values(state, instruction, private_tables);
         return;
     }
     aliases.retain(contains_table);
     if aliases.is_empty() {
         return;
     }
-    for (slot, previous) in state.iter_mut().zip(before) {
-        if let FlowValue::Origin(candidate) = previous {
-            if !candidate.has_table {
-                continue;
+    let is_alias = |part: &OriginExpression| {
+        contains_table(part) && aliases.iter().any(|alias| same_shape(part, alias))
+    };
+    forget_tables_in_registers(state, &is_alias, instruction, private_tables);
+}
+
+/// Forget the tables of every register that `may_change` selects, but keep the entries of a
+/// list that only its own register refers to. Tables inside such a list can still change.
+fn forget_tables_in_registers(
+    state: &mut RegisterState,
+    may_change: &dyn Fn(&OriginExpression) -> bool,
+    instruction: &SemanticInstruction,
+    private_tables: &PrivateTables,
+) {
+    let unchanged = private_tables.unchanged_by(instruction.pc);
+    for (register, value) in state.iter_mut().enumerate() {
+        let FlowValue::Origin(origin) = value else {
+            continue;
+        };
+        let is_private = u8::try_from(register).is_ok_and(|index| unchanged.contains(index));
+        let is_private_list =
+            is_private && matches!(origin.kind, OriginExpressionKind::Table { .. });
+        // Checked before copying: a file can hold many long lists across many calls.
+        if !origin.has_table || (is_private_list && !origin.has_nested_table) {
+            continue;
+        }
+        let mut rewritten = origin.expression.clone();
+        let forgotten = match &mut rewritten.kind {
+            OriginExpressionKind::Table { entries } if is_private_list => {
+                let mut forgotten = false;
+                for entry in entries {
+                    forgotten |= forget_tables(entry, may_change, instruction);
+                }
+                forgotten
             }
-            let mut rewritten = OriginExpression::clone(candidate);
-            let is_alias = |part: &OriginExpression| {
-                contains_table(part) && aliases.iter().any(|alias| same_shape(part, alias))
-            };
-            if forget_tables(&mut rewritten, &is_alias, instruction) {
-                *slot = FlowValue::origin(rewritten);
-            }
+            _ => forget_tables(&mut rewritten, may_change, instruction),
+        };
+        if forgotten {
+            *value = FlowValue::origin(rewritten);
         }
     }
 }
@@ -1743,7 +2081,9 @@ fn forget_tables(
             recurse(left);
             recurse(right);
         }
-        OriginExpressionKind::Concat { parts } | OriginExpressionKind::Table { entries: parts } => {
+        OriginExpressionKind::Concat { parts }
+        | OriginExpressionKind::Table { entries: parts }
+        | OriginExpressionKind::LoopVariable { over: parts, .. } => {
             parts.iter_mut().for_each(recurse);
         }
         OriginExpressionKind::TableLiteral { fields, .. } => {
@@ -1768,6 +2108,38 @@ fn forget_tables(
     forgotten
 }
 
+/// Forget every copy of the list that an instruction is about to fill.
+///
+/// Copies of this table no longer have all its entries. Another table may look the same, but the
+/// instruction that made it is not in the evidence of this one.
+fn forget_copies_of_list(
+    state: &mut RegisterState,
+    base: u8,
+    list: &OriginExpression,
+    instruction: &SemanticInstruction,
+) {
+    let is_copy = |part: &OriginExpression| {
+        same_shape(part, list)
+            && part
+                .evidence
+                .iter()
+                .any(|id| list.evidence.binary_search(id).is_ok())
+    };
+    for (index, slot) in state.iter_mut().enumerate() {
+        let FlowValue::Origin(candidate) = &*slot else {
+            continue;
+        };
+        let changes = candidate.has_table && any_part(&candidate.expression, &is_copy);
+        if index == usize::from(base) || !changes {
+            continue;
+        }
+        let mut rewritten = candidate.expression.clone();
+        if forget_tables(&mut rewritten, &is_copy, instruction) {
+            *slot = FlowValue::origin(rewritten);
+        }
+    }
+}
+
 /// Whether an expression or any part of it is what `matches` looks for.
 fn any_part(expression: &OriginExpression, matches: &dyn Fn(&OriginExpression) -> bool) -> bool {
     let within = |part: &OriginExpression| any_part(part, matches);
@@ -1778,6 +2150,7 @@ fn any_part(expression: &OriginExpression, matches: &dyn Fn(&OriginExpression) -
             OriginExpressionKind::Binary { left, right, .. } => within(left) || within(right),
             OriginExpressionKind::Concat { parts }
             | OriginExpressionKind::Table { entries: parts }
+            | OriginExpressionKind::LoopVariable { over: parts, .. }
             | OriginExpressionKind::Alternatives { options: parts } => parts.iter().any(within),
             OriginExpressionKind::TableLiteral { fields, .. } => {
                 fields.iter().any(|field| within(&field.value))
@@ -1809,16 +2182,12 @@ fn is_table(expression: &OriginExpression) -> bool {
     )
 }
 
-fn invalidate_table_values(state: &mut RegisterState, instruction: &SemanticInstruction) {
-    for value in state {
-        if let FlowValue::Origin(origin) = value {
-            if origin.has_table {
-                let mut rewritten = origin.expression.clone();
-                forget_tables(&mut rewritten, &is_table, instruction);
-                *value = FlowValue::origin(rewritten);
-            }
-        }
-    }
+fn invalidate_table_values(
+    state: &mut RegisterState,
+    instruction: &SemanticInstruction,
+    private_tables: &PrivateTables,
+) {
+    forget_tables_in_registers(state, &is_table, instruction, private_tables);
 }
 
 fn transfer_call_results(
@@ -2301,6 +2670,7 @@ fn call_fact(
     let base = register_operand(instruction, 0).unwrap_or(0);
     let argument_count = count_operands(instruction).first().copied();
     let frame_size = usize::from(proto.maxstacksize);
+    let stopped = context.as_ref().err().copied();
     let fixed_argument = |argument_index: usize| {
         let register = base
             .checked_add(1)
@@ -2338,9 +2708,7 @@ fn call_fact(
             .map_or_else(
                 || over_budget(None),
                 |arguments| CallArgumentWindow::Open {
-                    reason: context
-                        .err()
-                        .unwrap_or(OriginUnknownReason::OpenArgumentWindow),
+                    reason: stopped.unwrap_or(OriginUnknownReason::OpenArgumentWindow),
                     arguments,
                     argument_count: None,
                 },
@@ -2353,9 +2721,7 @@ fn call_fact(
                 |arguments| CallArgumentWindow::Fixed { arguments },
             ),
         None => CallArgumentWindow::Open {
-            reason: context
-                .err()
-                .unwrap_or(OriginUnknownReason::UnsupportedInstruction),
+            reason: stopped.unwrap_or(OriginUnknownReason::UnsupportedInstruction),
             arguments: Vec::new(),
             argument_count: None,
         },
@@ -2367,6 +2733,10 @@ fn call_fact(
         call_kind: instruction.mnemonic.clone(),
         callee_register: base,
         argument_window,
+        callee_origin: stopped
+            .is_none()
+            .then(|| origin_from_flow(get_register(state, base)))
+            .filter(|origin| budget.keep(origin)),
     }
 }
 
@@ -2708,6 +3078,20 @@ fn origin_literal(value: &ConstantValue) -> Option<OriginLiteral> {
     }
 }
 
+/// The value of a numeric key. Numbers compare by value, so `0` and `-0` are one key, and so
+/// is a whole number stored as an integer or as a float.
+fn number_key(key: &OriginLiteral) -> Option<u64> {
+    let number = match key {
+        // Integers too large for a float to hold can only look equal, never different.
+        #[allow(clippy::cast_precision_loss)]
+        OriginLiteral::Integer { value, .. } => *value as f64,
+        OriginLiteral::Float { raw_hex, .. } => float_from_raw_hex(raw_hex)?,
+        _ => return None,
+    };
+    // Adding zero turns `-0` into `0`.
+    Some((number + 0.0).to_bits())
+}
+
 fn string_literal(value: &ConstantValue) -> Option<LuaString> {
     match value {
         ConstantValue::ShortString(value) | ConstantValue::LongString(value) => Some(value.clone()),
@@ -2769,7 +3153,9 @@ fn first_cutoff(expression: &OriginExpression) -> Option<OriginUnknownReason> {
         OriginExpressionKind::Binary { left, right, .. } => {
             first_cutoff(left).or_else(|| first_cutoff(right))
         }
-        OriginExpressionKind::Concat { parts } | OriginExpressionKind::Table { entries: parts } => {
+        OriginExpressionKind::Concat { parts }
+        | OriginExpressionKind::Table { entries: parts }
+        | OriginExpressionKind::LoopVariable { over: parts, .. } => {
             parts.iter().find_map(first_cutoff)
         }
         OriginExpressionKind::TableLiteral { fields, .. } => {
@@ -2791,9 +3177,9 @@ pub fn has_unknown(expression: &OriginExpression) -> bool {
         OriginExpressionKind::Field { base, .. }
         | OriginExpressionKind::Unary { operand: base, .. } => has_unknown(base),
         OriginExpressionKind::Binary { left, right, .. } => has_unknown(left) || has_unknown(right),
-        OriginExpressionKind::Concat { parts } | OriginExpressionKind::Table { entries: parts } => {
-            parts.iter().any(has_unknown)
-        }
+        OriginExpressionKind::Concat { parts }
+        | OriginExpressionKind::Table { entries: parts }
+        | OriginExpressionKind::LoopVariable { over: parts, .. } => parts.iter().any(has_unknown),
         OriginExpressionKind::TableLiteral { fields, .. } => {
             fields.iter().any(|field| has_unknown(&field.value))
         }
@@ -2817,7 +3203,9 @@ fn has_control_flow_conflict(expression: &OriginExpression) -> bool {
         OriginExpressionKind::Binary { left, right, .. } => {
             has_control_flow_conflict(left) || has_control_flow_conflict(right)
         }
-        OriginExpressionKind::Concat { parts } | OriginExpressionKind::Table { entries: parts } => {
+        OriginExpressionKind::Concat { parts }
+        | OriginExpressionKind::Table { entries: parts }
+        | OriginExpressionKind::LoopVariable { over: parts, .. } => {
             parts.iter().any(has_control_flow_conflict)
         }
         OriginExpressionKind::TableLiteral { fields, .. } => fields
@@ -2838,7 +3226,9 @@ fn contains_alternatives(expression: &OriginExpression) -> bool {
         OriginExpressionKind::Binary { left, right, .. } => {
             contains_alternatives(left) || contains_alternatives(right)
         }
-        OriginExpressionKind::Concat { parts } | OriginExpressionKind::Table { entries: parts } => {
+        OriginExpressionKind::Concat { parts }
+        | OriginExpressionKind::Table { entries: parts }
+        | OriginExpressionKind::LoopVariable { over: parts, .. } => {
             parts.iter().any(contains_alternatives)
         }
         OriginExpressionKind::TableLiteral { fields, .. } => fields
@@ -2863,7 +3253,9 @@ fn expression_size(expression: &OriginExpression) -> (usize, usize) {
                 left_nodes.saturating_add(right_nodes).saturating_add(1),
             )
         }
-        OriginExpressionKind::Concat { parts } | OriginExpressionKind::Table { entries: parts } => {
+        OriginExpressionKind::Concat { parts }
+        | OriginExpressionKind::Table { entries: parts }
+        | OriginExpressionKind::LoopVariable { over: parts, .. } => {
             let mut depth = 0usize;
             let mut nodes = 1usize;
             for part in parts {
@@ -2907,6 +3299,7 @@ fn retained_nodes(expression: &OriginExpression) -> usize {
         }
         OriginExpressionKind::Concat { parts }
         | OriginExpressionKind::Table { entries: parts }
+        | OriginExpressionKind::LoopVariable { over: parts, .. }
         | OriginExpressionKind::Alternatives { options: parts } => {
             parts.iter().map(retained_nodes).sum()
         }
@@ -2955,6 +3348,23 @@ fn same_shape(left: &OriginExpression, right: &OriginExpression) -> bool {
             OriginExpressionKind::Alternatives { options: l },
             OriginExpressionKind::Alternatives { options: r },
         ) => all(l, r),
+        (
+            OriginExpressionKind::LoopVariable {
+                loop_id: left_id,
+                loop_kind: left_kind,
+                variable_index: left_index,
+                over: left_over,
+            },
+            OriginExpressionKind::LoopVariable {
+                loop_id: right_id,
+                loop_kind: right_kind,
+                variable_index: right_index,
+                over: right_over,
+            },
+        ) => {
+            (left_id, left_kind, left_index) == (right_id, right_kind, right_index)
+                && all(left_over, right_over)
+        }
         (
             OriginExpressionKind::TableLiteral {
                 fields: left_fields,
@@ -3010,7 +3420,10 @@ fn contains_table(expression: &OriginExpression) -> bool {
         OriginExpressionKind::Binary { left, right, .. } => {
             contains_table(left) || contains_table(right)
         }
-        OriginExpressionKind::Concat { parts } => parts.iter().any(contains_table),
+        OriginExpressionKind::Concat { parts }
+        | OriginExpressionKind::LoopVariable { over: parts, .. } => {
+            parts.iter().any(contains_table)
+        }
         OriginExpressionKind::Alternatives { options } => options.iter().any(contains_table),
         _ => false,
     }
@@ -3049,6 +3462,10 @@ fn union_expression_evidence(left: &mut OriginExpression, right: &OriginExpressi
         | (
             OriginExpressionKind::Table { entries: left },
             OriginExpressionKind::Table { entries: right },
+        )
+        | (
+            OriginExpressionKind::LoopVariable { over: left, .. },
+            OriginExpressionKind::LoopVariable { over: right, .. },
         ) => {
             for (left, right) in left.iter_mut().zip(right) {
                 union_expression_evidence(left, right);

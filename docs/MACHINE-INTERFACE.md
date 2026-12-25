@@ -51,6 +51,7 @@ Available schema names are:
 - `cfg`
 - `callees`
 - `callgraph`
+- `calls`
 - `origins`
 - `xrefs`
 - `query`
@@ -661,6 +662,44 @@ prototype. JSON uses the `callgraph` schema. JSONL and recursive export use
 `call_relation` records. These bytecode-local relations do not assert runtime
 reachability, execution order, or immunity from unobserved external mutation.
 
+### `calls`
+
+`luad calls PATH... [--to NAME]... [--unnamed] [--computed] [--input-list FILE]` lists calls
+in Lua 5.1 files. A folder is searched for files that start like compiled Lua, with or
+without a `#!` line. Symbolic links inside it are not followed. Without `--to` it lists
+every call.
+
+A name matches whole parts from the end, so `exec` finds `luci.sys.exec` but not
+`fork_exec`. `matched` says how sure the match is:
+
+- `name`: the function is read from that name, according to `callees` or, where that has no
+  answer, `origins`. It says which name was read, not that the program left the standard
+  function in place.
+- `one-of`: a branch chooses the function, and this name is one of the choices.
+- `last-part`: only the last part is known, as in `x.execute(...)` where `x` is not resolved.
+- `argument`: a function read from that name is passed on, as in `pcall(os.execute, cmd)`, or
+  is one of the values a branch can pass on.
+- `unnamed`: the function has no known name. Listed only with `--unnamed`. Either
+  way, `unnamed` in the file record counts these calls by what is known about the function,
+  such as `parameter`, `call-result`, `loop-variable` or `numbered-field` for `t[1](...)`.
+  Each could be a call to the name.
+
+`expression` joins the callee with its `origins`, so results of other calls appear in
+place. It looks like Lua but is not source: `param[0]` is the first parameter of the
+calling function, `0/1:param[0]` belongs to another function, `<a | b>` means either value
+can arrive, `<item 2 of ipairs(t)>` is the second variable of a `for` loop, `<number from 1.0
+to #t>` is the variable of a numeric one, and `<dynamic-key>` and similar are the reasons `origins` gives for an unknown
+value. After 2,000 bytes it is cut and ends in `…`. `argument_window` has the full tree.
+`constant_arguments` is true when every argument is a constant; `--computed` leaves those
+calls out.
+
+Formats are `text` and `jsonl`. JSONL writes a `call` record per call, a `file` record after
+each file's calls, and one `summary` at the end. A file or folder that can't be read has
+`error` in its `file` record. A folder given by name is searched even if the name is a
+symbolic link, and one run looks at up to 1,000,000 files, folders and links inside the
+folders it is given. A name in `--to` can have up to 1,000 bytes. The exit code is 0 if at
+least one file was read.
+
 ### `callers`
 
 `luad callers TARGET --proto PATH [CORPUS...] [--input-list FILE]
@@ -739,7 +778,18 @@ be the table, and a write to the table under a key that is not a constant. A tab
 field left to report carries no contents at all, and a field that holds a table which may have
 changed since is `unknown`. A call that cannot reach the table leaves its other fields as they
 were, but luad does not check whether it could reach a table inside one, so it forgets what those
-hold. When bounded definitions reach a control-flow join, `alternatives`
+hold. A list that no other register, table, closure or variable refers to keeps its entries
+across a call, except entries that are tables. A list such as `{a, f()}` ends in an
+`open-result-window` entry, which stands for every value of the call or `...` named in its
+evidence.
+
+A `loop-variable` names the loop by the ID of its `FORPREP` or `TFORLOOP`. For `loop_kind:
+numeric`, `over` holds the start, limit and step. For `generic` it holds the iterator and its
+state, or only the iterator when one call such as `pairs(t)` returned both, and
+`variable_index` counts the declared variables from 0. Registers that are neither parameters
+nor written yet are `nil`, as Lua sets them.
+
+When bounded definitions reach a control-flow join, `alternatives`
 emits a deduplicated, deterministically ordered list of candidate origin expressions
 with reaching evidence. Structurally equal options are deduplicated with their evidence
 unioned. An option may itself be `unknown` carrying its own reason: a join with one bounded

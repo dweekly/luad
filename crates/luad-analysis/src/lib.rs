@@ -4,6 +4,7 @@ mod call_frame;
 pub mod callees;
 pub mod callers;
 pub mod callgraph;
+pub mod calls;
 pub mod capture_mutation;
 pub mod cfg;
 mod closure_writes;
@@ -13,6 +14,7 @@ mod later_writes;
 pub mod linking;
 mod merge_tree;
 pub mod origins;
+mod private_tables;
 pub mod prototype_identity;
 pub mod query;
 mod trusted_init;
@@ -33,6 +35,7 @@ pub use callgraph::{
     CallRelationBasis, CallRelationFact, CallRelationResolution, CallRelationUnresolvedReason,
     ChunkCallRelationAnalysis,
 };
+pub use calls::{list_calls, CallListing, CallNameMatch, ListedCall, MAX_CALL_NAME};
 pub use cfg::{BasicBlock, CfgEdge, CfgEdgeKind, ControlFlowGraph};
 pub use diff::{diff_chunks, ChunkDiff, InstructionDiff, ProtoDiff};
 pub use linking::{
@@ -45,8 +48,9 @@ pub use linking::{
 };
 pub use origins::{
     analyze_chunk_origins, has_unknown, CallArgumentWindow, CallOriginFact, ChunkOriginAnalysis,
-    FixedArgumentOrigin, OriginAnalysis, OriginExpression, OriginExpressionKind, OriginLiteral,
-    OriginUnknownReason, ParameterFieldAccess, ParameterFieldFact, TableLiteralField,
+    FixedArgumentOrigin, LoopKind, OriginAnalysis, OriginExpression, OriginExpressionKind,
+    OriginLiteral, OriginUnknownReason, ParameterFieldAccess, ParameterFieldFact,
+    TableLiteralField,
 };
 pub use prototype_identity::{
     analyze_chunk_prototype_identities, analyze_chunk_prototype_identities_v1,

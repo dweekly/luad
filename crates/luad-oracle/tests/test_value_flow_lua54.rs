@@ -76,6 +76,14 @@ fn show(value: &OriginExpression) -> String {
                 parts.iter().map(show).collect::<Vec<_>>().join("..")
             )
         }
+        OriginExpressionKind::LoopVariable {
+            variable_index,
+            over,
+            ..
+        } => {
+            let over: Vec<_> = over.iter().map(show).collect();
+            format!("item {variable_index} of {}", over.join(", "))
+        }
         OriginExpressionKind::Table { entries } => {
             let entries: Vec<_> = entries.iter().map(show).collect();
             format!("{{{}}}", entries.join(", "))
