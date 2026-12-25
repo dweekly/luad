@@ -139,6 +139,12 @@ impl Held {
                 self.share(one(operands[1]));
                 moved = operands[0].zip(operands[1]);
             }
+            // In Lua 5.4 this copies the first value from the iterator, unless it is `nil`.
+            "TFORLOOP" if runs_functions_from(instruction).is_none() => {
+                let register = |offset| operands[0].and_then(|r| r.checked_add(offset));
+                self.share(one(register(4)));
+                moved = register(2).zip(register(4));
+            }
             // The object goes to the register after the method.
             "GETTABLE" | "SELF" => {
                 runs_metamethod = !is_plain(self, operands[1]);
@@ -216,8 +222,8 @@ impl Held {
         if let Some(start) = runs_functions_from(instruction) {
             written = written.union(IndexSet::range(start, u8::MAX));
         }
-        if name == "TESTSET" {
-            // It may leave what the register held.
+        if matches!(name, "TESTSET" | "TFORLOOP") {
+            // They may leave what the register held.
             self.always = self.always.intersection(written.complement());
         } else {
             self.keep(written.complement());
@@ -236,8 +242,11 @@ impl Held {
                 if source.changeable.contains(from) {
                     self.changeable.insert(to);
                 }
-                // `from` is shared, so `to` counts as escaped if that does.
                 self.share(IndexSet::range(to, to));
+                // `from` itself may be overwritten.
+                if source.with_escaped.contains(from) {
+                    self.escape(IndexSet::range(to, to));
+                }
             }
         }
         changed
@@ -273,10 +282,6 @@ fn can_run_metamethod(name: &str) -> bool {
             | "VARARG"
             | "VARARGPREP"
             | "EXTRAARG"
-            // The operator before one of these counts.
-            | "MMBIN"
-            | "MMBINI"
-            | "MMBINK"
     )
 }
 

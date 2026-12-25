@@ -319,7 +319,8 @@ facts, except that a call discards the value of a local that an inner function m
 changed. The [call-frame tests](crates/luad-oracle/tests/test_symbolic_callees_lua51.rs)
 show the cases. All of these are static facts that hold only under the normal Lua VM
 calling rules and luad's assumptions about name lookup. Changes made from C, through
-reflection or the debug library, and anything a metamethod might do, aren't covered.
+reflection or the debug library aren't covered. For metamethods, only what they might do to
+a table that the function made is.
 Capture analysis can also get less precise after a closed-over variable's register is
 reused. None of these records promise that a call actually happens at run time.
 
