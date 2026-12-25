@@ -735,7 +735,7 @@ What to know about the result:
   values can have the same reason.
 - It leaves out the call that a `for x in iterator do` loop makes to its iterator.
 - Not every line is a mistake. Decompilers write one call in both branches of an `if`, fill a
-  table one entry at a time instead of in `{...}`, or write `f(a, x)` for `a:f(x)`. Read the
+  table one entry at a time instead of in `{...}`, or write `a.f(a, x)` for `a:f(x)`. Read the
   original with `luad disasm` before you call a line a mistake.
 - `<unreachable>` marks calls that can't run. A decompiler may leave those out.
 - The original can be a router's own file, if it is in a format `luad` reads, such as OpenWrt's

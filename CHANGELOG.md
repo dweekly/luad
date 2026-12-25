@@ -85,6 +85,11 @@ is promoted to a supported tier and no interface carries a compatibility promise
   `os.execute(cmd)` runs `"ls"`. Any call made once such a function exists now makes the
   variable `mutable-capture`, until it is assigned again. Targets of calls and links between
   files had the same fault.
+- `origins` no longer reports a field written after another function could reach the table, as in
+  `setmetatable(t, mt) t.a = 1 f(t)`. A `__newindex` can store something else, so luad could be
+  wrong. In 665 ordinary scripts that leaves out the contents of 3 tables in 33,399 calls.
+- `origins` leaves out `incomplete` for a table that is fully known although a field was written
+  twice, or although another table holds it too.
 - `origins` no longer shows what a table held before something else may have changed it: a call
   that can reach it through a closure or another table, a write through a value loaded from
   elsewhere, or a write under an unknown key. What was computed from the table earlier, such as

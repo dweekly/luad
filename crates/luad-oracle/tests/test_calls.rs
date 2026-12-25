@@ -906,7 +906,7 @@ fn a_table_stored_by_unusual_code_is_not_private() {
 fn a_table_that_holds_itself_is_not_described_inside() {
     assert_eq!(
         sinks("local t = {} local o = {t} t.k = o t.x = 'a' sink(t)"),
-        [r#"sink({k = {<unsupported-value>}, x = "a", <more>})"#]
+        [r#"sink({k = {<unsupported-value>}, x = "a"})"#]
     );
     assert_eq!(
         sinks("local i = {} local t = {i, 'a'} local function g() return t end i.k = 1 sink(t)"),

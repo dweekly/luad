@@ -237,15 +237,14 @@ struct TableScan {
     lost: bool,
     /// Whether some field could not be described.
     incomplete: bool,
-    /// The last point at which something outside this prototype may have changed the table: a
-    /// call that can reach it, or a store to a global or an upvalue. A field written before
-    /// that point is not a fact at a later call, because the holder may have written to the
-    /// same key, so only fields written after it survive. This is tracked apart from
-    /// `incomplete`, which means a field could not be reconstructed: a consumer reading
+    /// The last point at which any field may have changed: a write with an unknown key, or one
+    /// to a register that may hold this table too. A field written before that point is not a
+    /// fact at a later call, so only fields written after it survive. This is tracked apart
+    /// from `incomplete`, which means a field could not be reconstructed: a consumer reading
     /// fields alongside `incomplete` reasonably takes the fields it was given as known and
     /// only the absent ones as missing, so a possibly-overwritten value must not be one of
     /// the fields it was given.
-    last_escape_pc: Option<usize>,
+    last_unknown_write: Option<usize>,
     /// Whether something other than a register refers to the table: another table, a closure,
     /// a global, an upvalue or a callee. From then on, any call may change it.
     reachable_elsewhere: bool,
@@ -280,7 +279,7 @@ impl TableScan {
             next,
             lost: false,
             incomplete: false,
-            last_escape_pc: None,
+            last_unknown_write: None,
             reachable_elsewhere: false,
             aliases: register.map_or_else(IndexSet::default, |r| IndexSet::range(r, r)),
             possible_aliases: IndexSet::default(),
@@ -319,7 +318,6 @@ impl TableScan {
                     .any(|r| r > dest && (variable || read.contains(&usize::from(r))))
                 {
                     self.reachable_elsewhere = true;
-                    self.incomplete = true;
                 }
                 if self.aliases.contains(dest) {
                     let Some(Stored::Entries {
@@ -341,7 +339,7 @@ impl TableScan {
         if matches!(inst.mnemonic.as_str(), "SETTABLE" | "SETLIST") {
             if let Some(dest) = register_operand(inst, 0).filter(|&r| !self.aliases.contains(r)) {
                 if self.possible_aliases.contains(dest) {
-                    self.last_escape_pc = Some(pc);
+                    self.last_unknown_write = Some(pc);
                 }
                 let created = self.newer_tables.get(&dest).copied();
                 self.nested.retain(|(key, stored_pc)| {
@@ -403,15 +401,14 @@ impl TableScan {
                             }
                         }
                         // The key may be that of any field written before.
-                        _ => self.last_escape_pc = Some(pc),
+                        _ => self.last_unknown_write = Some(pc),
                     }
                 }
                 // Another table now holds this one, as a key or as a value.
-                for (position, operand) in inst.operands.iter().enumerate().skip(1) {
+                for operand in inst.operands.iter().skip(1) {
                     if matches!(operand, TypedOperand::Register { index } if self.aliases.contains(*index))
                     {
                         self.reachable_elsewhere = true;
-                        self.incomplete |= position == 2;
                     }
                 }
             }
@@ -445,7 +442,7 @@ impl TableScan {
         // The table in the upvalue may be this one, or one that a field holds.
         if inst.mnemonic == "SETTABUP" {
             if self.reachable_elsewhere {
-                self.last_escape_pc = Some(pc);
+                self.last_unknown_write = Some(pc);
             }
             for (key, _) in self.nested.drain(..) {
                 forget_nested_table(&mut self.fields, &key, inst);
@@ -459,7 +456,7 @@ impl TableScan {
             if let Some(src) = register_operand(inst, 0) {
                 if self.aliases.contains(src) {
                     self.reachable_elsewhere = true;
-                    self.last_escape_pc = Some(pc);
+                    self.last_unknown_write = Some(pc);
                 }
             }
         }
@@ -484,8 +481,11 @@ impl TableScan {
                 .any(|register| captured.contains(register));
             // A copy in the registers the callee gets may still be there afterwards.
             self.reachable_elsewhere |= self.aliases.iter().any(|register| register >= start);
+            // What ran may have changed any field, and may have given the table a `__newindex`
+            // that changes what is written from here on.
             if self.reachable_elsewhere {
-                self.last_escape_pc = Some(pc);
+                self.lost = true;
+                return;
             }
             for (key, _) in self.nested.drain(..) {
                 forget_nested_table(&mut self.fields, &key, inst);
@@ -621,7 +621,6 @@ impl TableScan {
             if let Some(held) = held.filter(|held| *held != key) {
                 self.fields.remove(&held);
                 self.nested.retain(|(key, _)| *key != held);
-                self.incomplete = true;
             }
         }
         let Some(mut value) = value else {
@@ -636,7 +635,6 @@ impl TableScan {
             forget_tables(Arc::make_mut(&mut value), &is_this, inst);
         }
         let replaces = self.fields.contains_key(&key);
-        self.incomplete |= replaces;
         if self.fields.len() >= MAX_TABLE_FIELDS && !replaces {
             self.incomplete = true;
             return;
@@ -711,18 +709,16 @@ impl TableScan {
         let kept: Vec<(&OriginLiteral, &FollowedField)> = self
             .fields
             .iter()
-            .filter(|(_, field)| self.last_escape_pc.is_none_or(|escape| field.pc > escape))
+            .filter(|(_, field)| self.last_unknown_write.is_none_or(|write| field.pc > write))
             .collect();
-        // Nothing left to say after an escape, so the dataflow's own conservative answer across
-        // that call stands instead of an empty table that would read as an empty table.
-        if self.last_escape_pc.is_some() && kept.is_empty() {
+        // With no field left, the dataflow's own answer stands. This one would read as an
+        // empty table.
+        if self.last_unknown_write.is_some() && kept.is_empty() {
             return None;
         }
-        // The escape itself makes the contents incomplete, not merely the dropping of a
-        // field: the holder may have added a key this prototype never writes, so the fields
-        // that do survive are a subset of the table and not a description of it.
+        // The write may have added a key that no other one here has.
         let incomplete =
-            self.incomplete || self.last_escape_pc.is_some() || steps > MAX_TABLE_SCAN_STEPS;
+            self.incomplete || self.last_unknown_write.is_some() || steps > MAX_TABLE_SCAN_STEPS;
         let is_list = !self.seen_settable && !self.fields.is_empty();
         // The dataflow says what remains of a list, or that the table is empty.
         if (is_list && incomplete) || (!self.seen_settable && !is_list && !incomplete) {

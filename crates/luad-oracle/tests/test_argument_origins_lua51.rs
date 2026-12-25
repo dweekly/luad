@@ -160,10 +160,11 @@ fn test_origin_matrix_histogram_and_cardinality_are_pinned() {
             ("literal", 13),
             ("parameter", 6),
             ("prototype", 1),
-            ("table-literal", 6),
+            ("table-literal", 5),
             ("unary", 3),
             // One is `dynamic_table`: `[parameter]` may have replaced its only known field.
-            ("unknown", 7),
+            // Another is `escaped_table`, which `producer` may have changed.
+            ("unknown", 8),
         ])
     );
 }
@@ -758,57 +759,17 @@ fn test_constant_key_table_literal_origins_emit_table_literal_expression() {
     assert!(!fields[1].evidence.is_empty());
     assert!(!complete.evidence.is_empty());
 
-    // 2. Dynamic key table: incomplete: true, field "a" retained
-    let dynamic = table_literals
-        .iter()
-        .find(|origin| match &origin.kind {
-            OriginExpressionKind::TableLiteral { fields, incomplete } => {
-                *incomplete
-                    && fields.len() == 1
-                    && matches!(&fields[0].key, OriginLiteral::String { value } if value.as_str() == "a")
-            }
-            _ => false,
-        })
-        .expect("dynamic key table literal");
-    assert!(matches!(
-        dynamic.kind,
-        OriginExpressionKind::TableLiteral {
-            incomplete: true,
-            ..
+    // 2. The fixture writes `b = "y"` after `producer(escaped_table)`. The callee may have
+    // given the table a `__newindex`, so not even that field is a fact at the sink.
+    let escaped = table_literals.iter().any(|origin| match &origin.kind {
+        OriginExpressionKind::TableLiteral { fields, .. } => {
+            matches!(&fields[..], [only] if matches!(&only.key, OriginLiteral::String { value } if value.as_str() == "b"))
         }
-    ));
+        _ => false,
+    });
+    assert!(!escaped, "a field written after the escape was reported");
 
-    // 3. Post-construction escape: incomplete: true, field [b] only.
-    //
-    // The fixture writes `a` before `producer(escaped_table)` and `b` after it. Once the
-    // callee holds the table it may write any key, so `a = "x"` is not a fact at the sink
-    // and must not be reported as one; `b = "y"` is the last write to its key and is. The
-    // dropped field is what `incomplete` reports. Reporting both with `incomplete: true`
-    // reads as "these two are known, others may be missing", which is the one wrong answer
-    // a later reader cannot detect.
-    let escaped = table_literals
-        .iter()
-        .find(|origin| match &origin.kind {
-            OriginExpressionKind::TableLiteral { fields, incomplete } => {
-                *incomplete
-                    && fields.len() == 1
-                    && matches!(&fields[0].key, OriginLiteral::String { value } if value.as_str() == "b")
-            }
-            _ => false,
-        })
-        .expect("escaped table literal keeping only the field written after the escape");
-    let OriginExpressionKind::TableLiteral { fields, .. } = &escaped.kind else {
-        unreachable!("filtered above")
-    };
-    assert!(matches!(
-        &fields[0].value.kind,
-        OriginExpressionKind::Literal {
-            value: OriginLiteral::String { value },
-            ..
-        } if value.as_str() == "y"
-    ));
-
-    // 4. Aliased table: fields [a, b], incomplete: false
+    // 3. Aliased table: fields [a, b], incomplete: false
     let aliased = table_literals
         .iter()
         .filter(|origin| match &origin.kind {
@@ -828,31 +789,22 @@ fn test_constant_key_table_literal_origins_emit_table_literal_expression() {
         .count();
     assert!(aliased >= 1, "must find aliased table literal");
 
-    // 5. Overwrite / conflicting writes: incomplete: true, field "a" = "second"
-    let overwrite = table_literals
-        .iter()
-        .find(|origin| match &origin.kind {
-            OriginExpressionKind::TableLiteral { fields, incomplete } => {
-                *incomplete
-                    && fields.len() == 1
-                    && matches!(
-                        &fields[0].value.kind,
-                        OriginExpressionKind::Literal {
-                            value: OriginLiteral::String { value },
-                            ..
-                        } if value.as_str() == "second"
-                    )
-            }
-            _ => false,
-        })
-        .expect("overwrite table literal");
-    assert!(matches!(
-        overwrite.kind,
-        OriginExpressionKind::TableLiteral {
-            incomplete: true,
-            ..
+    // 4. A field written twice has its second value, and nothing else is missing.
+    let overwrite = table_literals.iter().any(|origin| match &origin.kind {
+        OriginExpressionKind::TableLiteral { fields, incomplete } => {
+            !incomplete
+                && fields.len() == 1
+                && matches!(
+                    &fields[0].value.kind,
+                    OriginExpressionKind::Literal {
+                        value: OriginLiteral::String { value },
+                        ..
+                    } if value.as_str() == "second"
+                )
         }
-    ));
+        _ => false,
+    });
+    assert!(overwrite, "overwrite table literal");
 }
 
 #[test]
@@ -1753,25 +1705,23 @@ fn test_a_table_whose_fields_predate_an_escape_reports_no_contents() {
 }
 
 #[test]
-fn test_a_field_written_after_an_escape_is_still_reported() {
+fn test_a_field_written_after_an_escape_is_not_reported() {
     let analysis = analyze_chunk_origins(&table_escape_chunk());
 
-    // `mutate(t); t.mode = "0755"; sink(t)`. The write happens after the callee could have
-    // touched the table, so it is the last write to its key and remains a fact. Dropping it
-    // too would make the escape rule blanket rather than exact.
-    let partial = last_argument_in(&analysis, "0/1");
-    let OriginExpressionKind::TableLiteral { fields, incomplete } = &partial.kind else {
-        panic!("expected a table literal, got {partial:?}");
-    };
-    assert!(
-        *incomplete,
-        "a dropped field is an unreconstructed field: {partial:?}"
-    );
-    assert_eq!(fields.len(), 1, "got {fields:?}");
-    assert!(
-        matches!(&fields[0].key, OriginLiteral::String { value } if value.as_str() == "mode"),
-        "only the post-escape write survives, got {fields:?}"
-    );
+    // `mutate(t); t.mode = "0755"; sink(t)`, with and without a field written before. If
+    // `mutate` gives the table a `__newindex`, the write puts there whatever that one likes.
+    for prototype in ["0/1", "0/2"] {
+        let origin = last_argument_in(&analysis, prototype);
+        assert!(
+            matches!(
+                origin.kind,
+                OriginExpressionKind::Unknown {
+                    reason: OriginUnknownReason::UnsupportedValue
+                }
+            ),
+            "{prototype}: {origin:?}"
+        );
+    }
 }
 
 #[test]
@@ -2012,31 +1962,6 @@ fn test_a_write_through_a_register_key_is_not_a_parameter_field() {
     assert_eq!(
         parameter_contract_of(&analysis, "0/6"),
         vec!["write parameter[0].mode"]
-    );
-}
-
-#[test]
-fn test_an_escaped_table_is_incomplete_even_when_no_field_was_dropped() {
-    let analysis = analyze_chunk_origins(&table_escape_chunk());
-
-    // `local t = {}; mutate(t); t.mode = "0755"; sink(t)`. Every recorded field postdates the
-    // escape, so the retention step drops nothing -- but the callee may have added a key this
-    // prototype never writes, so the surviving fields are a subset of the table and not a
-    // description of it. Keying `incomplete` off whether a field was dropped reports this as
-    // a complete table, which is a stronger claim than was made before the retention step
-    // existed.
-    let partial = last_argument_in(&analysis, "0/2");
-    let OriginExpressionKind::TableLiteral { fields, incomplete } = &partial.kind else {
-        panic!("expected a table literal, got {partial:?}");
-    };
-    assert_eq!(fields.len(), 1, "got {fields:?}");
-    assert!(
-        matches!(&fields[0].key, OriginLiteral::String { value } if value.as_str() == "mode"),
-        "got {fields:?}"
-    );
-    assert!(
-        *incomplete,
-        "the escape itself makes the contents incomplete: {partial:?}"
     );
 }
 
@@ -2717,10 +2642,22 @@ fn a_table_that_nothing_else_can_change_keeps_its_fields() {
         let expected = (vec![("x".to_string(), "literal")], true);
         assert_eq!(table_at_sink(before), expected, "{before}");
     }
-    // Written after the last moment that something else could have run.
-    let (fields, complete) = table_at_sink("local t = {x = 1} G = t change() t.y = 2");
+    // Written after a call that could have given the table a `__newindex`.
+    for before in [
+        "local t = {x = 1} G = t change() t.y = 2",
+        "local t = {'a'} setmetatable(t, mt) t.y = 2",
+        "local t = {} setmetatable(t, mt) t[1] = 2",
+    ] {
+        assert_eq!(table_at_sink(before), (Vec::new(), false), "{before}");
+    }
+    // Written after a key that may be any. No function has seen the table.
+    let (fields, complete) = table_at_sink("local t = {x = 1} t[key] = 2 t.y = 2");
     assert_eq!(fields, [("y".to_string(), "literal")]);
     assert!(!complete);
+    // Another table holds it, and nothing ran since.
+    let (fields, complete) = table_at_sink("local t = {x = 1} local other = {t}");
+    assert_eq!(fields, [("x".to_string(), "literal")]);
+    assert!(complete);
 }
 
 #[test]
@@ -2917,10 +2854,9 @@ fn a_table_that_holds_itself_is_not_described_inside_itself() {
         let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
         let analysis = analyze_chunk_origins(&chunk);
         let origins = fixed_origins(&analysis);
-        let OriginExpressionKind::TableLiteral { fields, incomplete } = &origins[0].kind else {
+        let OriginExpressionKind::TableLiteral { fields, .. } = &origins[0].kind else {
             panic!("table literal: {source}");
         };
-        assert!(incomplete, "{source}");
         assert!(luad_analysis::has_unknown(&fields[0].value), "{source}");
     }
 }

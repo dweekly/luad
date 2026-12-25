@@ -774,21 +774,21 @@ alternatives across bounded definitions, and Lua unary and binary operations. `M
 remains an opcode fact with both operands; callers may recognize a string-format
 convention without `luad` asserting runtime formatting semantics. Constant-key table
 literals emit deterministically ordered fields and retain partial reconstruction with
-`incomplete: true`. Once something other than a register refers to the table, any later call
-may have changed it. That is so when the table was passed to a callee, captured by a closure, or
-stored in a global, an upvalue or another table. Only fields written after the last such call
-are reported, and the contents are `incomplete` whether or not a field was dropped, since the
-holder may have added a key this prototype never writes. Storing the table in a global or an
-upvalue counts as such a call. So does a write through a value loaded from elsewhere, which may
-be the table, and a write to the table under a key that is not a constant. A table with no
-field left to report carries no contents at all, and a field that holds a table which may have
-changed since is `unknown`. A call that cannot reach the table leaves its other fields as they
+`incomplete: true`. Once something other than a register refers to the table, no field of it
+is reported after the next call, which may have changed it or given it a `__newindex` that
+changes what is written later. Something else refers to it when it was passed to a callee,
+captured by a closure, or stored in a global, an upvalue or another table. A write with a key
+that is not a constant, or through a value loaded from elsewhere that may be the table, can
+change any field, so only fields written after it are reported, and the contents are
+`incomplete`. So does storing the table in a global or an upvalue. A field that holds a table
+which may have changed since is `unknown`. A call that cannot reach the table leaves its other fields as they
 were, but luad does not check whether it could reach a table inside one, so it forgets what those
 hold. A list that no other register, table, closure or variable refers to keeps its entries
 across a call, except entries that are tables. A table that has both a list and other
 fields is a `table-literal`, whose list entries have integer keys from 1 in every Lua version,
 and is `incomplete` when the list ends in a call or `...`. A table built in the same block is
-described inside another one unless that would make the outer table too large to describe. A list such as `{a, f()}` ends in an
+described inside another one if it nests at most 8 deep, has at most 256 parts, and does not
+make the outer table too large to describe. A list such as `{a, f()}` ends in an
 `open-result-window` entry, which stands for every value of the call or `...` named in its
 evidence.
 
