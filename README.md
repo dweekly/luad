@@ -13,14 +13,21 @@
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License: MIT OR Apache-2.0"></a>
 </p>
 
-`luad` reads compiled Lua bytecode and tells you what's in it: the exact format it was
-built for, its instructions, constants and closure bindings, and where each of those
-sits in the original bytes. It's a Rust command-line tool and library, written without
-`unsafe` code, and it handles the nonstandard Lua chunks that turn up in router and other
-embedded firmware.
+`luad` answers two questions about a compiled Lua file: which functions does it
+call, and which calls did your decompiler leave out? It reads the bytecode itself, in the
+standard format and in the changed formats that many routers use.
 
-It doesn't decompile. If you want source code back from a router's Lua and your decompiler
-refuses the file, `luad convert` can usually write a standard copy for it to read.
+- **Find calls.** `luad callees` lists the calls in a file and, where it can tell, the function
+  called. `luad origins` shows what it can tell about the arguments. See
+  [Find the commands a file runs](#find-the-commands-a-file-runs).
+- **Check decompiled source.** Compile the source again and compare its calls with the
+  original's. See [Check what a decompiler left out](#check-what-a-decompiler-left-out).
+- **Open files your decompiler refuses.** `luad convert` writes a standard copy. See
+  [Decompile a router's Lua](#decompile-a-routers-lua).
+
+For your own scripts, `luad` gives each file's instructions, constants and calls as JSON, with
+where each one sits in the original bytes. It's a Rust command-line tool and library, written
+without `unsafe` code. It doesn't decompile, so you still need a decompiler for source code.
 
 ## Status: 0.6.0, experimental
 
@@ -119,16 +126,35 @@ luad disasm chunk.luac --raw --effects      # faithful listing with byte provena
 luad validate chunk.luac --strict           # structural and VM-invariant checks
 luad explain chunk.luac 'proto:0:pc:3'      # explain one instruction
 luad export firmware/*.lua --format jsonl   # deterministic batch export
-luad calls rootfs/ --to os.execute          # every call to a function, with its arguments
+luad calls rootfs/ --to os.execute          # calls to a function, with arguments (not in 0.6.0)
 luad convert chunk.luac -o copy.luac        # a copy that decompilers can read
 luad convert rootfs/ -o copies/             # the same for a whole folder
 luad diagnostics L51-REG-SPAN-001           # look up a diagnostic code
 ```
 
-### List the commands a firmware runs
+### Find the commands a file runs
 
-`calls` answers "which commands does this firmware run?" without decompiling anything. Give
-it a folder and one or more function names. It isn't in 0.6.0: until the next release,
+This is LuCI's [`nft-qos.lua`](tests/corpus/luci-23.05/applications/luci-app-nft-qos/luasrc/controller/nft-qos.lua),
+built with OpenWrt's compiler and without debug information:
+
+```console
+$ luad callees nft-qos.luac | grep popen
+proto:0/1:pc:13 CALL     R(2) GlobalLabel:io.popen [proto:0/1:pc:7, proto:0/1:pc:8]
+proto:0/1:pc:22 CALL     R(2) GlobalLabel:io.popen [proto:0/1:pc:16, proto:0/1:pc:17]
+$ luad origins nft-qos.luac | grep -A 1 'proto:0/1:pc:13 '
+proto:0/1:pc:13 CALL     R(2)
+  arg[0] R(3) <- CONCAT("nft list chain inet nft-qos-monitor ", proto:0/1:parameter[1], " 2>/dev/null")
+```
+
+`proto:0/1:pc:13` is instruction 13 of the main code's second function, and `parameter[1]` is
+that function's second parameter. `luad callers nft-qos.luac --proto 0/1` shows who calls it. When `luad` can't tell
+which function is called, or where a value comes from, it gives the reason. These commands work
+on Lua 5.1 only.
+
+### List such calls in a whole firmware
+
+`luad calls` lists the calls to functions you name, in a file or a whole folder, each with its
+arguments on one line. It isn't in 0.6.0: until the next release,
 [build luad from source](#install).
 
 ```console
@@ -140,6 +166,22 @@ $ luad calls rootfs/ --to os.execute --to io.popen --to exec
 
 `param[1]` is the second parameter of the function making the call. The text is a
 description of the bytecode, not recovered source. `calls` only works on Lua 5.1 for now.
+
+### Check what a decompiler left out
+
+Decompilers can drop code without saying so. To check one, compile its source and list the
+calls of the original that `luad` can't match in it:
+
+```bash
+calls() { luad callees "$1" | sed -E 's/^[^)]* R\([0-9]+\) //; s/ \[[^[]*$//' | sort; }
+luac5.1 -s -o rebuilt.luac decompiled.lua &&
+  diff <(calls original.luac) <(calls rebuilt.luac) | grep '^<'
+```
+
+[This recipe](docs/examples/RECIPES.md#14-check-a-decompilers-source-against-the-original) has
+an example and says what the check misses, so no output isn't proof. If `luad` reports an error,
+ignore the result. A script over `luac -l` can do the same for files
+that ordinary `luac` reads.
 
 ### Decompile a router's Lua
 

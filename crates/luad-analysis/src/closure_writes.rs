@@ -6,7 +6,6 @@ use luad_core::{EffectTarget, ProtoPath, SemanticInstruction, TypedOperand};
 
 use crate::call_frame::invalidation_start;
 use crate::later_writes::IndexSet;
-use crate::private_tables::PrivateTables;
 use crate::ControlFlowGraph;
 
 /// For every call of one function, the registers that a closure existing by then captured.
@@ -49,9 +48,9 @@ pub(crate) struct Captures<'a, T> {
     pub(crate) upvalues: &'a BTreeMap<u8, T>,
     /// The function's own variables that its calls may change.
     pub(crate) closure_writes: &'a ClosureWrites,
-    /// Tables of the function that its calls cannot reach. The callee analysis leaves it empty,
-    /// because it does not follow tables.
-    pub(crate) private_tables: &'a PrivateTables,
+    /// The registers that any closure of the function keeps. The callee analysis leaves it
+    /// empty, because it does not follow tables.
+    pub(crate) captured: IndexSet,
     /// Whether a limit stopped the search for the closures that change variables.
     pub(crate) limited: bool,
 }
