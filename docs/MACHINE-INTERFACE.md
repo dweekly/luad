@@ -690,6 +690,10 @@ symbolic link, and one run looks at up to 1,000,000 files, folders and links ins
 folders it is given. A name in `--to` can have up to 1,000 bytes. The exit code is 0 if at
 least one file was read.
 
+`limited_calls` in the `file` and `summary` records counts calls whose function or arguments
+may be unknown only because luad reached an analysis limit. Any of them could be a call to the
+name. Text output ends with that number when it isn't 0. The exit code stays 0.
+
 ### `callers`
 
 `luad callers TARGET --proto PATH [CORPUS...] [--input-list FILE]

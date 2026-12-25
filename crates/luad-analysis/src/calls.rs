@@ -13,6 +13,7 @@ use luad_dialect_lua51::roles::{discover_roles_lua51, Lua51PhysicalRole};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::origins::has_unsettled_argument;
 use crate::{
     analyze_chunk_callees, CallArgumentWindow, CallOriginFact, CalleeResolution, LoopKind,
     OriginExpression, OriginExpressionKind, OriginLiteral, OriginUnknownReason, SymbolicPathBasis,
@@ -72,6 +73,9 @@ pub struct CallListing {
     /// Calls whose function has no known name, by what is known instead, such as `parameter`
     /// or `call-result`. Any of them could be a call to a requested name.
     pub unnamed: BTreeMap<String, usize>,
+    /// Calls whose function or arguments may be unknown only because an analysis limit was
+    /// reached. Any of them could be a call to a requested name.
+    pub limited: usize,
 }
 
 /// Whether `path` is `name`, or ends in it after a dot.
@@ -817,7 +821,7 @@ fn match_call(call: &Call<'_>, calls: &Calls<'_>, requested: &[String]) -> Optio
 pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallListing {
     let callees = analyze_chunk_callees(chunk);
     let origins = crate::origins::analyze_origins_with_callees(chunk);
-    let origins: HashMap<&StableId, &CallOriginFact> = origins
+    let origin_facts: HashMap<&StableId, &CallOriginFact> = origins
         .prototypes
         .iter()
         .flat_map(|p| &p.calls)
@@ -827,7 +831,7 @@ pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallLis
         .prototypes
         .iter()
         .flat_map(|p| &p.calls)
-        .filter_map(|fact| Some((fact, *origins.get(&fact.call_id)?)))
+        .filter_map(|fact| Some((fact, *origin_facts.get(&fact.call_id)?)))
         .collect();
     let mut shapes = Shapes::default();
     find_shapes(&chunk.main_proto, &mut shapes);
@@ -849,6 +853,20 @@ pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallLis
     for (fact, origin) in facts {
         let (call, window) = (&calls[&fact.call_id], &origin.argument_window);
         listing.call_sites += 1;
+        let limited_callee = match call.callee {
+            CalleeResolution::Unresolved { reason } => callees.stopped || reason.is_limit(),
+            CalleeResolution::LookupLabel { .. } => callees.stopped,
+            _ => false,
+        };
+        let limited_arguments = match window {
+            CallArgumentWindow::Open { reason, .. } if reason.is_limit() => true,
+            _ => {
+                let mut values = arguments(window).flat_map(choices);
+                (origins.stopped && has_unsettled_argument(window))
+                    || values.any(|value| matches!(value.kind, OriginExpressionKind::Unknown { reason } if reason.is_limit()))
+            }
+        };
+        listing.limited += usize::from(limited_callee || limited_arguments);
         let reason = unnamed_reason(call, &calls);
         let is_unnamed = reason.is_some();
         if let Some(reason) = reason {

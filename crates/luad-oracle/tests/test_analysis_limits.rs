@@ -780,3 +780,17 @@ fn test_describing_the_called_values_for_calls_takes_nothing_from_origins() {
     let last = origins.next_back().expect("a call").to_string();
     assert!(last.contains(r#""display":"x""#), "{last}");
 }
+
+#[test]
+fn test_calls_says_how_many_calls_a_limit_may_have_affected() {
+    for (limit, programs) in below_and_above_each_limit() {
+        for ((before, module), is_above) in programs.iter().zip([false, true]) {
+            let source = program(before, module);
+            let (code, records) = json_lines(&source, &["calls", "--format", "jsonl"]);
+            assert_eq!(code, Some(0));
+            let summary = records.last().expect("a summary");
+            let limited = summary["data"]["limited_calls"].as_u64().expect("a count");
+            assert_eq!(limited > 0, is_above, "{limit}: {limited}");
+        }
+    }
+}
