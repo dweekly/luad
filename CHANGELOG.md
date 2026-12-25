@@ -40,6 +40,13 @@ is promoted to a supported tier and no interface carries a compatibility promise
   calls made `origins -f jsonl` write 20 GB, and it now writes about 70 MB.
 - Indented JSON (`-f json`) puts a list of bytes, such as those of a string, on one line. The
   documents for 125 ordinary files are 14% smaller, and the content is the same.
+- `callers` uses less memory on many files: searching 655 ordinary files takes 22 MB instead of
+  133 MB. Files with very long strings or lists of constants can take twice as long.
+- luad refuses a file whose contents would need more than about 1 GB of memory, with
+  `CORE-LIMIT-006` and exit 5. An 8 MB file of empty constants took 1 GB in every command, and
+  a larger one could take many times that.
+- An invalid string reference in a Lua 5.5 file exits 1, and a string over the length limit
+  exits 5. They were the wrong way round.
 - `origins` treats values that change inside a loop differently: it gives up on one register at
   a time, and never because a loop passes one value around several variables.
 - luad no longer reports the old value of a local variable that an inner function may have
