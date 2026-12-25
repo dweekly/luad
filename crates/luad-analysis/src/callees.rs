@@ -472,6 +472,7 @@ pub fn analyze_callees(
         closure_writes: &closure_writes,
         key_loads: &key_loads,
         captured: IndexSet::default(),
+        handed_tables: None,
         limited: false,
         globals_are_an_upvalue: false,
     };
@@ -1797,6 +1798,7 @@ pub(crate) fn analyze_root_global_stores(
         closure_writes: &closure_writes,
         key_loads: &key_loads,
         captured: IndexSet::default(),
+        handed_tables: None,
         limited: summary.exhausted,
         globals_are_an_upvalue: globals_are_an_upvalue(&chunk.dialect),
     };
@@ -2112,6 +2114,7 @@ fn analyze_proto_tree(
         closure_writes: &closure_writes,
         key_loads: &key_loads,
         captured: IndexSet::default(),
+        handed_tables: None,
         limited: summary.exhausted,
         globals_are_an_upvalue: globals_are_an_upvalue(dialect),
     };

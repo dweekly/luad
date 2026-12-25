@@ -141,6 +141,12 @@ fn an_expression_keeps_the_parentheses_it_needs() {
         "sink((-a + b))",
         "sink(({a})[1])",
         "sink((nil).a)",
+        "sink((a + (b .. c)))",
+        "sink(((-2) ^ a))",
+        "sink((2 ^ -a))",
+        "sink((a .. b) .. c)",
+        "sink(((a .. b) .. c) .. d)",
+        "sink(a .. b .. c)",
     ] {
         let older = compile_and_parse_lua51(source, true).expect("required official Lua 5.1");
         let newer = compile_and_parse_lua54(source, true).expect("required official Lua 5.4");
@@ -148,6 +154,113 @@ fn an_expression_keeps_the_parentheses_it_needs() {
             assert_eq!(expressions(&chunk).last().unwrap(), source);
         }
     }
+    // Both branches give the same text, so it stands for one value.
+    let joined = r#"local s if a then s = "a" .. "b" .. x else s = "ab" .. x end "#;
+    let negative = "local n if a then n = -1 else n = -1 end ";
+    let cases = [
+        (
+            joined,
+            "sink(s:gsub(c, d))",
+            r#"sink(("ab" .. x):gsub(c, d))"#,
+        ),
+        (joined, "sink(#s)", r#"sink(#("ab" .. x))"#),
+        (joined, "sink(s + 1)", r#"sink((("ab" .. x) + 1))"#),
+        (joined, "sink(s .. c)", r#"sink(("ab" .. x) .. c)"#),
+        (joined, "sink(s)", r#"sink("ab" .. x)"#),
+        (negative, "sink(-n)", "sink(-(-1))"),
+        (negative, "sink(n ^ b)", "sink(((-1) ^ b))"),
+        ("local n = -1 ", "sink(-n, b)", "sink(-(-1), b)"),
+        (
+            "local function f() end ",
+            "sink(f.a)",
+            "sink((function 0/0).a)",
+        ),
+    ];
+    for (setup, call, expected) in cases {
+        let source = format!("{setup}{call}");
+        let older = compile_and_parse_lua51(&source, true).expect("required official Lua 5.1");
+        let newer = compile_and_parse_lua54(&source, true).expect("required official Lua 5.4");
+        for chunk in [older, newer] {
+            assert_eq!(expressions(&chunk).last().unwrap(), expected, "{source}");
+        }
+    }
+}
+
+/// Choices inside choices have more texts than anyone can read, so a description looks at only
+/// so many values.
+#[test]
+fn many_choices_inside_operators_are_cut_short() {
+    let step = "if a then t = t - 1 end t = g(t + t, 7) ";
+    let source = format!("local t = f(a) {} sink(t)", step.repeat(12));
+    let start = std::time::Instant::now();
+    let chunk = compile_and_parse_lua51(&source, true).expect("required official Lua 5.1");
+    assert!(!expressions(&chunk).is_empty());
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+}
+
+/// A `__newindex`, `__index` or operator of another value may change a table that it is given.
+#[test]
+fn tables_that_a_metamethod_was_given_are_not_described() {
+    let kept = r#"sink({"a"})"#;
+    let given = [
+        "o.k = t",
+        "o[t] = 1",
+        "local x = o[t]",
+        "local x = o + t",
+        "local x = o .. t",
+        "local x = o < t",
+        "G = t",
+        "local u = {} f(u) u.k = t",
+        "local u = {} G = u u.k = t",
+        "local u, v = {}, {} v.u = u f(v) u.k = t",
+        "local u, v = {}, {} v.u = u f(v.u) u.k = t",
+        "local u = {} local function g() return u end g() u.k = t",
+        "local u = {k = t} o.u = u",
+    ];
+    for code in given {
+        let source = format!("local o = o local t = {{'a'}} {code} sink(t)");
+        for chunk in [
+            compile_and_parse_lua51(&source, true).expect("required official Lua 5.1"),
+            compile_and_parse_lua54(&source, true).expect("required official Lua 5.4"),
+        ] {
+            assert_ne!(expressions(&chunk).last().unwrap(), kept, "{source}");
+        }
+    }
+    // A table without a metatable, and what looks at the table alone.
+    let kept_by = [
+        "local u = {} u.k = t",
+        "local u = {} f() u.k = t",
+        "local u = {{}, t}",
+        "local u, v = {}, {} v.u = u u.k = t",
+        "local x = #t",
+        "local x = not t",
+        "o.k = 1",
+    ];
+    for code in kept_by {
+        let source = format!("local o = o local t = {{'a'}} {code} sink(t)");
+        assert_eq!(sinks(&source), [kept], "{source}");
+    }
+}
+
+/// Lua 5.4 tells whole numbers apart that are the same as a float.
+#[test]
+fn large_whole_keys_are_not_the_same() {
+    let keys = |source: &str| {
+        let chunk = compile_and_parse_lua54(source, true).expect("required official Lua 5.4");
+        expressions(&chunk).pop().unwrap()
+    };
+    assert_eq!(
+        keys("sink({[9007199254740992] = 'a', [9007199254740993] = 'b'})"),
+        r#"sink({[9007199254740992] = "a", [9007199254740993] = "b"})"#
+    );
+    assert_eq!(
+        keys("sink({[9007199254740993] = 'a', [9007199254740992.0] = 'b'})"),
+        r#"sink({[9007199254740993] = "a", [9007199254740992.0] = "b"})"#
+    );
+    assert_eq!(
+        keys("sink({[2] = 'a', [2.0] = 'b'})"),
+        r#"sink({[2.0] = "b"})"#
+    );
 }
 
 /// A call may change any table it can reach, so only a table nobody else holds keeps its
@@ -365,6 +478,16 @@ fn functions_without_a_name_are_described() {
 /// A valid chunk with these strings as constants and this code. `code` gets each string's
 /// constant number.
 fn chunk_with(strings: &[&str], code: impl Fn(&dyn Fn(&str) -> u32) -> Vec<u32>) -> Chunk {
+    let chunk = unchecked_chunk_with(strings, code);
+    let (verdict, problems) = validate_chunk_lua51(&chunk);
+    assert_eq!(verdict, Verdict::ValidForParser, "{problems:?}");
+    chunk
+}
+
+fn unchecked_chunk_with(
+    strings: &[&str],
+    code: impl Fn(&dyn Fn(&str) -> u32) -> Vec<u32>,
+) -> Chunk {
     // The nested function captures R(0), for the test that needs a closure.
     let quoted: Vec<String> = strings.iter().map(|s| format!("{s:?}")).collect();
     let source = format!(
@@ -390,8 +513,6 @@ fn chunk_with(strings: &[&str], code: impl Fn(&dyn Fn(&str) -> u32) -> Vec<u32>)
             word
         })
         .collect();
-    let (verdict, problems) = validate_chunk_lua51(&chunk);
-    assert_eq!(verdict, Verdict::ValidForParser, "{problems:?}");
     chunk
 }
 
@@ -872,8 +993,8 @@ fn an_open_argument_list_keeps_its_fixed_arguments() {
     });
     assert_eq!(expressions(&chunk), ["f()", r#"sink("x", <overwritten>)"#]);
 
-    // A jump reaches the call without running the instruction before it.
-    let chunk = chunk_with(&["sink", "f"], |k| {
+    // A jump reaches the call without running the instruction before it, which `validate` refuses.
+    let chunk = unchecked_chunk_with(&["sink", "f"], |k| {
         vec![
             Raw::encode_iabx(Op::GetGlobal, 0, k("sink")),
             Raw::encode_iabx(Op::GetGlobal, 1, k("f")),

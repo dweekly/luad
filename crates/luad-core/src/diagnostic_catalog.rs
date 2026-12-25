@@ -348,7 +348,7 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L51-OPEN-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "A Lua 5.1 CALL, TAILCALL, RETURN or SETLIST takes every value up to the stack top, but no open call or VARARG right before it sets that top.",
+        semantics: "A Lua 5.1 CALL, TAILCALL, RETURN or SETLIST takes every value up to the stack top, but no open call or VARARG right before it sets that top, or a jump goes past the one that does.",
         suggested_action: "Compare the instruction's count operand with the instruction before it; compilers always write the two together.",
     },
     StaticDiagnosticDescriptor {
@@ -579,7 +579,7 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L52-OPEN-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "A Lua 5.2 CALL, TAILCALL, RETURN or SETLIST takes every value up to the stack top, but no open call or VARARG right before it sets that top.",
+        semantics: "A Lua 5.2 CALL, TAILCALL, RETURN or SETLIST takes every value up to the stack top, but no open call or VARARG right before it sets that top, or a jump goes past the one that does.",
         suggested_action: "Compare the instruction's count operand with the instruction before it; compilers always write the two together.",
     },
     StaticDiagnosticDescriptor {
@@ -796,7 +796,7 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L53-OPEN-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "A Lua 5.3 CALL, TAILCALL, RETURN or SETLIST takes every value up to the stack top, but no open call or VARARG right before it sets that top.",
+        semantics: "A Lua 5.3 CALL, TAILCALL, RETURN or SETLIST takes every value up to the stack top, but no open call or VARARG right before it sets that top, or a jump goes past the one that does.",
         suggested_action: "Compare the instruction's count operand with the instruction before it; compilers always write the two together.",
     },
     StaticDiagnosticDescriptor {
@@ -1062,7 +1062,7 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L54-VAL-OPEN-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "A Lua 5.4 CALL, TAILCALL, RETURN or SETLIST takes every value up to the stack top, but no open call or VARARG right before it sets that top.",
+        semantics: "A Lua 5.4 CALL, TAILCALL, RETURN or SETLIST takes every value up to the stack top, but no open call or VARARG right before it sets that top, or a jump goes past the one that does.",
         suggested_action: "Compare the instruction's count operand with the instruction before it; compilers always write the two together.",
     },
     StaticDiagnosticDescriptor {
@@ -1265,7 +1265,7 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L55-OPEN-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "A Lua 5.5 CALL, TAILCALL, RETURN or SETLIST takes every value up to the stack top, but no open call or VARARG right before it sets that top.",
+        semantics: "A Lua 5.5 CALL, TAILCALL, RETURN or SETLIST takes every value up to the stack top, but no open call or VARARG right before it sets that top, or a jump goes past the one that does.",
         suggested_action: "Compare the instruction's count operand with the instruction before it; compilers always write the two together.",
     },
     StaticDiagnosticDescriptor {

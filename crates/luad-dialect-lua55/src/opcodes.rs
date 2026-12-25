@@ -477,6 +477,21 @@ impl RawInstruction55 {
         }
     }
 
+    /// Where this goes from `pc` other than to the next instruction, if that is in its operands.
+    #[must_use]
+    pub fn jump_target(&self, pc: usize) -> Option<usize> {
+        let next = i64::try_from(pc).ok()? + 1;
+        let target = match self.opcode? {
+            Opcode55::Jmp => next + i64::from(self.sj),
+            Opcode55::Forloop | Opcode55::Tforloop => next - i64::from(self.bx),
+            Opcode55::Forprep => next + i64::from(self.bx) + 1,
+            Opcode55::Tforprep => next + i64::from(self.bx),
+            Opcode55::Lfalseskip => next + 1,
+            _ => return None,
+        };
+        usize::try_from(target).ok()
+    }
+
     /// Whether this leaves the stack top after the last of its results.
     #[must_use]
     pub fn leaves_open_values(&self) -> bool {

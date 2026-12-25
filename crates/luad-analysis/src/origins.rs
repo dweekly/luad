@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::callees::{exceeds_state_slots, FileWork, ValueWork};
 use crate::closure_writes::{Captures, ClosureWrites};
+use crate::handed_tables::handed_tables;
 use crate::key_loads::KeyLoads;
 use crate::later_writes::{later_writers, IndexSet, LaterWrites, Writers};
 use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
@@ -697,11 +698,13 @@ fn analyze_proto_tree(
     });
     let key_loads = KeyLoads::new(&instructions, &cfg);
     let captured = captured_registers(&instructions);
+    let handed_tables = handed_tables(&instructions, &cfg);
     let captures = Captures {
         upvalues: captures,
         closure_writes: &closure_writes,
         key_loads: &key_loads,
         captured,
+        handed_tables: Some(&handed_tables),
         limited: summary.exhausted,
         // Not if the file assigns something else to it.
         globals_are_an_upvalue: value_view::globals_are_an_upvalue(dialect)
@@ -1470,6 +1473,13 @@ fn transfer(
     let mut cost = 0;
     copy_changed(before, state);
     let before: &RegisterState = before;
+    // The result still shows its operands as they were given.
+    if captures
+        .handed_tables
+        .is_some_and(|handed| handed.contains(&instruction.pc))
+    {
+        cost += invalidate_table_values(state, instruction, captures);
+    }
     invalidate_writes(instruction, state, frame_size);
     if let Some(start) = crate::call_frame::runs_functions_from(instruction) {
         invalidate_from(
@@ -1675,16 +1685,16 @@ fn transfer(
                 set_register(state, destination, FlowValue::origin(result));
             }
         }
-        "SETLIST" => cost = transfer_setlist(instruction, before, state, captures),
+        "SETLIST" => cost += transfer_setlist(instruction, before, state, captures),
         "SETTABLE" => {
             let base = register_operand(instruction, 0);
-            cost = invalidate_table_aliases(state, before, base, instruction, captures);
+            cost += invalidate_table_aliases(state, before, base, instruction, captures);
         }
         // The table may be a copy of any in a register, unless it is the table of globals.
         "SETTABUP" => {
             let table = captured_operand(instruction, 0, captures);
             if !table.is_some_and(|table| is_globals(&table, captures)) {
-                cost = invalidate_table_values(state, instruction, captures);
+                cost += invalidate_table_values(state, instruction, captures);
             }
         }
         "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "POW" | "IDIV" | "BAND" | "BOR" | "BXOR"
@@ -1693,19 +1703,19 @@ fn transfer(
         "CONCAT" => transfer_concat(instruction, before, state),
         // A tail call to a C function goes on with the next instruction.
         "CALL" | "TAILCALL" => {
-            cost = invalidate_table_values(state, instruction, captures);
+            cost += invalidate_table_values(state, instruction, captures);
             transfer_call_results(instruction, state, frame_size);
         }
         "VARARG" => transfer_vararg(instruction, state, frame_size),
         // The `__close` metamethods can change tables, like any call.
         _ if value_view::runs_close_methods(instruction) => {
-            cost = invalidate_table_values(state, instruction, captures);
+            cost += invalidate_table_values(state, instruction, captures);
         }
         "FORPREP" => transfer_forprep(instruction, before, state),
-        "FORLOOP" => cost = transfer_forloop(instruction, before, state),
+        "FORLOOP" => cost += transfer_forloop(instruction, before, state),
         "TFORLOOP" | "TFORCALL" => {
             // The iterator is a call like any other, and can change tables.
-            cost = invalidate_table_values(state, instruction, captures);
+            cost += invalidate_table_values(state, instruction, captures);
             cost += transfer_tforloop(instruction, before, state);
         }
         _ => {}
@@ -3627,16 +3637,29 @@ fn origin_literal(value: &ConstantValue) -> Option<OriginLiteral> {
 
 /// The value of a numeric key. Numbers compare by value, so `0` and `-0` are one key, and so
 /// is a whole number stored as an integer or as a float.
-fn number_key(key: &OriginLiteral) -> Option<u64> {
-    let number = match key {
-        // Integers too large for a float to hold can only look equal, never different.
-        #[allow(clippy::cast_precision_loss)]
-        OriginLiteral::Integer { value, .. } => *value as f64,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NumberKey {
+    /// Any number that an integer can hold.
+    Whole(i64),
+    /// The bits of any other float.
+    Float(u64),
+}
+
+fn number_key(key: &OriginLiteral) -> Option<NumberKey> {
+    let float = match key {
+        OriginLiteral::Integer { value, .. } => return Some(NumberKey::Whole(*value)),
         OriginLiteral::Float { raw_hex, .. } => float_from_raw_hex(raw_hex)?,
         _ => return None,
     };
-    // Adding zero turns `-0` into `0`.
-    Some((number + 0.0).to_bits())
+    // From -2^63 up to but not including 2^63.
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    let is_whole = float.trunc() == float && (-LIMIT..LIMIT).contains(&float);
+    #[allow(clippy::cast_possible_truncation)]
+    Some(if is_whole {
+        NumberKey::Whole(float as i64)
+    } else {
+        NumberKey::Float(float.to_bits())
+    })
 }
 
 fn string_literal(value: &ConstantValue) -> Option<LuaString> {
