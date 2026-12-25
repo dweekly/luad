@@ -3056,17 +3056,18 @@ fn joins_of_many_large_values_reach_a_limit_and_many_writes_to_a_table_do_not() 
         joins += &format!(" elseif q == {branch} then {body}");
     }
     joins += " end sink(r0)";
-    // The same with strings that differ only at the end.
-    let same_start = "x".repeat(200_000);
+    // Few registers and few strings, which differ only at the end.
+    let same_start = "x".repeat(300_000);
     let mut texts = String::new();
-    for text in 0..17 {
+    for text in 0..6 {
         texts += &format!(" local t{text} = '{same_start}{text}'");
     }
-    texts += &format!(" local {} if q == 0 then x = 0", set(16));
-    for branch in 0..150 {
-        texts += &format!(" elseif q == {branch} then {}", set(branch % 16));
+    let set = |text: usize| format!("a,b,c,d = {}", vec![format!("t{text}"); 4].join(","));
+    texts += &format!(" local {} if q == 0 then x = 0", set(0));
+    for branch in 0..100 {
+        texts += &format!(" elseif q == {branch} then {}", set(branch % 6));
     }
-    texts += " end sink(r0)";
+    texts += " end sink(a)";
     // Each write describes `t` again, which is too large to be part of another table.
     let parts = (0..60)
         .map(|i| format!("f{i} = a.b.c.d.e"))
