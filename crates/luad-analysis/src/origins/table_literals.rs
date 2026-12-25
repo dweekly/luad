@@ -1,14 +1,16 @@
 //! The fields of tables that a block builds and passes to its calls.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use luad_core::{EffectTarget, SemanticInstruction, StableId, TypedOperand};
 
 use super::{
-    bounded_expression, contains_table, count_operands, expression_operand, forget_tables,
-    is_closure_binding, is_table, origin_from_flow, origin_literal, proto_from_instruction,
-    register_operand, unknown, ArgumentBudget, FlowValue, OriginExpression, OriginExpressionKind,
-    OriginLiteral, OriginUnknownReason, TableLiteralField,
+    any_part, bounded_expression, contains_table, count_operands, expression_operand,
+    expression_size, first_cutoff, forget_tables, is_closure_binding, is_table, origin_from_flow,
+    origin_literal, proto_from_instruction, register_operand, unknown, ArgumentBudget, FlowValue,
+    OriginExpression, OriginExpressionKind, OriginLiteral, OriginUnknownReason, TableLiteralField,
+    MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES,
 };
 use crate::call_frame::invalidation_start;
 use crate::closure_writes::ClosureWrites;
@@ -86,6 +88,11 @@ impl<'a> BlockTables<'a> {
         if let (Some(destination), Some(table)) = (destination, table) {
             self.created_at.insert(destination, table);
         }
+        // Nothing can ask about a table that no register holds.
+        if !self.scans.is_empty() {
+            let held: BTreeSet<usize> = self.created_at.values().copied().collect();
+            self.scans.retain(|table, _| held.contains(table));
+        }
         self.position += 1;
     }
 
@@ -159,11 +166,19 @@ struct TableScan {
     possible_aliases: IndexSet,
     /// Where the table in a register was created, for tables newer than this one.
     newer_tables: BTreeMap<u8, usize>,
-    fields: BTreeMap<OriginLiteral, TableLiteralField>,
-    field_pcs: BTreeMap<OriginLiteral, usize>,
+    fields: BTreeMap<OriginLiteral, StoredField>,
     /// Fields that hold a table, in the order of the writes.
     nested: Vec<(OriginLiteral, usize)>,
     seen_settable: bool,
+}
+
+/// One field of a followed table. The value is shared with the register that it came from.
+struct StoredField {
+    key_id: Option<StableId>,
+    value: Arc<OriginExpression>,
+    /// The instruction that wrote it.
+    pc: usize,
+    written_by: StableId,
 }
 
 impl TableScan {
@@ -180,7 +195,6 @@ impl TableScan {
             possible_aliases: IndexSet::default(),
             newer_tables: BTreeMap::new(),
             fields: BTreeMap::new(),
-            field_pcs: BTreeMap::new(),
             nested: Vec::new(),
             seen_settable: false,
         }
@@ -252,18 +266,18 @@ impl TableScan {
                                 Some(StableId::constant(proto_from_instruction(&inst.id), *index));
                             if let Some(key) = origin_literal(value) {
                                 let stored = match stored_values.get(&pc) {
-                                    Some(value) => Some(origin_from_flow(value.clone())),
-                                    None => expression_operand(inst, 2, &[]),
+                                    Some(value) => Some(shared_origin(value)),
+                                    None => expression_operand(inst, 2, &[]).map(Arc::new),
                                 };
                                 let stored = stored.map(|value| match inst.operands.get(2) {
                                     // The table itself, whose contents are still changing.
                                     Some(TypedOperand::Register { index })
                                         if self.aliases.contains(*index) =>
                                     {
-                                        unknown(
+                                        Arc::new(unknown(
                                             OriginUnknownReason::UnsupportedValue,
                                             [inst.id.clone()],
-                                        )
+                                        ))
                                     }
                                     _ => value,
                                 });
@@ -272,7 +286,9 @@ impl TableScan {
                                     let is_this = |value: &OriginExpression| {
                                         is_table(value) && value.evidence.contains(&self.created)
                                     };
-                                    forget_tables(&mut val_expr, &is_this, inst);
+                                    if any_part(&val_expr, &is_this) {
+                                        forget_tables(Arc::make_mut(&mut val_expr), &is_this, inst);
+                                    }
                                     let replaces = self.fields.contains_key(&key);
                                     self.incomplete |= replaces;
                                     if self.fields.len() >= MAX_TABLE_FIELDS && !replaces {
@@ -282,14 +298,13 @@ impl TableScan {
                                         if contains_table(&val_expr) {
                                             self.nested.push((key.clone(), pc));
                                         }
-                                        self.field_pcs.insert(key.clone(), pc);
                                         self.fields.insert(
-                                            key.clone(),
-                                            TableLiteralField {
-                                                key,
+                                            key,
+                                            StoredField {
                                                 key_id,
                                                 value: val_expr,
-                                                evidence: vec![inst.id.clone()],
+                                                pc,
+                                                written_by: inst.id.clone(),
                                             },
                                         );
                                     }
@@ -486,14 +501,10 @@ impl TableScan {
         if self.lost || !self.aliases.contains(register) {
             return None;
         }
-        let kept: Vec<TableLiteralField> = self
+        let kept: Vec<(&OriginLiteral, &StoredField)> = self
             .fields
             .iter()
-            .filter(|(key, _)| {
-                self.last_escape_pc
-                    .is_none_or(|escape| self.field_pcs.get(key).is_some_and(|pc| *pc > escape))
-            })
-            .map(|(_, field)| field.clone())
+            .filter(|(_, field)| self.last_escape_pc.is_none_or(|escape| field.pc > escape))
             .collect();
         // Nothing left to say after an escape, so the dataflow's own conservative answer across
         // that call stands instead of an empty table that would read as an empty table.
@@ -508,23 +519,55 @@ impl TableScan {
         if !self.seen_settable && !incomplete {
             return None;
         }
+        // Fields that make the table too large to describe are not worth copying.
+        let (mut depth, mut nodes) = (0, 1usize);
+        for (_, field) in &kept {
+            let (field_depth, field_nodes) = expression_size(&field.value);
+            depth = depth.max(field_depth);
+            nodes = nodes.saturating_add(field_nodes).saturating_add(1);
+        }
+        if nodes > MAX_EXPRESSION_NODES {
+            let hidden = kept
+                .iter()
+                .find_map(|(_, field)| first_cutoff(&field.value));
+            let limit = if depth >= MAX_EXPRESSION_DEPTH {
+                OriginUnknownReason::ExpressionDepthLimit
+            } else {
+                OriginUnknownReason::ExpressionNodeLimit
+            };
+            return Some(unknown(hidden.unwrap_or(limit), [created.id.clone()]));
+        }
+        let fields = kept
+            .into_iter()
+            .map(|(key, field)| TableLiteralField {
+                key: key.clone(),
+                key_id: field.key_id.clone(),
+                value: OriginExpression::clone(&field.value),
+                evidence: vec![field.written_by.clone()],
+            })
+            .collect();
         Some(bounded_expression(
-            OriginExpressionKind::TableLiteral {
-                fields: kept,
-                incomplete,
-            },
+            OriginExpressionKind::TableLiteral { fields, incomplete },
             [created.id.clone()],
         ))
     }
 }
 
+/// The description in a register, not copied.
+fn shared_origin(value: &FlowValue) -> Arc<OriginExpression> {
+    match value {
+        FlowValue::Origin(held) => Arc::clone(&held.expression),
+        FlowValue::Bottom => Arc::new(origin_from_flow(FlowValue::Bottom)),
+    }
+}
+
 /// Give up the contents of the table that a field holds, which `instruction` may have changed.
 fn forget_nested_table(
-    fields: &mut BTreeMap<OriginLiteral, TableLiteralField>,
+    fields: &mut BTreeMap<OriginLiteral, StoredField>,
     key: &OriginLiteral,
     instruction: &SemanticInstruction,
 ) {
     if let Some(field) = fields.get_mut(key) {
-        forget_tables(&mut field.value, &is_table, instruction);
+        forget_tables(Arc::make_mut(&mut field.value), &is_table, instruction);
     }
 }
