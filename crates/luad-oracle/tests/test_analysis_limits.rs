@@ -753,3 +753,15 @@ fn test_looking_for_copies_of_a_table_counts_towards_the_limit() {
         assert_eq!(code, Some(5));
     }
 }
+
+#[test]
+fn test_describing_the_called_values_for_calls_takes_nothing_from_origins() {
+    let double = "f = f + f ".repeat(8);
+    let calls = "if r then return f() end ".repeat(3_000);
+    let source = format!("local r, f = r, x {double} {calls} sink('x')");
+    let (code, records) = json_lines(&source, &["origins", "--format", "jsonl"]);
+    assert_eq!(code, Some(0));
+    let mut origins = records.iter().filter(|r| r["record_type"] == "origin");
+    let last = origins.next_back().expect("a call").to_string();
+    assert!(last.contains(r#""display":"x""#), "{last}");
+}

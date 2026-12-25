@@ -921,6 +921,7 @@ fn unreadable_files_are_named_and_counted() {
     assert!(errors.contains(bad) && errors.contains("/nonexistent.luac"));
     for (name, bytes, problem) in [
         ("empty.lua", &b""[..], "is empty"),
+        ("plain.lua", b"return 1\n", "looks like plain text"),
         (
             "jit.lua",
             b"\x1bLJ\x02\x02",
