@@ -987,6 +987,15 @@ fn transfer(
 
     copy_changed(before, state);
     let before: &RegisterState = before;
+    if let Some((start, end)) = crate::call_frame::changed_in_place(inst) {
+        for register in start..=end {
+            set_register(
+                state,
+                register,
+                FlowValue::Unknown(CalleeUnresolvedReason::Overwritten),
+            );
+        }
+    }
     if let Some(start) = crate::call_frame::runs_functions_from(inst) {
         invalidate_from(
             state,

@@ -33,6 +33,21 @@ pub(crate) struct OtherFiles {
     pub(crate) luajit: usize,
 }
 
+pub(crate) fn file_count(files: usize) -> String {
+    match files {
+        1 => "1 file".to_string(),
+        _ => format!("{files} files"),
+    }
+}
+
+pub(crate) fn luajit_count(files: usize) -> String {
+    let verb = if files == 1 { "is" } else { "are" };
+    format!(
+        "{} {verb} LuaJIT bytecode, which luad doesn't read",
+        file_count(files)
+    )
+}
+
 /// What the start of a file says it is.
 enum Kind {
     Bytecode,

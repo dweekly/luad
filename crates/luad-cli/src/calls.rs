@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use colored::Colorize;
 use luad_analysis::{list_calls, CallNameMatch, ListedCall, MAX_CALL_NAME};
@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::args::{CallsArgs, OutputFormat};
 use crate::exit_codes::ExitCode;
+use crate::folder::{collect, file_count, luajit_count, Input, OtherFiles, MAX_PATHS};
 
 /// What reading one file produced. It follows the calls listed from that file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -38,6 +39,8 @@ pub struct CallsSummary {
     pub other_files: usize,
     /// How many of those are named `.lua`, and so may be source text or another format.
     pub other_files_named_lua: usize,
+    /// How many of those are LuaJIT bytecode, which luad doesn't read.
+    pub other_files_luajit: usize,
     pub calls_listed: usize,
     pub call_sites: usize,
     /// Calls whose function has no known name. Any of them could be a requested one.
@@ -64,82 +67,11 @@ pub enum CallsRecord {
     },
 }
 
-/// Most files and folders that one run looks at, as for `--input-list`.
-const MAX_PATHS: usize = 1_000_000;
-
-/// Something to read, or a path that could not be opened to find out what it is.
-enum Input {
+/// Something to read.
+enum Source {
     /// A path from the command line or an input list. `-` is standard input.
     Named(String),
-    Found(PathBuf),
-    Unreadable(PathBuf, String),
-}
-
-/// Whether a file starts like a compiled chunk, with or without a `#!` line before it.
-fn starts_like_bytecode(path: &Path) -> io::Result<bool> {
-    let mut start = Vec::new();
-    fs::File::open(path)?.take(4096).read_to_end(&mut start)?;
-    Ok(start[super::script_line_length(&start)..].starts_with(b"\x1bLua"))
-}
-
-/// What a folder holds, in reverse name order. Takes as many entries as there is `room` for,
-/// and one more to show that there were too many.
-fn entries(folder: &Path, room: usize) -> io::Result<Vec<PathBuf>> {
-    let mut entries = fs::read_dir(folder)?
-        .take(room + 1)
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<io::Result<Vec<_>>>()?;
-    entries.sort_unstable_by(|a, b| b.cmp(a));
-    Ok(entries)
-}
-
-/// Add the compiled files below `folder` in name order. Links inside it are not followed,
-/// because in an unpacked firmware image they can point outside it. `room` is how many more
-/// paths this run may look at.
-///
-/// Returns whether everything was looked at.
-fn collect(
-    folder: &Path,
-    room: &mut usize,
-    inputs: &mut Vec<Input>,
-    summary: &mut CallsSummary,
-) -> bool {
-    let mut pending = match entries(folder, *room) {
-        Ok(entries) => entries,
-        Err(error) => {
-            inputs.push(Input::Unreadable(folder.to_path_buf(), error.to_string()));
-            return true;
-        }
-    };
-    let mut added = pending.len();
-    loop {
-        match room.checked_sub(added) {
-            Some(left) => *room = left,
-            None => return false,
-        }
-        added = 0;
-        let Some(path) = pending.pop() else {
-            return true;
-        };
-        let found = fs::symlink_metadata(&path).and_then(|found| {
-            let kind = found.file_type();
-            if kind.is_dir() {
-                let inside = entries(&path, *room)?;
-                added = inside.len();
-                pending.extend(inside);
-            } else if kind.is_file() && starts_like_bytecode(&path)? {
-                inputs.push(Input::Found(path.clone()));
-            } else if kind.is_file() {
-                summary.other_files += 1;
-                summary.other_files_named_lua +=
-                    usize::from(path.extension().is_some_and(|extension| extension == "lua"));
-            }
-            Ok(())
-        });
-        if let Err(error) = found {
-            inputs.push(Input::Unreadable(path, error.to_string()));
-        }
-    }
+    InFolder(Input),
 }
 
 pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Result<ExitCode> {
@@ -192,16 +124,16 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
         return Ok(ExitCode::UsageError);
     }
 
-    let mut summary = CallsSummary {
-        requested_names: args.to.clone(),
-        ..CallsSummary::default()
-    };
     let mut inputs = Vec::new();
+    let mut found = Vec::new();
+    let mut others = OtherFiles::default();
     let mut room = MAX_PATHS;
     for input in named {
         if !Path::new(&input).is_dir() {
-            inputs.push(Input::Named(input));
-        } else if !collect(Path::new(&input), &mut room, &mut inputs, &mut summary) {
+            inputs.push(Source::Named(input));
+        } else if collect(Path::new(&input), &mut room, &mut found, &mut others) {
+            inputs.extend(found.drain(..).map(Source::InFolder));
+        } else {
             eprintln!(
                 "{}: {input} holds more than {MAX_PATHS} files and folders",
                 "error".red()
@@ -210,19 +142,26 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
         }
     }
 
+    let mut summary = CallsSummary {
+        requested_names: args.to.clone(),
+        other_files: others.count,
+        other_files_named_lua: others.named_lua,
+        other_files_luajit: others.luajit,
+        ..CallsSummary::default()
+    };
     let mut first_failure = None;
     for input in inputs {
         let (path, read) = match input {
-            Input::Named(path) => {
+            Source::Named(path) => {
                 let read = read(&path, None, args.dialect.as_deref());
                 (path, read)
             }
-            Input::Found(path) => {
+            Source::InFolder(Input::Found(path)) => {
                 let shown = path.to_string_lossy().into_owned();
                 let read = read(&shown, Some(&path), args.dialect.as_deref());
                 (shown, read)
             }
-            Input::Unreadable(path, error) => {
+            Source::InFolder(Input::Unreadable(path, error)) => {
                 (path.to_string_lossy().into_owned(), Err(unreadable(&error)))
             }
         };
@@ -305,8 +244,10 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
     }
     writeln!(
         writer,
-        "Listed {} of {} calls in {} files.",
-        summary.calls_listed, summary.call_sites, summary.files_read
+        "Listed {} of {} calls in {}.",
+        summary.calls_listed,
+        summary.call_sites,
+        file_count(summary.files_read)
     )?;
     if !args.to.is_empty() && !args.unnamed {
         writeln!(
@@ -316,14 +257,22 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
         )?;
     }
     if summary.files_failed > 0 {
-        writeln!(writer, "{} files could not be read.", summary.files_failed)?;
+        writeln!(
+            writer,
+            "{} could not be read.",
+            file_count(summary.files_failed)
+        )?;
     }
     if summary.other_files > 0 {
         writeln!(
             writer,
-            "Skipped {} files that aren't compiled Lua, {} of them named .lua.",
-            summary.other_files, summary.other_files_named_lua
+            "Skipped {} without compiled Lua, {} named .lua.",
+            file_count(summary.other_files),
+            summary.other_files_named_lua
         )?;
+    }
+    if summary.other_files_luajit > 0 {
+        writeln!(writer, "{}.", luajit_count(summary.other_files_luajit))?;
     }
     Ok(code)
 }
@@ -368,7 +317,9 @@ fn read(
         let message = match (diagnostic, code) {
             (Some(diagnostic), _) => diagnostic.message,
             (None, ExitCode::LimitExceeded) => "is too large".to_string(),
-            (None, _) => "not a compiled Lua file luad can read".to_string(),
+            (None, _) => super::unread_reason(&bytes)
+                .unwrap_or("not a compiled Lua file luad can read")
+                .to_string(),
         };
         (code, message, failed())
     })?;

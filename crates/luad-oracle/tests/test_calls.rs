@@ -761,6 +761,76 @@ fn a_captured_variable_changed_in_place_is_not_known() {
     }
 }
 
+/// `CONCAT` leaves what it has joined so far in its operands' registers, and `LOADNIL` clears its
+/// second register even when that is below its first.
+#[test]
+fn registers_outside_the_result_are_not_kept_after_they_change() {
+    let strings = ["x", "sink", "require", "name", "key", "get"];
+    type Code = fn(&dyn Fn(&str) -> u32) -> Vec<u32>;
+    let cases: [(Code, &[&str]); 4] = [
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("sink")),
+                    Raw::encode_iabx(Op::LoadK, 1, k("x")),
+                    Raw::encode_iabc(Op::LoadNil, 2, 1, 0),
+                    Raw::encode_iabc(Op::Call, 0, 2, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            &["sink(nil)"],
+        ),
+        // The module's name is not `name` any more.
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("require")),
+                    Raw::encode_iabx(Op::LoadK, 1, k("name")),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("x")),
+                    Raw::encode_iabc(Op::Concat, 3, 1, 2),
+                    Raw::encode_iabc(Op::Call, 0, 2, 2),
+                    Raw::encode_iabc(Op::GetTable, 0, 0, 256 + k("get") as u16),
+                    Raw::encode_iabc(Op::Call, 0, 1, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            &["require(<overwritten>)", "require(<overwritten>).get()"],
+        ),
+        // `__concat` may have put something else where the table was.
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("sink")),
+                    Raw::encode_iabc(Op::NewTable, 1, 0, 0),
+                    Raw::encode_iabc(Op::SetTable, 1, 256 + k("key") as u16, 256 + k("x") as u16),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("x")),
+                    Raw::encode_iabc(Op::Concat, 3, 1, 2),
+                    Raw::encode_iabc(Op::Call, 0, 2, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            &["sink(<overwritten>)"],
+        ),
+        // The method is called on what `CONCAT` left, not on `x`.
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("x")),
+                    Raw::encode_iabc(Op::SelfOp, 0, 0, 256 + k("get") as u16),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("x")),
+                    Raw::encode_iabc(Op::Concat, 3, 1, 2),
+                    Raw::encode_iabc(Op::Call, 0, 2, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            &["x.get(<overwritten>)"],
+        ),
+    ];
+    for (code, expected) in cases {
+        assert_eq!(expressions(&chunk_with(&strings, code)), expected);
+    }
+}
+
 /// Arguments that could not be followed keep their place.
 #[test]
 fn an_open_argument_list_keeps_its_fixed_arguments() {
@@ -1276,6 +1346,7 @@ fn a_folder_of_luci_files_lists_every_command_call_in_the_sources() {
     assert!(expected >= 14, "{expected}");
     write(&dir.path().join("etc/config"), b"config\n");
     write(&dir.path().join("plain.lua"), b"return 1\n");
+    write(&dir.path().join("jit.lua"), b"\x1bLJ\x02\x02");
     #[cfg(unix)]
     std::os::unix::fs::symlink(dir.path(), dir.path().join("loop")).unwrap();
 
@@ -1315,13 +1386,16 @@ fn a_folder_of_luci_files_lists_every_command_call_in_the_sources() {
         );
     }
     let summary = &records.last().unwrap()["data"];
-    assert_eq!(summary["other_files"], 2);
-    assert_eq!(summary["other_files_named_lua"], 1);
+    assert_eq!(summary["other_files"], 3);
+    assert_eq!(summary["other_files_named_lua"], 2);
+    assert_eq!(summary["other_files_luajit"], 1);
 
     let text = String::from_utf8(run(&[&["calls", folder], &names[..]].concat()).stdout).unwrap();
     let passwd = r#"proto:0/24:pc:20 os.execute(("(echo %s; sleep 1; echo %s) | passwd %s >/dev/null 2>&1" % {<unsupported-value>.util.shellquote(param[1]), <unsupported-value>.util.shellquote(param[1]), <unsupported-value>.util.shellquote(param[0])}))"#;
     assert!(text.contains(passwd), "{text}");
-    assert!(text.contains("Skipped 2 files that aren't compiled Lua, 1 of them named .lua."));
+    assert!(text.ends_with(
+        "Skipped 3 files without compiled Lua, 2 named .lua.\n1 file is LuaJIT bytecode, which luad doesn't read.\n"
+    ));
 
     let listed = |extra: &[&str]| {
         let output = run(&[&["calls", folder], extra].concat());
@@ -1395,6 +1469,20 @@ fn unreadable_files_are_named_and_counted() {
     assert!(text.contains("os.execute(x)") && text.contains("2 files could not be read."));
     let errors = String::from_utf8(both.stderr).unwrap();
     assert!(errors.contains(bad) && errors.contains("/nonexistent.luac"));
+    for (name, bytes, problem) in [
+        ("empty.lua", &b""[..], "is empty"),
+        (
+            "jit.lua",
+            b"\x1bLJ\x02\x02",
+            "is LuaJIT bytecode, which luad doesn't read",
+        ),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let output = run(&["calls", path.to_str().unwrap()]);
+        let errors = String::from_utf8(output.stderr).unwrap();
+        assert!(errors.contains(&format!("{name}: {problem}")), "{errors}");
+    }
     assert_eq!(run(&["calls", bad]).status.code(), Some(1));
     assert_eq!(run(&["calls", "/nonexistent.luac"]).status.code(), Some(3));
     assert_eq!(run(&["calls"]).status.code(), Some(2));
