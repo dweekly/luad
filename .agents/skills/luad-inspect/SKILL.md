@@ -15,9 +15,9 @@ luad origins FILE | grep -A 3 'proto:0/1:pc:13 '
 luad callers FILE --proto 0/1
 ```
 
-`callees` names the function called at each place. `origins` describes the arguments of the call at that place, one per line. When an argument is `parameter[N]`, `callers` lists who calls that function and with what. `proto:0/1:pc:13` is instruction 13, counting from 0, of the main code's second function.
+`callees` gives a label for each call. A `lookup:` label only gives the key that the function was looked up under, such as `lookup:gettable:1.0` for `t[1]()`, so check those calls too. `origins` describes the arguments of the call at that place. When an argument is `parameter[N]`, `callers` lists who calls that function and with what. `proto:0/1:pc:13` is instruction 13, counting from 0, of the main code's second function.
 
-`unresolved:REASON` for a function and `unknown:REASON` for an argument mean that luad can't tell. Report how many calls of that kind there are. Any of them could be the call you are looking for, so never say that a file makes no such call while some are unresolved. An empty `callers` list isn't proof that nothing calls the function: read `.data.files[].counts.unattributed` with `-f json`. The call that a `for x in iterator do` loop makes to its iterator isn't listed.
+`unresolved:REASON` for a function and `unknown:REASON` for an argument mean that luad can't tell. Report how many calls of that kind there are. Any of them could be the call you are looking for, so never say that a file makes no such call while some are unresolved or are a `lookup:` you haven't followed. When a call or argument is unclear, use `luad disasm FILE` to follow the registers and branches that lead to it. `origins` and `disasm` shorten long strings; `luad export FILE --facts constant` has every byte. An empty `callers` list isn't proof that nothing calls the function: read `.data.files[].counts.unattributed` with `-f json`. The call that a `for x in iterator do` loop makes to its iterator isn't listed.
 
 **Check decompiled source.** Decompilers can drop a call and still produce source that compiles:
 
@@ -29,9 +29,9 @@ luac5.1 -s -o rebuilt.luac decompiled.lua &&
 
 This needs `bash` or `zsh`. If `luad` reports an error, ignore the result. Otherwise, each line is a call in the original that has no match. Look at it before you call it lost, because the same call written another way can show up too. No output doesn't prove that nothing was lost. Recipe 14 in `docs/examples/RECIPES.md` of the luad repository lists what the check misses.
 
-**Open a file that a decompiler refuses.** `luad convert FILE -o COPY` writes a standard Lua 5.1 copy. Given a folder, it converts every compiled Lua 5.1 file in it.
+**Open a file that a decompiler refuses.** `luad convert FILE -o COPY` writes a standard Lua 5.1 copy. Given a folder, it tries every compiled Lua 5.1 file in it and reports any that it can't convert.
 
-**Trace a string.** `luad xrefs FILE --to-string 'Usage: ' -f json` finds the instructions that use exactly those bytes. Pass special characters as they are, such as a real newline. For part of a string, run `luad query FILE --where 'string contains "Usage"' -f json`, then `luad xrefs FILE --to ID -f json` for each constant it finds. If `is_truncated` is true, get the next page before you count anything. `luad explain FILE proto:0/2:pc:9` explains one instruction. For bytes that aren't text, search the constants themselves:
+**Trace a string.** `luad xrefs FILE --to-string 'Usage: ' -f json` finds the instructions that use exactly those bytes, on Lua 5.1 and 5.4. Write `--to-string=-flag` for a string that starts with a hyphen. Pass special characters as they are, such as a real newline. For part of a string, run `luad query FILE --where 'string contains "Usage"' -f json`, then `luad xrefs FILE --to ID -f json` for each constant it finds. If `is_truncated` is true, get the next page before you count anything. `luad explain FILE proto:0/2:pc:9` explains one instruction. For bytes that aren't text, search the constants themselves:
 
 ```sh
 luad export FILE --facts constant |
