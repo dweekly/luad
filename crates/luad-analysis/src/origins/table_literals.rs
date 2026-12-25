@@ -544,11 +544,7 @@ impl TableScan {
                     "NEWTABLE" => {
                         self.newer_tables.insert(dest, pc);
                     }
-                    // Metamethods can return any value.
-                    "GETTABLE" | "SELF" | "GETGLOBAL" | "GETUPVAL" | "ADD" | "SUB" | "MUL"
-                    | "DIV" | "MOD" | "POW" | "UNM" | "LEN" | "CONCAT"
-                        if self.reachable_elsewhere =>
-                    {
+                    "GETTABLE" | "SELF" | "GETGLOBAL" | "GETUPVAL" if self.reachable_elsewhere => {
                         self.possible_aliases.insert(dest);
                     }
                     _ => {}
