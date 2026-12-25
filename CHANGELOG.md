@@ -46,6 +46,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
   binary files, and now do about text with non-English characters near its start.
 - The guide's recipes for paging through results, checking output against a schema and
   searching a folder for callers now work as written.
+- `convert` says when an OpenWrt or TP-Link file has numbers written like `1.0`. The standard
+  format stores them like `1`, so a decompiler can show them that way.
 
 ## 0.6.0 — 2026-12-24
 

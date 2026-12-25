@@ -2415,6 +2415,7 @@ fn handle_convert(args: &ConvertArgs, writer: &mut impl io::Write) -> io::Result
     }
     let dialect = chunk.dialect.clone();
     let has_trailing_bytes = chunk.trailing_bytes.is_some();
+    let whole_floats = luad_dialect_lua51::whole_number_floats(&chunk);
     let copy = match luad_dialect_lua51::write_stock_chunk_lua51(chunk, args.size_t) {
         Ok(copy) => copy,
         Err(error) => {
@@ -2437,6 +2438,13 @@ fn handle_convert(args: &ConvertArgs, writer: &mut impl io::Write) -> io::Result
     )?;
     if has_trailing_bytes {
         writeln!(writer, "Left out the bytes after the end of the chunk.")?;
+    }
+    if whole_floats > 0 {
+        writeln!(
+            writer,
+            "{whole_floats} of the numbers {} written like 1.0. A decompiler can show them as 1, because stock Lua 5.1 stores both alike.",
+            if whole_floats == 1 { "was" } else { "were" }
+        )?;
     }
     Ok(ExitCode::Success)
 }
