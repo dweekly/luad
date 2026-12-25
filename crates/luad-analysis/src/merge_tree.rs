@@ -26,6 +26,10 @@ impl<T> MergeTree<T> {
         self.runs.push((rank, value));
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
     /// The join of all values, or `None` if there were none.
     pub(crate) fn finish(self, join: impl Fn(&T, &T) -> T) -> Option<T> {
         self.runs

@@ -638,8 +638,16 @@ fn test_a_long_string_is_not_printed_for_every_use_of_it() {
         };
         assert_eq!(printed(10), 10, "{command}");
         let many = printed(4_000);
-        assert!((1_000..3_999).contains(&many), "{command}: {many}");
+        assert!((300..3_999).contains(&many), "{command}: {many}");
     }
+    // A string that is itself called is not printed, so it hides no other call.
+    let source = format!("local s = '{text}' {} os.execute()", "s() ".repeat(4_000));
+    let (code, records) = json_lines(&source, &["callees", "-f", "jsonl"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        records[4_001]["data"]["resolution"]["segments"][1],
+        "execute"
+    );
 }
 
 fn count_of(records: &[Value], record_type: &str) -> usize {

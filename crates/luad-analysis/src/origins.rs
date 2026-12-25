@@ -15,7 +15,7 @@ use luad_core::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::callees::{exceeds_state_slots, FileWork, ValueWork};
+use crate::callees::{exceeds_state_slots, FileWork, ValueWork, COMPARED_PER_WORK};
 use crate::closure_writes::{Captures, ClosureWrites};
 use crate::later_writes::{IndexSet, LaterWrites};
 use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
@@ -553,12 +553,16 @@ impl ArgumentBudget {
         self.charge(&self.nodes, retained_nodes(expression))
     }
 
+    fn charge_nodes(&self, count: usize) -> bool {
+        self.charge(&self.nodes, count)
+    }
+
     /// `keep` for an argument, which is printed with all of its text. `list_calls` has its own
     /// limit for that, because it prints only some of the calls.
     fn keep_argument(&self, expression: &OriginExpression) -> bool {
         let text = match self.with_callees {
             true => 0,
-            false => text_cost(expression),
+            false => PRINTED_TEXT_COST * text_cost(expression),
         };
         self.charge(&self.nodes, retained_nodes(expression) + text)
     }
@@ -574,7 +578,9 @@ impl ArgumentBudget {
     /// don't depend on that.
     fn keep_field(&self, fact: &ParameterFieldFact) -> bool {
         let keys = fact.base_path.iter().chain([&fact.key]);
-        let cost = keys.map(|key| 1 + literal_text_cost(key)).sum();
+        let cost = keys
+            .map(|key| 1 + PRINTED_TEXT_COST * literal_text_cost(key))
+            .sum();
         let left = self.field_keys.get().checked_sub(cost);
         self.field_keys.set(left.unwrap_or(0));
         left.is_some()
@@ -985,7 +991,7 @@ impl<'a> Shapes<'a> {
                 return true;
             }
             let compared = known.comparison_cost().min(value.comparison_cost());
-            work.charge(compared / NODES_MATCHED_PER_WORK);
+            work.charge(compared.div_ceil(NODES_MATCHED_PER_WORK));
             same_shape(known, value)
         });
         known.unwrap_or_else(|| {
@@ -1004,9 +1010,10 @@ fn circles(held: &[(usize, Arc<HeldOrigin>, &HeldOrigin)], work: &ValueWork) -> 
     let mut reached_by: Vec<Vec<usize>> = Vec::with_capacity(held.len());
     let mut reaches: Vec<Vec<usize>> = vec![Vec::new(); held.len()];
     let mut shapes = Shapes::default();
-    let shapes: Vec<(usize, usize)> = held
+    // Only evidence was added since `prior`, so it has the same shape as `next`.
+    let shapes: Vec<usize> = held
         .iter()
-        .map(|(_, next, prior)| (shapes.find(next, work), shapes.find(prior, work)))
+        .map(|(_, next, _)| shapes.find(next, work))
         .collect();
     for (to, (_, next, _)) in held.iter().enumerate() {
         let sources: Vec<usize> = held
@@ -1015,7 +1022,7 @@ fn circles(held: &[(usize, Arc<HeldOrigin>, &HeldOrigin)], work: &ValueWork) -> 
             .filter(|(from, (_, _, prior))| {
                 let may_reach = *from != to
                     && !work.exceeded()
-                    && shapes[to].0 == shapes[*from].1
+                    && shapes[to] == shapes[*from]
                     && next.evidence.len() >= prior.evidence.len();
                 may_reach && {
                     work.charge(next.evidence.len() / NODES_MATCHED_PER_WORK);
@@ -2872,10 +2879,17 @@ fn derive_child_captures(
                     limited
                 }
             };
-            candidate
-                .entry(slot as u8)
-                .or_default()
-                .push(value, join_capture);
+            let captured = candidate.entry(slot as u8).or_default();
+            // From the second closure of one prototype on, each value is compared with another.
+            let is_joined = !captured.is_empty();
+            let fits =
+                !is_joined || budget.charge_nodes(text_cost(&value).div_ceil(COMPARED_PER_WORK));
+            let value = if fits {
+                value
+            } else {
+                unknown(OriginUnknownReason::AnalysisLimit, [])
+            };
+            captured.push(value, join_capture);
         }
     }
     environments
@@ -3337,9 +3351,11 @@ fn expression_size(expression: &OriginExpression) -> (usize, usize) {
     }
 }
 
-/// Bytes of a string that take about as long to compare as one node, and that make about as much
-/// output.
+/// Bytes of a string that take about as long to compare as one node.
 const BYTES_PER_NODE: usize = 32;
+
+/// How much more printing a string costs than comparing it. JSON lists every byte as a number.
+pub(crate) const PRINTED_TEXT_COST: usize = 4;
 
 fn literal_text_cost(literal: &OriginLiteral) -> usize {
     match literal {
@@ -3355,6 +3371,9 @@ pub(crate) fn text_cost(expression: &OriginExpression) -> usize {
     match &expression.kind {
         OriginExpressionKind::Literal { value, .. } => of_key(value),
         OriginExpressionKind::Global { name } => name.raw_bytes.len() / BYTES_PER_NODE,
+        OriginExpressionKind::Upvalue {
+            name: Some(name), ..
+        } => name.len() / BYTES_PER_NODE,
         OriginExpressionKind::Field { base, key, .. } => of_key(key) + text_cost(base),
         OriginExpressionKind::Unary { operand, .. } => text_cost(operand),
         OriginExpressionKind::Binary { left, right, .. } => text_cost(left) + text_cost(right),

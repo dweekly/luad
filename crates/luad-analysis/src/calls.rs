@@ -25,8 +25,8 @@ const MAX_EXPRESSION: usize = 2_000;
 pub const MAX_CALL_NAME: usize = 1_000;
 /// How deeply results of other calls are described inside an argument.
 const MAX_NESTING: usize = 12;
-/// Text in the arguments listed for one file, in units of `text_cost`: about 64 MB.
-const MAX_LISTED_TEXT: usize = 2_000_000;
+/// Text in the arguments listed for one file, in units of `text_cost`: about 16 MB.
+const MAX_LISTED_TEXT: usize = 500_000;
 
 /// How a call relates to the requested names.
 #[derive(

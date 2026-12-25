@@ -43,7 +43,7 @@ const REGISTERS_MET_PER_WORK: usize = 16;
 const REGISTERS_COPIED_PER_WORK: usize = 64;
 
 /// Nodes or evidence IDs compared for each unit of work.
-const COMPARED_PER_WORK: usize = 8;
+pub(crate) const COMPARED_PER_WORK: usize = 8;
 
 /// What the register values of the functions in one file may still cost.
 pub(crate) struct FileWork(Cell<usize>);
@@ -338,6 +338,16 @@ pub enum CaptureValue {
 }
 
 impl CaptureValue {
+    /// Bytes of text that comparing this value looks at.
+    fn text_len(&self) -> usize {
+        match self {
+            Self::LookupLabel { key, .. } => key_len(key),
+            Self::SymbolicPath { segments, .. } => segments.iter().map(|text| text.len()).sum(),
+            Self::LiteralString { value, .. } => value.len(),
+            Self::Closure { .. } | Self::Unknown { .. } => 0,
+        }
+    }
+
     fn evidence_len(&self) -> usize {
         match self {
             Self::LookupLabel { evidence, .. }
@@ -613,20 +623,25 @@ fn value_cost(value: &FlowValue) -> usize {
     }
 }
 
-/// Bytes of text that take about as long to compare as one evidence ID, and that make about as
-/// much output.
+/// Bytes of text that take about as long to compare as one evidence ID.
 const TEXT_COMPARED_PER_EVIDENCE: usize = 32;
+/// Bytes of a call target's name that make about as much output as one evidence ID. JSON can
+/// list every byte as a number.
+const TEXT_PRINTED_PER_EVIDENCE: usize = 8;
 
 fn text_len(kind: &ValueKind) -> usize {
     match kind {
         ValueKind::LiteralString(text) => text.len(),
         ValueKind::SymbolicPath { segments, .. } => segments.iter().map(|text| text.len()).sum(),
-        ValueKind::LookupLabel {
-            key:
-                luad_core::model::ConstantValue::ShortString(key)
-                | luad_core::model::ConstantValue::LongString(key),
-            ..
-        } => key.raw_bytes.len(),
+        ValueKind::LookupLabel { key, .. } => key_len(key),
+        _ => 0,
+    }
+}
+
+fn key_len(key: &luad_core::model::ConstantValue) -> usize {
+    match key {
+        luad_core::model::ConstantValue::ShortString(key)
+        | luad_core::model::ConstantValue::LongString(key) => key.raw_bytes.len(),
         _ => 0,
     }
 }
@@ -635,7 +650,14 @@ fn text_len(kind: &ValueKind) -> usize {
 fn listing_cost(value: &FlowValue) -> usize {
     match value {
         FlowValue::Known(known) => {
-            known.evidence.len() + text_len(&known.kind) / TEXT_COMPARED_PER_EVIDENCE
+            let printed = match &known.kind {
+                kind @ (ValueKind::LookupLabel { .. } | ValueKind::SymbolicPath { .. }) => {
+                    text_len(kind)
+                }
+                // The value is not a target, or has no text.
+                _ => 0,
+            };
+            known.evidence.len() + printed / TEXT_PRINTED_PER_EVIDENCE
         }
         _ => 0,
     }
@@ -2092,10 +2114,19 @@ fn derive_child_captures(
                     limited
                 }
             };
-            candidate
-                .entry(slot as u8)
-                .or_default()
-                .push(value, join_capture);
+            let captured = candidate.entry(slot as u8).or_default();
+            // From the second closure of one prototype on, each value is compared with another.
+            let is_joined = !captured.is_empty();
+            let compared = value.text_len() / TEXT_COMPARED_PER_EVIDENCE;
+            let fits = !is_joined || budget.keep(compared.div_ceil(COMPARED_PER_WORK));
+            let value = if fits {
+                value
+            } else {
+                CaptureValue::Unknown {
+                    reason: CalleeUnresolvedReason::AnalysisLimit,
+                }
+            };
+            captured.push(value, join_capture);
         }
     }
     environments
