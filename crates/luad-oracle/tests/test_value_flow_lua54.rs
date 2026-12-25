@@ -355,3 +355,38 @@ fn changed_instructions_are_described_as_lua_runs_them() {
     });
     assert_eq!(many, expected);
 }
+
+/// How many facts of a committed file match, for the same source compiled for `version`.
+fn count_matches(version: &str, file: &str, query: &str) -> u64 {
+    let root = luad_oracle::find_workspace_root();
+    let path = root.join(format!("tests/fixtures/precompiled/{version}/{file}.luac"));
+    let output = std::process::Command::new(luad_oracle::luad_binary_path())
+        .args(["query", "-f", "json", "--where", query])
+        .arg(path)
+        .output()
+        .expect("run luad");
+    assert_eq!(output.status.code(), Some(0), "{version} {file}: {query}");
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    answer["data"]["count"].as_u64().expect("a count")
+}
+
+#[test]
+fn queries_find_the_same_facts_as_on_lua51() {
+    for (file, query, expected) in [
+        ("hello", "callee.path == \"print\"", 1),
+        ("tables", "callee.path == \"setmetatable\"", 1),
+        ("closures", "call.target == \"proto:0/0\"", 1),
+        ("closures", "origin.kind == \"literal\"", 2),
+        ("tables", "origin.argument.index == 1", 1),
+        ("tables", "string contains \"a\"", 6),
+        ("closures", "mnemonic == \"CLOSURE\"", 3),
+    ] {
+        for version in ["lua51", "lua54"] {
+            assert_eq!(
+                count_matches(version, file, query),
+                expected,
+                "{version}: {query}"
+            );
+        }
+    }
+}
