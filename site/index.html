@@ -121,7 +121,7 @@ Callers of proto:0/1
 <span class="c">…</span></pre>
   <p>
     In this file, always with a fixed word. Give <code>luad calls</code> a folder, such as an
-    unpacked firmware image, and it searches every compiled file in it.
+    unpacked firmware image, and it searches every compiled Lua file in it.
   </p>
   <p class="dim">
     <code>luad calls</code> works on Lua 5.1 and 5.4, and <code>luad callers</code> on 5.1. When luad can't tell which function is called, or where a
@@ -169,7 +169,8 @@ Only calls and what is known of their arguments were compared. Other code can st
   <p>
     A line with <code>-</code> is a call that luad found only in the original
     (<code>param[0]</code> is the function's first parameter). Look at each one before
-    you call it lost, because some harmless rewriting shows up too. An empty list doesn't prove that nothing was lost. In 811 Lua files from six router firmware images,
+    you call it lost, because some harmless rewriting shows up too. No difference
+    doesn't prove that nothing was lost. The check works on Lua 5.1 and 5.4. In 811 Lua files from six router firmware images,
     unluac-rs lost a call like this in 13, and in 104 its source had fewer functions. The
     <a href="https://github.com/dweekly/luad/blob/main/docs/examples/RECIPES.md#14-check-a-decompilers-source-against-the-original">recipe</a>
     explains what the check misses, and the
@@ -310,8 +311,8 @@ Callers of proto:0/28
     <li>Sort an extracted firmware tree by what each file contains, whatever its name.
       That catches compiled chunks named <code>.lua</code>, source named
       <code>.luac</code> and broken files.</li>
-    <li>When a decompiler prints something surprising, use <code>luad disasm</code> to check
-      the instruction and the bytes it came from.</li>
+    <li>When a decompiler prints something surprising, use <code>luad disasm --raw</code> to
+      check the instruction and the bytes it came from.</li>
     <li>Feed your own scripts. JSON and JSONL output come with published schemas and stable
       IDs, so you don't have to parse text.</li>
   </ul>
@@ -362,7 +363,7 @@ Callers of proto:0/28
     <tbody>
       <tr><td>lua5.1</td><td>38</td><td class="ok">Best tested. Reads stock and LNUM32 layouts, and TP-Link Archer files with renumbered opcodes.</td></tr>
       <tr><td>lua5.2</td><td>40</td><td>File structure through inspect and export, plus an unchecked text listing. Also reads OpenTX radio files. No structured disassembly, effects or explain.</td></tr>
-      <tr><td>lua5.3</td><td>47</td><td>File structure through inspect and export, plus an unchecked text listing. Also reads EdgeTX radio and GL.iNet router files. No structured disassembly or explain.</td></tr>
+      <tr><td>lua5.3</td><td>47</td><td>File structure through inspect and export, plus an unchecked text listing. Also reads EdgeTX radio and GL.iNet router files. No structured disassembly, effects or explain.</td></tr>
       <tr><td>lua5.4</td><td>83</td><td>Reads well. Disassembly is checked against official Lua 5.4.8. Also reads GL.iNet router files.</td></tr>
       <tr><td>lua5.5</td><td>85</td><td>File structure through inspect and export, plus a text listing whose opcodes and operands are checked against official Lua 5.5.1. No structured disassembly, effects or explain.</td></tr>
       <tr><td>LuaJIT, Luau</td><td>—</td><td class="dim">Different bytecode formats. luad doesn't read them.</td></tr>
@@ -376,8 +377,9 @@ Callers of proto:0/28
       words and how functions nest, and <code>export --facts prototype,constant,upvalue</code>
       gives functions, constants and upvalues.
       You can also get a text listing (without <code>--effects</code>; unchecked on 5.2 and 5.3), but structured
-      disassembly, effects, <code>explain</code> and the other export facts refuse these
-      versions with an error. Passing the layout and malformed-file tests doesn't mean
+      disassembly, effects, <code>explain</code>, the other export facts, <code>convert</code>
+      and the analysis commands, such as <code>calls</code> and <code>diff --calls</code>,
+      refuse these versions with an error. Passing the layout and malformed-file tests doesn't mean
       every instruction is interpreted correctly, or that every vendor layout works.
     </p>
     <p>
@@ -391,7 +393,7 @@ Callers of proto:0/28
   <p class="dim">
     Cross-file callers depend on which LuCI link convention you pick. Under the strict
     one, most real LuCI libraries come back marked <code>degraded</code> rather than
-    guessed at. <code>trusted-init</code> answers for them, but it doesn't check its
+    guessed at. <code>luci-module-trusted-init</code> answers for them, but it doesn't check its
     assumption. If a module rewrote another module's functions while loading, you'd get a
     wrong answer, though it would still carry the <code>trusted-init</code> label.
   </p>
