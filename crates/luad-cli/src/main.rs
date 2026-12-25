@@ -252,6 +252,7 @@ fn is_resource_limit_code(code: &str) -> bool {
             | "CORE-LIMIT-003"
             | "CORE-LIMIT-004"
             | "CORE-LIMIT-005"
+            | "CORE-LIMIT-006"
             | "CORE-OVERFLOW-001"
             | "CORE-DEPTH-001"
             | "CORE-COUNT-001"
@@ -284,7 +285,7 @@ fn is_resource_limit_code(code: &str) -> bool {
             | "L55-CONST-001"
             | "L55-PROTO-001"
             | "L55-UPVAL-001"
-            | "L55-STR-001"
+            | "L55-STR-002"
     )
 }
 
@@ -504,28 +505,41 @@ fn finish_with_validity(file_path: &str, chunk: &Chunk) -> ExitCode {
     code
 }
 
-/// Decode a chunk again when it is invalid under the profile its header suggests and valid
-/// under another known profile with the same header.
-fn decode_with_fitting_profile(chunk: &Chunk, reader: &mut SafeReader) -> Option<Chunk> {
+/// Decode a chunk with the dialect that its header suggests, or with another known profile that
+/// has the same header if only that one fits.
+///
+/// The first decoding is dropped before the second, so that memory never holds both.
+fn decode_with_fitting_profile<'a>(
+    detected: &dyn Dialect,
+    reader: impl Fn() -> SafeReader<'a>,
+) -> Result<(Chunk, SelectionMode), Box<Diagnostic>> {
+    let chunk = detected.decode_chunk(&mut reader())?;
     // The hint names an action only if the other profile's check finished and passed.
-    chunk.diagnostics.iter().find(|diagnostic| {
+    let other_fits = chunk.diagnostics.iter().any(|diagnostic| {
         diagnostic.code == "L51-PROFILE-001" && diagnostic.suggested_action.is_some()
-    })?;
+    });
+    if !other_fits {
+        return Ok((chunk, SelectionMode::Detected));
+    }
+    let evidence = format!(
+        "; '{}' has the same header but fails validation with {}",
+        chunk.dialect,
+        error_count_text(&chunk.diagnostics)
+    );
+    drop(chunk);
     let candidate = luad_dialect_lua51::Lua51Dialect {
         profile: luad_dialect_lua51::Lua51Profile::Lnum32Tplink,
     };
-    let mut fitting = candidate.decode_chunk(reader).ok()?;
-    if fitting.verdict != Verdict::ValidForParser {
-        return None;
+    if let Ok(mut fitting) = candidate.decode_chunk(&mut reader()) {
+        if fitting.verdict == Verdict::ValidForParser {
+            if let Some(interpretation) = &mut fitting.interpretation {
+                interpretation.detection_evidence.push_str(&evidence);
+            }
+            return Ok((fitting, SelectionMode::Inferred));
+        }
     }
-    if let Some(interpretation) = &mut fitting.interpretation {
-        interpretation.detection_evidence.push_str(&format!(
-            "; '{}' has the same header but fails validation with {}",
-            chunk.dialect,
-            error_count_text(&chunk.diagnostics)
-        ));
-    }
-    Some(fitting)
+    let chunk = detected.decode_chunk(&mut reader())?;
+    Ok((chunk, SelectionMode::Detected))
 }
 
 fn parse_chunk_detailed(
@@ -638,23 +652,23 @@ fn parse_chunk_detailed(
         return Err((ExitCode::UnsupportedFormat, None));
     };
 
-    let mut reader = SafeReader::with_options(bytes, script_line, limits.clone(), mode);
-    match selected_dialect.decode_chunk(&mut reader) {
-        Ok(mut chunk) => {
-            let mut selection_mode = selection_mode;
-            if selection_mode == SelectionMode::Detected {
-                let mut reader = SafeReader::with_options(bytes, script_line, limits, mode);
-                if let Some(fitting) = decode_with_fitting_profile(&chunk, &mut reader) {
-                    if report_errors {
-                        eprintln!(
-                            "{}: {file_path}: read as '{}', the only known profile with this header that fits. Use --dialect to override",
-                            "note".cyan().bold(),
-                            fitting.dialect
-                        );
-                    }
-                    chunk = fitting;
-                    selection_mode = SelectionMode::Inferred;
-                }
+    let reader = || SafeReader::with_options(bytes, script_line, limits.clone(), mode);
+    let decoded = if selection_mode == SelectionMode::Detected {
+        decode_with_fitting_profile(selected_dialect, reader)
+    } else {
+        selected_dialect
+            .decode_chunk(&mut reader())
+            .map(|chunk| (chunk, selection_mode))
+            .map_err(Box::new)
+    };
+    match decoded {
+        Ok((mut chunk, selection_mode)) => {
+            if selection_mode == SelectionMode::Inferred && report_errors {
+                eprintln!(
+                    "{}: {file_path}: read as '{}', the only known profile with this header that fits. Use --dialect to override",
+                    "note".cyan().bold(),
+                    chunk.dialect
+                );
             }
             chunk.sha256.clone_from(&input_identity.sha256);
             chunk.byte_length = input_identity.byte_length;
@@ -711,7 +725,7 @@ fn parse_chunk_detailed(
                     eprintln!("{}: Parsing failed: {}", "error".red().bold(), diag.message);
                 }
             }
-            Err((exit_code, Some(Box::new(diag))))
+            Err((exit_code, Some(diag)))
         }
     }
 }
@@ -2283,6 +2297,9 @@ fn handle_batch_query(
                     "PARSE-UNKNOWN-001" => {
                         unread_reason(&bytes).unwrap_or("unknown or unsupported bytecode format")
                     }
+                    _ if parse_code == ExitCode::LimitExceeded => {
+                        "too large or complex: it reached a safety limit"
+                    }
                     _ => "failed to parse Lua bytecode chunk",
                 };
                 let parse_identity = InputIdentity {
@@ -3240,6 +3257,9 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     "PARSE-UNKNOWN-001" => {
                         unread_reason(&bytes).unwrap_or("unknown or unsupported bytecode format")
                     }
+                    _ if parse_code == ExitCode::LimitExceeded => {
+                        "too large or complex: it reached a safety limit"
+                    }
                     _ => "failed to parse Lua bytecode chunk",
                 };
                 let parse_identity = InputIdentity {
@@ -3872,6 +3892,14 @@ mod tests {
         };
 
         // Operand bounds check failures must return InvalidInput (exit 1)
+        for (code, expected) in [
+            ("CORE-LIMIT-006", ExitCode::LimitExceeded),
+            ("L55-STR-001", ExitCode::InvalidInput),
+            ("L55-STR-002", ExitCode::LimitExceeded),
+        ] {
+            assert_eq!(classify_diagnostic(&make_item(code)), expected, "{code}");
+        }
+
         assert_eq!(
             classify_diagnostic(&make_item("L54-VAL-CONST-001")),
             ExitCode::InvalidInput
