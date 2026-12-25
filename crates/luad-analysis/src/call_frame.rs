@@ -47,3 +47,21 @@ pub(crate) fn runs_functions_from(instruction: &SemanticInstruction) -> Option<u
     }
     invalidation_start(instruction)
 }
+
+/// The registers, first and last, that an instruction changes besides the results it lists.
+/// `CONCAT` joins its operands in place, and `FORPREP` turns a limit and step that are strings
+/// into numbers.
+pub(crate) fn changed_in_place(instruction: &SemanticInstruction) -> Option<(u8, u8)> {
+    let register = |position: usize| match instruction.operands.get(position) {
+        Some(TypedOperand::Register { index }) => Some(*index),
+        _ => None,
+    };
+    match instruction.mnemonic.as_str() {
+        "CONCAT" => Some((register(1)?, register(2)?)),
+        "FORPREP" => {
+            let base = register(0)?;
+            Some((base.checked_add(1)?, base.saturating_add(2)))
+        }
+        _ => None,
+    }
+}
