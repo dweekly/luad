@@ -755,7 +755,7 @@ fn registers_outside_the_result_are_not_kept_after_they_change() {
 }
 
 /// A C function called with `TAILCALL` can leave Lua too little stack, whatever number of results
-/// the instruction asks for. The next metamethod then overwrites registers in use.
+/// the instruction asks for. The next open call or metamethod then overwrites registers in use.
 #[test]
 fn nothing_is_known_where_a_tail_call_can_lower_the_stack() {
     let strings = ["collectgarbage", "sink", "x", "meta", "key"];
