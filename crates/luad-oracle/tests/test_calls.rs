@@ -498,6 +498,10 @@ fn loop_variables_are_described_by_what_the_loop_goes_over() {
             "local v for _, w in ipairs(t) do v = w end sink(v)",
             "sink(<<item 2 of ipairs(t)> | nil>)",
         ),
+        (
+            "local s = 1 while x do for i = s, 9 do sink(i) end s = 2 end",
+            "sink(<number from <1.0 | 2.0> to 9.0>)",
+        ),
         // The iterator is called each time round and could change the table.
         (
             "local a = {'a'} up = a for v in f do sink(a) end",
@@ -550,9 +554,9 @@ fn a_numeric_loop_that_never_runs_leaves_its_variable_alone() {
 /// Valid bytecode can use a loop's registers in ways that the compiler never does.
 #[test]
 fn loops_that_a_compiler_would_not_write_are_not_misdescribed() {
-    let strings = ["sink", "x", "y"];
+    let strings = ["sink", "x", "y", "1"];
     type Code = fn(&dyn Fn(&str) -> u32) -> Vec<u32>;
-    let cases: [(Code, &str); 3] = [
+    let cases: [(Code, &str); 6] = [
         // `FORPREP` leaves the start minus the step in the counter.
         (
             |k| {
@@ -581,6 +585,59 @@ fn loops_that_a_compiler_would_not_write_are_not_misdescribed() {
                     Raw::encode_iabc(Op::Return, 0, 1, 0),
                     Raw::encode_iabx(Op::GetGlobal, 2, k("sink")),
                     Raw::encode_iabc(Op::Call, 2, 2, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            "sink(<overwritten>)",
+        ),
+        // The step is "x or y" both times, but not the same one.
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("x")),
+                    Raw::encode_iabx(Op::GetGlobal, 1, k("x")),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("y")),
+                    Raw::encode_iabc(Op::Test, 0, 0, 0),
+                    Raw::encode_iasbx(Op::Jmp, 0, 1),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("x")),
+                    Raw::encode_iasbx(Op::ForPrep, 0, 4),
+                    Raw::encode_iabx(Op::GetGlobal, 4, k("sink")),
+                    Raw::encode_iabc(Op::Move, 5, 3, 0),
+                    Raw::encode_iabc(Op::Call, 4, 2, 1),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("x")),
+                    Raw::encode_iasbx(Op::ForLoop, 0, -5),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            "sink(<overwritten>)",
+        ),
+        // `FORPREP` turns a limit that is a string into a number.
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("x")),
+                    Raw::encode_iabx(Op::LoadK, 1, k("1")),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("x")),
+                    Raw::encode_iasbx(Op::ForPrep, 0, 0),
+                    Raw::encode_iasbx(Op::ForLoop, 0, -1),
+                    Raw::encode_iabx(Op::GetGlobal, 3, k("sink")),
+                    Raw::encode_iabc(Op::Move, 4, 1, 0),
+                    Raw::encode_iabc(Op::Call, 3, 2, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            "sink(<overwritten>)",
+        ),
+        // `CONCAT` leaves what it has joined so far in its operands' registers.
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("x")),
+                    Raw::encode_iabx(Op::LoadK, 1, k("1")),
+                    Raw::encode_iabc(Op::Concat, 2, 0, 1),
+                    Raw::encode_iabx(Op::GetGlobal, 3, k("sink")),
+                    Raw::encode_iabc(Op::Move, 4, 0, 0),
+                    Raw::encode_iabc(Op::Call, 3, 2, 1),
                     Raw::encode_iabc(Op::Return, 0, 1, 0),
                 ]
             },

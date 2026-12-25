@@ -32,6 +32,8 @@ const MAX_REGISTER_WINDOW: usize = 256;
 const MAX_TRANSFER_STEPS: usize = 1_000_000;
 /// Looking at a node costs much less than building one.
 const NODES_LOOKED_AT_PER_WORK: usize = 16;
+/// Most nodes and evidence IDs that the variables of one generic loop copy in all.
+const MAX_COPIED_FOR_LOOP_VARIABLES: usize = 20_000;
 const MAX_ALTERNATIVES: usize = 8;
 /// How many entries of a list each `SETLIST` but the last stores, `LFIELDS_PER_FLUSH` in Lua.
 const LIST_BATCH: usize = 50;
@@ -1635,6 +1637,11 @@ fn transfer_forprep(
         ),
     );
     let hidden = unknown(OriginUnknownReason::Overwritten, [instruction.id.clone()]);
+    // Lua turns a limit or step that is a string into a number here. `FORLOOP` also tells by
+    // these marks that nothing has written the registers since.
+    for register in [1, 2].into_iter().filter_map(|n| base.checked_add(n)) {
+        set_register(state, register, FlowValue::origin(hidden.clone()));
+    }
     // Lua 5.4 starts the first round from here, without going through `FORLOOP`.
     if value_view::is_lua54_numeric_loop(instruction) {
         if let Some(variable) = base.checked_add(3) {
@@ -1650,7 +1657,10 @@ fn transfer_forloop(
     before: &RegisterState,
     state: &mut RegisterState,
 ) -> usize {
-    let Some(base) = register_operand(instruction, 0) else {
+    let (Some(base), Some(variable)) = (
+        register_operand(instruction, 0),
+        loop_variable_register(instruction),
+    ) else {
         return 0;
     };
     let counter = get_register(before, base);
@@ -1660,42 +1670,26 @@ fn transfer_forloop(
     let Some(counts) = held.counts.as_deref() else {
         return 0;
     };
-    let mut copied = held.cost;
+    // A new limit or step makes the numbers something else than what `FORPREP` was given.
+    let is_unchanged = |offset: u8| {
+        let value = base.checked_add(offset).map(|n| get_register(before, n));
+        matches!(value, Some(FlowValue::Origin(value)) if value.expression == held.expression)
+    };
+    if !is_unchanged(1) || !is_unchanged(2) {
+        return 0;
+    }
     let mut counts = counts.clone();
+    let copied = held.cost;
+    counts.evidence.push(instruction.id.clone());
+    let described = bounded_expression(counts.kind, counts.evidence);
     if value_view::is_lua54_numeric_loop(instruction) {
-        // Lua 5.4 reads the step again, but counts the rounds before the first.
-        let step = base.checked_add(2).map(|step| get_register(before, step));
-        let is_set_by = |loop_id: &StableId| matches!(&step, Some(FlowValue::Origin(step)) if step.evidence[..] == [loop_id.clone()]);
-        if !matches!(&counts.kind, OriginExpressionKind::LoopVariable { loop_id, .. } if is_set_by(loop_id))
-        {
-            return copied;
+        // Lua 5.4 counts the rounds that are left in the register of the limit.
+        if let Some(rounds) = base.checked_add(1) {
+            set_register(state, rounds, get_register(before, rounds));
         }
-    } else if let OriginExpressionKind::LoopVariable { over, .. } = &mut counts.kind {
-        // Lua 5.1 reads the limit and step again each time round.
-        let current = |offset: u8| {
-            let register = base.checked_add(offset)?;
-            Some(origin_from_flow(get_register(before, register)))
-        };
-        let (Some(limit), Some(step), [_, first_limit, first_step]) =
-            (current(1), current(2), over.as_mut_slice())
-        else {
-            return copied;
-        };
-        copied += retained_nodes(&limit) + retained_nodes(&step);
-        // The first value is the start only if this step is the one that `FORPREP` took off.
-        if !same_shape(first_step, &step) {
-            return copied;
-        }
-        *first_limit = limit;
-        union_expression_evidence(first_step, &step);
     }
     set_register(state, base, counter);
-    let Some(register) = loop_variable_register(instruction) else {
-        return copied;
-    };
-    counts.evidence.push(instruction.id.clone());
-    let variable = bounded_expression(counts.kind, counts.evidence);
-    set_register(state, register, FlowValue::origin(variable));
+    set_register(state, variable, FlowValue::origin(described));
     copied
 }
 
@@ -1714,11 +1708,11 @@ fn transfer_tforloop(
         Some(TypedOperand::ImmediateInt { value }) => (4, usize::try_from(*value).unwrap_or(0)),
         _ => return 0,
     };
-    let value = |offset: u8| {
-        let register = base.checked_add(offset)?;
-        Some(origin_from_flow(get_register(before, register)))
+    let held = |offset: u8| match before.get(usize::from(base.checked_add(offset)?)) {
+        Some(FlowValue::Origin(held)) => Some(held),
+        _ => None,
     };
-    let (Some(iterator), Some(iterator_state)) = (value(0), value(1)) else {
+    let (Some(iterator), Some(iterator_state)) = (held(0), held(1)) else {
         return 0;
     };
     let from_one_call = matches!(
@@ -1730,24 +1724,36 @@ fn transfer_tforloop(
     );
     let mut over = vec![iterator];
     over.extend((!from_one_call).then_some(iterator_state));
-    let mut copied: usize = over.iter().map(retained_nodes).sum();
-    let per_variable = copied;
-    for index in 0..count {
-        let register = u8::try_from(index)
-            .ok()
-            .and_then(|index| base.checked_add(first)?.checked_add(index));
-        let Some(register) = register else { break };
-        let variable = bounded_expression(
-            OriginExpressionKind::LoopVariable {
-                loop_id: instruction.id.clone(),
-                loop_kind: LoopKind::Generic,
-                variable_index: index,
-                over: over.clone(),
-            },
-            [instruction.id.clone()],
-        );
-        copied += per_variable;
+    let variables: Vec<_> = (0..count)
+        .map_while(|index| {
+            let register = base
+                .checked_add(first)?
+                .checked_add(u8::try_from(index).ok()?)?;
+            Some((index, register))
+        })
+        .collect();
+    // Every variable holds its own copy, so the limit has to come before the copies.
+    let copied = over.iter().map(|value| value.cost).sum::<usize>() * variables.len();
+    let is_too_much = copied > MAX_COPIED_FOR_LOOP_VARIABLES;
+    for (variable_index, register) in variables {
+        let variable = if is_too_much {
+            unknown(OriginUnknownReason::AnalysisLimit, [instruction.id.clone()])
+        } else {
+            let over = over.iter().map(|held| OriginExpression::clone(held));
+            bounded_expression(
+                OriginExpressionKind::LoopVariable {
+                    loop_id: instruction.id.clone(),
+                    loop_kind: LoopKind::Generic,
+                    variable_index,
+                    over: over.collect(),
+                },
+                [instruction.id.clone()],
+            )
+        };
         set_register(state, register, FlowValue::origin(variable));
+    }
+    if is_too_much {
+        return 0;
     }
     copied
 }

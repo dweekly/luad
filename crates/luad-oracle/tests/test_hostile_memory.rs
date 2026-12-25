@@ -499,3 +499,17 @@ fn test_what_a_loop_goes_over_is_not_copied_per_variable_without_limit() {
         &commands,
     );
 }
+
+#[test]
+fn test_one_loop_does_not_copy_a_long_history_into_every_variable() {
+    let variables: Vec<_> = (0..180).map(|n| format!("v{n}")).collect();
+    let source = format!(
+        "local x, y = a, b {} {} for {} in f, x do sink(v1) end",
+        "y = x x = y ".repeat(700),
+        "x = x + x ".repeat(7),
+        variables.join(", ")
+    );
+    let bytes = luad_oracle::compile_source_lua51(&source, true).expect("compile");
+    let commands: [&[&str]; 2] = [&["origins", "-f", "json"], &["calls"]];
+    assert_commands("one-loop.luac", &bytes, SMALL_KIB, 0, &commands);
+}
