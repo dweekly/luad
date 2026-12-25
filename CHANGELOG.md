@@ -19,7 +19,7 @@ is promoted to a supported tier and no interface carries a compatibility promise
   out of a list, the command says so and exits 5: `ANA-LIMIT-003` for parameter fields,
   `ANA-LIMIT-004` for the targets of calls, and `ANA-LIMIT-005` for `query` on
   `origin.kind`. No limit was reached by the ordinary files we tried.
-  One of the limits is for a whole file: `origins` takes 6 s on an 81 KB file of 40 functions
+  One of the limits is for a whole file: `origins` takes 1 s on an 81 KB file of 40 functions
   with 48 nested loops each, where 0.6.0 took over 40 s.
 - `origins` treats values that change inside a loop differently: it gives up on one register at
   a time, and never because a loop passes one value around several variables.
