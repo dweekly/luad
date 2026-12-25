@@ -797,11 +797,18 @@ fn run_dataflow(
                     set_register(&mut ended, register, value);
                     skip_state = Some((crate::CfgEdgeKind::Fallthrough, ended));
                 }
-                // A generic loop ends when its first variable is nil.
+                // A generic loop ends when its first variable is nil. The others can hold
+                // anything then.
                 if instruction.mnemonic == "TFORLOOP" {
                     let first = register_operand(instruction, 0).and_then(|r| r.checked_add(3));
                     if let Some(first) = first {
                         let mut ended = state.clone();
+                        let reason = OriginUnknownReason::Overwritten;
+                        let rest = FlowValue::origin(unknown(reason, [instruction.id.clone()]));
+                        let count = count_operands(instruction).first().map_or(0, |(n, _)| *n);
+                        for register in (first..=u8::MAX).take(count).skip(1) {
+                            set_register(&mut ended, register, rest.clone());
+                        }
                         set_register(&mut ended, first, nil_from(instruction.id.clone()));
                         skip_state = Some((crate::CfgEdgeKind::ConditionalSkip, ended));
                     }
@@ -1687,7 +1694,7 @@ fn transfer_gettable(
         set_register(
             state,
             destination.saturating_add(1),
-            get_register(before, source),
+            add_evidence(get_register(before, source), &instruction.id),
         );
     }
     let Some((constant_index, constant)) = constant_operand(instruction, 0) else {

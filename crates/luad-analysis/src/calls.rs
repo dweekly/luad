@@ -495,7 +495,7 @@ impl Describer<'_> {
                 self.list(&over[..over.len().min(2)], " to ", |d, part| {
                     d.value(part, depth);
                 });
-                let by_one = |step: &&OriginExpression| !matches!(&step.kind, Kind::Literal { value, .. } if value.render() == "1.0");
+                let by_one = |step: &&OriginExpression| !matches!(&step.kind, Kind::Literal { value, .. } if matches!(value.render().as_str(), "1" | "1.0"));
                 if let Some(step) = over.get(2).filter(by_one) {
                     self.push(" by ");
                     self.value(step, depth);
