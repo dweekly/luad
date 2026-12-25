@@ -45,6 +45,8 @@ const MAX_PARAMETER_FIELD_KEYS: usize = 1_000_000;
 /// Evidence IDs of one function's values that may be looked up among the reads whose result a
 /// limit left unknown.
 const MAX_LOST_FIELD_LOOKUPS: usize = 2_000_000;
+/// The same for all functions of one file.
+const MAX_FILE_LOST_FIELD_LOOKUPS: usize = 100_000_000;
 
 /// Most arguments of one chunk listed as `analysis-limit` after [`MAX_ARGUMENT_NODES`], so that
 /// a call still lists its arguments. Calls past this report only how many there are.
@@ -569,6 +571,7 @@ struct ArgumentBudget {
     nodes: Cell<usize>,
     /// Keys on the paths of the parameter fields that can still be listed.
     field_keys: Cell<usize>,
+    lost_field_lookups: Cell<usize>,
     /// Arguments that can still be listed without their origin once `nodes` runs out.
     placeholders: Cell<usize>,
     /// Whether to describe the called values too, which takes from the same limits.
@@ -585,6 +588,7 @@ impl ArgumentBudget {
             lookback_steps: Cell::new(MAX_TABLE_LOOKBACK_STEPS),
             nodes: Cell::new(MAX_ARGUMENT_NODES),
             field_keys: Cell::new(MAX_PARAMETER_FIELD_KEYS),
+            lost_field_lookups: Cell::new(MAX_FILE_LOST_FIELD_LOOKUPS),
             placeholders: Cell::new(MAX_ARGUMENT_PLACEHOLDERS),
             stopped: Cell::new(false),
             work: FileWork::new(),
@@ -2691,15 +2695,15 @@ fn collect_parameter_fields(
     }
     let frame_size = usize::from(proto.maxstacksize);
     let mut facts = Vec::new();
-    let mut lost = LostFields::new(proto, captures);
+    let mut lost = LostFields::new(proto, captures, budget);
     let mut has_hidden_base = false;
     let mut incomplete = false;
     // The second time, the fields that a loop brings back are known too.
     for repeated in [false, true] {
-        if repeated && (incomplete || !has_hidden_base || lost.reads.is_empty()) {
+        if repeated && (incomplete || !has_hidden_base || lost.read_count == 0) {
             break;
         }
-        let known_before = lost.reads.len();
+        let known_before = lost.read_count;
         for block in cfg.blocks.iter().filter(|block| block.is_reachable) {
             let mut state = in_states[block.index].clone();
             for &pc in &block.instruction_pcs {
@@ -2738,7 +2742,7 @@ fn collect_parameter_fields(
             }
         }
         // More loops could bring back still more, and following them all is not worth it.
-        incomplete |= repeated && lost.reads.len() > known_before;
+        incomplete |= repeated && lost.read_count > known_before;
     }
     facts.sort_by_key(|fact| fact.pc);
     (facts, incomplete)
@@ -2750,26 +2754,35 @@ fn collect_parameter_fields(
 /// comes from elsewhere is no field of a parameter, whatever limit it reached.
 struct LostFields<'a> {
     owner: &'a ProtoPath,
-    /// Captured values that a limit left unknown. One may be the key of a field.
-    captures: BTreeSet<StableId>,
-    reads: BTreeSet<StableId>,
-    /// How many more IDs may be looked up in `reads`.
+    /// Upvalues whose value a limit left unknown. One may be the key of a field.
+    captures: BTreeSet<usize>,
+    /// Whether each instruction of the function is such a read.
+    reads: Vec<bool>,
+    read_count: usize,
+    /// How many more IDs may be looked up for this function.
     lookups_left: Cell<usize>,
+    budget: &'a ArgumentBudget,
 }
 
 impl<'a> LostFields<'a> {
-    fn new(proto: &'a Prototype, captures: Captures<OriginExpression>) -> Self {
+    fn new(
+        proto: &'a Prototype,
+        captures: Captures<OriginExpression>,
+        budget: &'a ArgumentBudget,
+    ) -> Self {
         let limited = captures
             .upvalues
             .iter()
             .filter(|(_, value)| first_cutoff(value).is_some())
-            .map(|(&index, _)| StableId::upvalue(proto.path.clone(), usize::from(index)))
+            .map(|(&index, _)| usize::from(index))
             .collect();
         Self {
             owner: &proto.path,
             captures: limited,
-            reads: BTreeSet::new(),
+            reads: vec![false; proto.instructions.len()],
+            read_count: 0,
             lookups_left: Cell::new(MAX_LOST_FIELD_LOOKUPS),
+            budget,
         }
     }
 
@@ -2789,7 +2802,13 @@ impl<'a> LostFields<'a> {
         }
         match origin(2) {
             Some(FlowValue::Origin(key)) if first_cutoff(key).is_some() => {
-                key.evidence.iter().any(|id| self.captures.contains(id))
+                let is_limited = |id: &StableId| match id {
+                    StableId::Upvalue { proto, index } => {
+                        self.captures.contains(index) && proto == self.owner
+                    }
+                    _ => false,
+                };
+                !self.captures.is_empty() && self.any_evidence(key, is_limited)
             }
             _ => true,
         }
@@ -2799,18 +2818,33 @@ impl<'a> LostFields<'a> {
         let result =
             register_operand(instruction, 0).and_then(|register| after.get(usize::from(register)));
         if matches!(result, Some(FlowValue::Origin(value)) if first_cutoff(value).is_some()) {
-            self.reads.insert(instruction.id.clone());
+            if let Some(is_read) = self.reads.get_mut(instruction.pc) {
+                self.read_count += usize::from(!*is_read);
+                *is_read = true;
+            }
         }
     }
 
-    /// Whether the value may come from one of the reads. It may once no lookups are left.
+    /// Whether the value may come from one of the reads.
     fn may_be(&self, value: &OriginExpression) -> bool {
-        if self.reads.is_empty() {
-            return false;
-        }
-        let left = self.lookups_left.get().checked_sub(value.evidence.len());
-        self.lookups_left.set(left.unwrap_or(0));
-        left.is_none() || value.evidence.iter().any(|id| self.reads.contains(id))
+        // The path comes last, because it can be long and evidence is often from other functions.
+        let is_read = |id: &StableId| match id {
+            StableId::Instruction { proto, pc } => {
+                self.reads.get(*pc) == Some(&true) && proto == self.owner
+            }
+            _ => false,
+        };
+        self.read_count > 0 && self.any_evidence(value, is_read)
+    }
+
+    /// Whether any evidence of the value is as wanted. It may be once no lookups are left.
+    fn any_evidence(&self, value: &OriginExpression, wanted: impl Fn(&StableId) -> bool) -> bool {
+        let fits = [&self.lookups_left, &self.budget.lost_field_lookups].map(|left| {
+            let rest = left.get().checked_sub(value.evidence.len());
+            left.set(rest.unwrap_or(0));
+            rest.is_some()
+        });
+        fits.contains(&false) || value.evidence.iter().any(wanted)
     }
 }
 
