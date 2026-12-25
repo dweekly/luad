@@ -9,6 +9,7 @@ use std::sync::Arc;
 use luad_core::diagnostic::{Diagnostic, DiagnosticCategory};
 use luad_core::{
     model::{ConstantValue, LuaString, Prototype},
+    scalar::{render_byte_string, render_float, render_integer},
     EffectTarget, ImplicitEffect, ProtoPath, SemanticInstruction, StableId, TypedOperand,
 };
 use schemars::JsonSchema;
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::callees::{exceeds_state_slots, FileWork, ValueWork};
 use crate::closure_writes::{Captures, ClosureWrites};
-use crate::later_writes::LaterWrites;
+use crate::later_writes::{IndexSet, LaterWrites};
 use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
 use crate::ControlFlowGraph;
 use table_literals::BlockTables;
@@ -30,6 +31,8 @@ const NODES_LOOKED_AT_PER_WORK: usize = 16;
 /// Going through two equal expressions side by side costs less still.
 const NODES_MATCHED_PER_WORK: usize = 64;
 const MAX_ALTERNATIVES: usize = 8;
+/// How many entries of a list each `SETLIST` but the last stores, `LFIELDS_PER_FLUSH` in Lua.
+const LIST_BATCH: usize = 50;
 /// Instructions one file may have looked back over to describe tables passed to calls.
 const MAX_TABLE_LOOKBACK_STEPS: usize = 20_000_000;
 /// Expression nodes and evidence IDs one file may keep for the arguments of its calls. Long
@@ -76,6 +79,49 @@ pub enum OriginLiteral {
     String {
         value: LuaString,
     },
+}
+
+impl OriginLiteral {
+    /// Render one preserved origin literal in the text form the origin expressions use.
+    #[must_use]
+    pub fn render(&self) -> String {
+        match self {
+            OriginLiteral::Nil => "nil".to_string(),
+            OriginLiteral::Boolean { value } => value.to_string(),
+            OriginLiteral::Integer { value, .. } => render_integer(*value),
+            // `OriginLiteral::Float` stores only the preserved bytes because the
+            // enum derives `Eq`. Decode them back to binary64 so the scalar
+            // authority owns this spelling too; a byte width other than the
+            // declared four or eight is not a float this renderer can speak
+            // for, so it shows the bytes.
+            OriginLiteral::Float { raw_hex, .. } => match float_from_raw_hex(raw_hex) {
+                Some(value) => render_float(value),
+                None => format!("float({raw_hex})"),
+            },
+            OriginLiteral::String { value } => render_byte_string(&value.raw_bytes),
+        }
+    }
+}
+
+/// Decode a preserved little-endian `lua_Number` constant back to its value.
+///
+/// A Lua 5.1 header declares `sizeof(lua_Number)` as 4 or 8. The parser widens a
+/// four-byte binary32 to binary64 exactly (`f64::from(f32)`), and this helper
+/// repeats that widening so both widths reach the scalar authority as the same
+/// `f64` the typed constant carries.
+fn float_from_raw_hex(raw_hex: &str) -> Option<f64> {
+    let bytes = hex::decode(raw_hex).ok()?;
+    match bytes.len() {
+        4 => {
+            let bytes: [u8; 4] = bytes.try_into().ok()?;
+            Some(f64::from(f32::from_bits(u32::from_le_bytes(bytes))))
+        }
+        8 => {
+            let bytes: [u8; 8] = bytes.try_into().ok()?;
+            Some(f64::from_bits(u64::from_le_bytes(bytes)))
+        }
+        _ => None,
+    }
 }
 
 /// Closed reasons why the analysis cannot describe a value expression.
@@ -249,6 +295,11 @@ pub struct CallOriginFact {
     pub call_kind: String,
     pub callee_register: u8,
     pub argument_window: CallArgumentWindow,
+    /// Origin of the called value, which only `calls` asks for. Not part of the serialized
+    /// fact, which leaves naming the callee to `callees`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub callee_origin: Option<OriginExpression>,
 }
 
 /// Whether a parameter-rooted table access reads the key or writes it.
@@ -388,6 +439,7 @@ enum FlowValue {
 /// The expression in a register, with what table writes ask of every register.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HeldOrigin {
+    /// Shared on its own, so that a note about it can change without a copy.
     expression: Arc<OriginExpression>,
     /// What copying the expression costs, in nodes and evidence IDs.
     cost: usize,
@@ -395,6 +447,8 @@ struct HeldOrigin {
     text_cost: usize,
     /// Whether a table is anywhere in it.
     has_table: bool,
+    /// Whether the entries of this list hold a table. False for any other value.
+    has_nested_table: bool,
     /// Whether it is a table that no instruction has read from this register since it was made,
     /// except to fill it. Then no other register holds the table or anything made from it.
     is_only_copy: bool,
@@ -431,14 +485,31 @@ impl FlowValue {
 
     fn table(expression: OriginExpression, is_only_copy: bool) -> Self {
         let has_table = contains_table(&expression);
+        let has_nested_table = match &expression.kind {
+            OriginExpressionKind::Table { entries } => entries.iter().any(contains_table),
+            _ => false,
+        };
         let cost = retained_nodes(&expression);
         Self::Origin(Arc::new(HeldOrigin {
             text_cost: text_cost(&expression),
             expression: Arc::new(expression),
             cost,
             has_table,
+            has_nested_table,
             is_only_copy,
         }))
+    }
+
+    /// The same value, once another register may hold the table as well.
+    fn with_other_copies(&self) -> Self {
+        match self {
+            Self::Origin(held) if held.is_only_copy => Self::Origin(Arc::new(HeldOrigin {
+                expression: Arc::clone(&held.expression),
+                is_only_copy: false,
+                ..**held
+            })),
+            _ => self.clone(),
+        }
     }
 
     fn is_only_copy(&self) -> bool {
@@ -454,14 +525,17 @@ struct ArgumentBudget {
     field_keys: Cell<usize>,
     /// Arguments that can still be listed without their origin once `nodes` runs out.
     placeholders: Cell<usize>,
+    /// Whether to describe the called values too, which takes from the same limits.
+    with_callees: bool,
     /// Whether a limit on the work for a function or the file was reached.
     stopped: Cell<bool>,
     work: FileWork,
 }
 
 impl ArgumentBudget {
-    fn new() -> Self {
+    fn new(with_callees: bool) -> Self {
         Self {
+            with_callees,
             lookback_steps: Cell::new(MAX_TABLE_LOOKBACK_STEPS),
             nodes: Cell::new(MAX_ARGUMENT_NODES),
             field_keys: Cell::new(MAX_PARAMETER_FIELD_KEYS),
@@ -479,12 +553,14 @@ impl ArgumentBudget {
         self.charge(&self.nodes, retained_nodes(expression))
     }
 
-    /// `keep` for an argument, which is printed with all of its text.
+    /// `keep` for an argument, which is printed with all of its text. `list_calls` has its own
+    /// limit for that, because it prints only some of the calls.
     fn keep_argument(&self, expression: &OriginExpression) -> bool {
-        self.charge(
-            &self.nodes,
-            retained_nodes(expression) + text_cost(expression),
-        )
+        let text = match self.with_callees {
+            true => 0,
+            false => text_cost(expression),
+        };
+        self.charge(&self.nodes, retained_nodes(expression) + text)
     }
 
     /// Whether no expression fits any more, so there is no use in building one.
@@ -538,13 +614,22 @@ struct DataflowResult {
 /// Analyze every prototype in structural order with conservative closure captures.
 #[must_use]
 pub fn analyze_chunk_origins(chunk: &luad_core::model::Chunk) -> ChunkOriginAnalysis {
+    analyze_origins(chunk, false)
+}
+
+/// `analyze_chunk_origins`, with `callee_origin` for the calls.
+pub(crate) fn analyze_origins_with_callees(chunk: &luad_core::model::Chunk) -> ChunkOriginAnalysis {
+    analyze_origins(chunk, true)
+}
+
+fn analyze_origins(chunk: &luad_core::model::Chunk, with_callees: bool) -> ChunkOriginAnalysis {
     let summary = crate::capture_mutation::CaptureMutationSummary::build(
         chunk,
         crate::callees::DEFAULT_CAPTURE_MUTATION_BUDGET,
     );
     let mut prototypes = Vec::new();
     let root_captures = root_capture_environment(&chunk.main_proto);
-    let budget = ArgumentBudget::new();
+    let budget = ArgumentBudget::new(with_callees);
     budget.stopped.set(summary.exhausted);
     analyze_proto_tree(
         &chunk.dialect,
@@ -574,9 +659,11 @@ fn analyze_proto_tree(
         ClosureWrites::new(&instructions, &cfg, is_closure_binding, |child, slot| {
             summary.assigns_slot(child, slot)
         });
+    let captured = captured_registers(&instructions);
     let captures = Captures {
         upvalues: captures,
         closure_writes: &closure_writes,
+        captured,
         limited: summary.exhausted,
     };
     let dataflow = run_dataflow(proto, &instructions, &cfg, captures, &budget.work);
@@ -1446,23 +1533,20 @@ fn transfer(
                 set_register(state, destination, FlowValue::origin(result));
             }
         }
-        "SETLIST" => cost = transfer_setlist(instruction, before, state),
+        "SETLIST" => cost = transfer_setlist(instruction, before, state, captures),
         "SETTABLE" => {
-            cost = invalidate_table_aliases(
-                state,
-                before,
-                register_operand(instruction, 0),
-                instruction,
-            );
+            let base = register_operand(instruction, 0);
+            cost = invalidate_table_aliases(state, before, base, instruction, captures);
         }
         "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "POW" => {
             transfer_binary(instruction, before, state)
         }
         "UNM" | "NOT" | "LEN" => transfer_unary(instruction, before, state),
         "CONCAT" => transfer_concat(instruction, before, state),
-        "TFORLOOP" => cost = invalidate_table_values(state, instruction),
-        "CALL" => {
-            cost = invalidate_table_values(state, instruction);
+        "TFORLOOP" => cost = invalidate_table_values(state, instruction, captures),
+        // A tail call to a C function goes on with the next instruction.
+        "CALL" | "TAILCALL" => {
+            cost = invalidate_table_values(state, instruction, captures);
             transfer_call_results(instruction, state, frame_size);
         }
         "VARARG" => transfer_vararg(instruction, state, frame_size),
@@ -1541,14 +1625,8 @@ fn note_copies(instruction: &SemanticInstruction, state: &mut RegisterState) {
         };
         let slots = state.iter_mut().zip(0..=u8::MAX).skip(usize::from(start));
         for (slot, register) in slots.take_while(|(_, register)| *register <= end) {
-            match &*slot {
-                FlowValue::Origin(held) if held.is_only_copy && Some(register) != filled => {
-                    *slot = FlowValue::Origin(Arc::new(HeldOrigin {
-                        is_only_copy: false,
-                        ..HeldOrigin::clone(held)
-                    }));
-                }
-                _ => {}
+            if slot.is_only_copy() && Some(register) != filled {
+                *slot = slot.with_other_copies();
             }
         }
     }
@@ -1764,10 +1842,21 @@ fn transfer_concat(
     set_register(state, *destination, FlowValue::origin(result));
 }
 
+/// Whether a table's last entry stands for any number of values.
+fn is_open_tail(entry: &OriginExpression) -> bool {
+    matches!(
+        entry.kind,
+        OriginExpressionKind::Unknown {
+            reason: OriginUnknownReason::OpenResultWindow | OriginUnknownReason::OpenArgumentWindow,
+        }
+    )
+}
+
 fn transfer_setlist(
     instruction: &SemanticInstruction,
     before: &RegisterState,
     state: &mut RegisterState,
+    captures: Captures<OriginExpression>,
 ) -> usize {
     let Some(base) = register_operand(instruction, 0) else {
         return 0;
@@ -1775,6 +1864,11 @@ fn transfer_setlist(
     let counts = count_operands(instruction);
     let Some((count, variable)) = counts.first().copied() else {
         return 0;
+    };
+    let count = if variable {
+        determinable_prefix_length(before, base, before.len()).len()
+    } else {
+        count
     };
     // Compiled code fills a list before anything else can hold it. Otherwise a copy could be
     // anywhere, and would lack the new entries.
@@ -1784,23 +1878,23 @@ fn transfer_setlist(
     let cost = if is_only_copy {
         0
     } else {
-        invalidate_table_values(state, instruction)
+        invalidate_table_values(state, instruction, captures)
     };
     if variable {
-        set_register(
-            state,
-            base,
-            FlowValue::origin(unknown(
-                OriginUnknownReason::OpenArgumentWindow,
-                [instruction.id.clone()],
-            )),
-        );
-        return cost;
+        close_open_window(state, base, instruction);
     }
     let table = origin_from_flow(get_register(before, base));
     let mut table_evidence = table.evidence.clone();
+    let batch = counts.get(1).map_or(0, |(batch, _)| *batch);
     let mut entries = match &table.kind {
-        OriginExpressionKind::Table { entries } => entries.clone(),
+        // Each write says which positions it fills. Any but the next ones would replace
+        // entries, leave a gap or, after an open list, start at an unknown place.
+        OriginExpressionKind::Table { entries }
+            if batch.checked_sub(1).map(|filled| filled * LIST_BATCH) == Some(entries.len())
+                && !entries.last().is_some_and(is_open_tail) =>
+        {
+            entries.clone()
+        }
         _ => {
             let reason = first_cutoff(&table).unwrap_or(OriginUnknownReason::UnsupportedValue);
             set_register(
@@ -1828,6 +1922,23 @@ fn transfer_setlist(
         };
         entries.push(origin_from_flow(get_register(state, register)));
     }
+    if variable {
+        // One last entry stands for however many values the open tail holds.
+        let tail = before
+            .get(usize::from(base) + 1 + count)
+            .cloned()
+            .map(origin_from_flow)
+            .filter(|tail| {
+                let reason = OriginUnknownReason::OpenResultWindow;
+                tail.kind == OriginExpressionKind::Unknown { reason }
+            });
+        entries.push(tail.unwrap_or_else(|| {
+            unknown(
+                OriginUnknownReason::OpenArgumentWindow,
+                [instruction.id.clone()],
+            )
+        }));
+    }
     table_evidence.push(instruction.id.clone());
     set_register(
         state,
@@ -1840,6 +1951,31 @@ fn transfer_setlist(
     cost
 }
 
+/// Mark the registers a `SETLIST` took an open result list from.
+///
+/// What is left there are single results, no longer the whole list. All share one value, so a
+/// file that repeats this does not collect evidence in every register.
+fn close_open_window(state: &mut RegisterState, base: u8, instruction: &SemanticInstruction) {
+    let single = FlowValue::origin(unknown(
+        OriginUnknownReason::Overwritten,
+        [instruction.id.clone()],
+    ));
+    for value in state.iter_mut().skip(usize::from(base) + 1) {
+        let is_open = matches!(
+            value,
+            FlowValue::Origin(origin) if matches!(
+                origin.kind,
+                OriginExpressionKind::Unknown {
+                    reason: OriginUnknownReason::OpenResultWindow,
+                }
+            )
+        );
+        if is_open {
+            *value = single.clone();
+        }
+    }
+}
+
 /// Forget every table that writing to the one in `base` may change, and return what that
 /// cost.
 fn invalidate_table_aliases(
@@ -1847,6 +1983,7 @@ fn invalidate_table_aliases(
     before: &RegisterState,
     base: Option<u8>,
     instruction: &SemanticInstruction,
+    captures: Captures<OriginExpression>,
 ) -> usize {
     let Some(register) = base else {
         return 0;
@@ -1880,6 +2017,11 @@ fn invalidate_table_aliases(
                     | OriginUnknownReason::DynamicKey
                     | OriginUnknownReason::MutableCapture
                     | OriginUnknownReason::AmbiguousCapture
+                    // A table given up here may still be described inside another one.
+                    | OriginUnknownReason::UnsupportedValue
+                    // The register may still hold what it held before.
+                    | OriginUnknownReason::Overwritten
+                    | OriginUnknownReason::OpenResultWindow
             ) || reason.is_limit()
         }
         OriginExpressionKind::Field { .. }
@@ -1888,55 +2030,82 @@ fn invalidate_table_aliases(
         _ => false,
     };
     if aliases.iter().any(may_be_any_copy) {
-        return invalidate_table_values(state, instruction);
+        return invalidate_table_values(state, instruction, captures);
     }
     if !base.has_table {
         return 0;
     }
     aliases.retain(|alias| contains_table(alias));
-    let looked_at = Cell::new(base.comparison_cost());
-    let nodes = expression_size(base).1;
+    let compared = Cell::new(base.cost);
     let is_alias = |part: &OriginExpression| {
-        looked_at.set(looked_at.get() + 1);
-        aliases.iter().any(|alias| {
-            if std::mem::discriminant(&part.kind) != std::mem::discriminant(&alias.kind) {
-                return false;
-            }
-            looked_at.set(looked_at.get() + nodes);
-            same_shape(part, alias)
-        })
+        let mut aliases = aliases.iter();
+        aliases.any(|alias| shapes_match(part, alias, &compared))
     };
-    let mut copied = 0;
-    for (slot, previous) in state.iter_mut().zip(before) {
-        if let FlowValue::Origin(candidate) = previous {
-            if candidate.has_table && any_part(candidate, &is_alias) {
-                copied += forget_tables_in(slot, candidate, &is_alias, instruction);
-            }
-        }
-    }
-    copied + looked_at.get().div_ceil(NODES_LOOKED_AT_PER_WORK)
+    let cost = forget_tables_in_registers(state, &is_alias, instruction, captures);
+    cost + compared.get().div_ceil(NODES_LOOKED_AT_PER_WORK)
 }
 
-/// Put `held` in a register without the tables that `may_change`, and return what that copied.
-fn forget_tables_in(
-    slot: &mut FlowValue,
-    held: &HeldOrigin,
+/// Forget the tables of every register that `may_change` selects, but keep the entries of a
+/// list that only its own register refers to. Tables inside such a list can still change.
+/// Returns what that cost.
+fn forget_tables_in_registers(
+    state: &mut RegisterState,
     may_change: &dyn Fn(&OriginExpression) -> bool,
     instruction: &SemanticInstruction,
+    captures: Captures<OriginExpression>,
 ) -> usize {
-    // Most often nothing is left, and then there is nothing to copy.
-    let (mut rewritten, cost) = if may_change(held) {
-        let changed = unknown(
-            OriginUnknownReason::UnsupportedValue,
-            [instruction.id.clone()],
-        );
-        (changed, 0)
-    } else {
-        (OriginExpression::clone(held), held.cost)
+    let mut copied = 0;
+    let looked_at = Cell::new(0usize);
+    let may_change = |part: &OriginExpression| {
+        looked_at.set(looked_at.get() + 1);
+        may_change(part)
     };
-    forget_tables(&mut rewritten, may_change, instruction);
-    *slot = FlowValue::origin(rewritten);
-    cost
+    for (register, value) in (0..=u8::MAX).zip(state.iter_mut()) {
+        let FlowValue::Origin(origin) = value else {
+            continue;
+        };
+        // A closure keeps the register, not the value, so it may hold any table put there.
+        let is_private = origin.is_only_copy && !captures.captured.contains(register);
+        let private_entries = match &origin.kind {
+            OriginExpressionKind::Table { entries } if is_private => Some(entries),
+            _ => None,
+        };
+        // Checked before copying: a file can hold many long lists across many writes.
+        let changes = match (&origin.kind, private_entries) {
+            _ if !origin.has_table => false,
+            (_, Some(entries)) => {
+                origin.has_nested_table && entries.iter().any(|entry| any_part(entry, &may_change))
+            }
+            (OriginExpressionKind::Table { .. }, None) if !origin.has_nested_table => {
+                may_change(origin)
+            }
+            _ => any_part(origin, &may_change),
+        };
+        if !changes {
+            continue;
+        }
+        if !is_private && may_change(origin) {
+            *value = FlowValue::origin(unknown(
+                OriginUnknownReason::UnsupportedValue,
+                [instruction.id.clone()],
+            ));
+            continue;
+        }
+        copied += origin.cost;
+        let mut rewritten = OriginExpression::clone(origin);
+        match &mut rewritten.kind {
+            OriginExpressionKind::Table { entries } if is_private => {
+                for entry in entries {
+                    forget_tables(entry, &may_change, instruction);
+                }
+            }
+            _ => {
+                forget_tables(&mut rewritten, &may_change, instruction);
+            }
+        }
+        *value = FlowValue::table(rewritten, is_private);
+    }
+    copied + looked_at.get().div_ceil(NODES_LOOKED_AT_PER_WORK)
 }
 
 /// Replace every part of an expression that is a table this instruction may change, and say
@@ -2033,19 +2202,23 @@ fn is_table(expression: &OriginExpression) -> bool {
     )
 }
 
-/// Forget every table in every register, and return what that cost.
-fn invalidate_table_values(state: &mut RegisterState, instruction: &SemanticInstruction) -> usize {
-    let mut forgotten = 0usize;
-    let mut copied = 0;
-    for value in state {
-        let held = match &*value {
-            FlowValue::Origin(held) if held.has_table => Arc::clone(held),
-            _ => continue,
-        };
-        forgotten += 1;
-        copied += forget_tables_in(value, &held, &is_table, instruction);
-    }
-    copied + forgotten.div_ceil(NODES_LOOKED_AT_PER_WORK)
+/// The registers that any closure of the function keeps.
+fn captured_registers(instructions: &[SemanticInstruction]) -> IndexSet {
+    let captures = instructions.iter().filter(|i| is_closure_binding(i));
+    captures
+        .flat_map(|capture| &capture.reads)
+        .fold(IndexSet::default(), |all, read| match read {
+            EffectTarget::Register { index } => all.union(IndexSet::range(*index, *index)),
+            _ => all,
+        })
+}
+
+fn invalidate_table_values(
+    state: &mut RegisterState,
+    instruction: &SemanticInstruction,
+    captures: Captures<OriginExpression>,
+) -> usize {
+    forget_tables_in_registers(state, &is_table, instruction, captures)
 }
 
 fn transfer_call_results(
@@ -2542,6 +2715,7 @@ fn call_fact(
     let base = register_operand(instruction, 0).unwrap_or(0);
     let argument_count = count_operands(instruction).first().copied();
     let frame_size = usize::from(proto.maxstacksize);
+    let stopped = context.as_ref().err().copied();
     let fixed_argument = |argument_index: usize| {
         let register = base
             .checked_add(1)
@@ -2582,9 +2756,7 @@ fn call_fact(
             .map_or_else(
                 || over_budget(None),
                 |arguments| CallArgumentWindow::Open {
-                    reason: context
-                        .err()
-                        .unwrap_or(OriginUnknownReason::OpenArgumentWindow),
+                    reason: stopped.unwrap_or(OriginUnknownReason::OpenArgumentWindow),
                     arguments,
                     argument_count: None,
                 },
@@ -2597,9 +2769,7 @@ fn call_fact(
                 |arguments| CallArgumentWindow::Fixed { arguments },
             ),
         None => CallArgumentWindow::Open {
-            reason: context
-                .err()
-                .unwrap_or(OriginUnknownReason::UnsupportedInstruction),
+            reason: stopped.unwrap_or(OriginUnknownReason::UnsupportedInstruction),
             arguments: Vec::new(),
             argument_count: None,
         },
@@ -2611,6 +2781,9 @@ fn call_fact(
         call_kind: instruction.mnemonic.clone(),
         callee_register: base,
         argument_window,
+        callee_origin: (budget.with_callees && stopped.is_none() && !budget.is_used_up())
+            .then(|| origin_from_flow(get_register(state, base)))
+            .filter(|origin| budget.keep(origin)),
     }
 }
 
@@ -2961,6 +3134,20 @@ fn origin_literal(value: &ConstantValue) -> Option<OriginLiteral> {
     }
 }
 
+/// The value of a numeric key. Numbers compare by value, so `0` and `-0` are one key, and so
+/// is a whole number stored as an integer or as a float.
+fn number_key(key: &OriginLiteral) -> Option<u64> {
+    let number = match key {
+        // Integers too large for a float to hold can only look equal, never different.
+        #[allow(clippy::cast_precision_loss)]
+        OriginLiteral::Integer { value, .. } => *value as f64,
+        OriginLiteral::Float { raw_hex, .. } => float_from_raw_hex(raw_hex)?,
+        _ => return None,
+    };
+    // Adding zero turns `-0` into `0`.
+    Some((number + 0.0).to_bits())
+}
+
 fn string_literal(value: &ConstantValue) -> Option<LuaString> {
     match value {
         ConstantValue::ShortString(value) | ConstantValue::LongString(value) => Some(value.clone()),
@@ -2986,7 +3173,7 @@ fn normalized(evidence: impl IntoIterator<Item = StableId>) -> Vec<StableId> {
     evidence
 }
 
-fn unknown(
+pub(crate) fn unknown(
     reason: OriginUnknownReason,
     evidence: impl IntoIterator<Item = StableId>,
 ) -> OriginExpression {
@@ -3163,7 +3350,7 @@ fn literal_text_cost(literal: &OriginLiteral) -> usize {
 
 /// What comparing or printing the strings in an expression costs, in nodes. Only strings of a
 /// file with long ones add anything.
-fn text_cost(expression: &OriginExpression) -> usize {
+pub(crate) fn text_cost(expression: &OriginExpression) -> usize {
     let of_key = literal_text_cost;
     match &expression.kind {
         OriginExpressionKind::Literal { value, .. } => of_key(value),
@@ -3217,8 +3404,30 @@ fn merge_equal(left: &OriginExpression, right: &OriginExpression) -> Option<Orig
 
 /// Whether two expressions are equal apart from the evidence of every node in them.
 fn same_shape(left: &OriginExpression, right: &OriginExpression) -> bool {
+    shapes_match(left, right, &Cell::new(0))
+}
+
+/// `same_shape`, adding the number of nodes compared to `compared`.
+fn shapes_match(left: &OriginExpression, right: &OriginExpression, compared: &Cell<usize>) -> bool {
+    compared.set(compared.get() + 1);
+    let count_bytes = |left: &LuaString, right: &LuaString| {
+        let bytes = left.raw_bytes.len().min(right.raw_bytes.len());
+        compared.set(compared.get() + bytes / BYTES_PER_NODE);
+    };
+    let same_literal = |left: &OriginLiteral, right: &OriginLiteral| {
+        if let (OriginLiteral::String { value: l }, OriginLiteral::String { value: r }) =
+            (left, right)
+        {
+            count_bytes(l, r);
+        }
+        left == right
+    };
     let all = |left: &[OriginExpression], right: &[OriginExpression]| {
-        left.len() == right.len() && left.iter().zip(right).all(|(l, r)| same_shape(l, r))
+        left.len() == right.len()
+            && left
+                .iter()
+                .zip(right)
+                .all(|(l, r)| shapes_match(l, r, compared))
     };
     match (&left.kind, &right.kind) {
         (
@@ -3232,7 +3441,11 @@ fn same_shape(left: &OriginExpression, right: &OriginExpression) -> bool {
                 key: right_key,
                 key_id: right_id,
             },
-        ) => left_key == right_key && left_id == right_id && same_shape(left_base, right_base),
+        ) => {
+            left_id == right_id
+                && same_literal(left_key, right_key)
+                && shapes_match(left_base, right_base, compared)
+        }
         (OriginExpressionKind::Concat { parts: l }, OriginExpressionKind::Concat { parts: r })
         | (
             OriginExpressionKind::Table { entries: l },
@@ -3255,7 +3468,9 @@ fn same_shape(left: &OriginExpression, right: &OriginExpression) -> bool {
             left_incomplete == right_incomplete
                 && left_fields.len() == right_fields.len()
                 && left_fields.iter().zip(right_fields).all(|(l, r)| {
-                    l.key == r.key && l.key_id == r.key_id && same_shape(&l.value, &r.value)
+                    l.key_id == r.key_id
+                        && same_literal(&l.key, &r.key)
+                        && shapes_match(&l.value, &r.value, compared)
                 })
         }
         (
@@ -3267,7 +3482,7 @@ fn same_shape(left: &OriginExpression, right: &OriginExpression) -> bool {
                 operator: right_operator,
                 operand: right_operand,
             },
-        ) => left_operator == right_operator && same_shape(left_operand, right_operand),
+        ) => left_operator == right_operator && shapes_match(left_operand, right_operand, compared),
         (
             OriginExpressionKind::Binary {
                 operator: left_operator,
@@ -3281,11 +3496,27 @@ fn same_shape(left: &OriginExpression, right: &OriginExpression) -> bool {
             },
         ) => {
             left_operator == right_operator
-                && same_shape(left_left, right_left)
-                && same_shape(left_right, right_right)
+                && shapes_match(left_left, right_left, compared)
+                && shapes_match(left_right, right_right, compared)
         }
         // Every remaining kind is a leaf, whose evidence is outside its `kind`.
-        (left, right) => left == right,
+        (left, right) => {
+            if let (
+                OriginExpressionKind::Literal { value: l, .. },
+                OriginExpressionKind::Literal { value: r, .. },
+            ) = (left, right)
+            {
+                same_literal(l, r);
+            }
+            if let (
+                OriginExpressionKind::Global { name: l },
+                OriginExpressionKind::Global { name: r },
+            ) = (left, right)
+            {
+                count_bytes(l, r);
+            }
+            left == right
+        }
     }
 }
 

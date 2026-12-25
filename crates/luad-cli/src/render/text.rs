@@ -5,9 +5,7 @@ use std::io::{self, Write};
 use colored::Colorize;
 use luad_core::diagnostic::{Diagnostic, Severity, Verdict};
 use luad_core::model::{Chunk, Prototype};
-use luad_core::scalar::{
-    render_byte_string, render_constant, render_constant_full, render_float, render_integer,
-};
+use luad_core::scalar::{render_constant, render_constant_full};
 
 /// Render human-readable inspection summary or detailed chunk overview.
 pub fn render_inspect(chunk: &Chunk, summary: bool, writer: &mut impl Write) -> io::Result<()> {
@@ -699,7 +697,7 @@ pub fn render_origins(
             let mut path = String::new();
             for key in &fact.base_path {
                 path.push('.');
-                path.push_str(&format_origin_literal(key));
+                path.push_str(&key.render());
             }
             writeln!(
                 writer,
@@ -709,7 +707,7 @@ pub fn render_origins(
                 access,
                 fact.parameter_index,
                 path,
-                format_origin_literal(&fact.key),
+                fact.key.render(),
             )?;
         }
         for fact in &prototype.calls {
@@ -762,51 +760,10 @@ pub fn render_origins(
     Ok(())
 }
 
-/// Decode a preserved little-endian `lua_Number` constant back to its value.
-///
-/// A Lua 5.1 header declares `sizeof(lua_Number)` as 4 or 8. The parser widens a
-/// four-byte binary32 to binary64 exactly (`f64::from(f32)`), and this helper
-/// repeats that widening so both widths reach the scalar authority as the same
-/// `f64` the typed constant carries.
-fn float_from_raw_hex(raw_hex: &str) -> Option<f64> {
-    let bytes = hex::decode(raw_hex).ok()?;
-    match bytes.len() {
-        4 => {
-            let bytes: [u8; 4] = bytes.try_into().ok()?;
-            Some(f64::from(f32::from_bits(u32::from_le_bytes(bytes))))
-        }
-        8 => {
-            let bytes: [u8; 8] = bytes.try_into().ok()?;
-            Some(f64::from_bits(u64::from_le_bytes(bytes)))
-        }
-        _ => None,
-    }
-}
-
-/// Render one preserved origin literal in the text form the origin expressions use.
-pub(crate) fn format_origin_literal(value: &luad_analysis::OriginLiteral) -> String {
-    use luad_analysis::OriginLiteral;
-    match value {
-        OriginLiteral::Nil => "nil".to_string(),
-        OriginLiteral::Boolean { value } => value.to_string(),
-        OriginLiteral::Integer { value, .. } => render_integer(*value),
-        // `OriginLiteral::Float` stores only the preserved bytes because the
-        // enum derives `Eq`. Decode them back to binary64 so the scalar
-        // authority owns this spelling too; a byte width other than the
-        // declared four or eight is not a float this renderer can speak
-        // for, so it shows the bytes.
-        OriginLiteral::Float { raw_hex, .. } => match float_from_raw_hex(raw_hex) {
-            Some(value) => render_float(value),
-            None => format!("float({raw_hex})"),
-        },
-        OriginLiteral::String { value } => render_byte_string(&value.raw_bytes),
-    }
-}
-
 fn format_origin_expression(expression: &luad_analysis::OriginExpression) -> String {
     use luad_analysis::OriginExpressionKind;
 
-    let literal = format_origin_literal;
+    let literal = luad_analysis::OriginLiteral::render;
 
     match &expression.kind {
         OriginExpressionKind::Literal { value, .. } => literal(value),

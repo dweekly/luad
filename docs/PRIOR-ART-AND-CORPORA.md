@@ -62,6 +62,23 @@ matches for the other marker. Pandoc parsed the matching marker as a
 The application check establishes the marker's meaning. This was an internal
 trial with a locally compiled reader. [Pandoc custom readers](https://pandoc.org/custom-readers.html)
 
+### Listing the commands a set of files runs, 2026-12-24
+
+The question: which shell commands do these files run, and with what arguments? Inputs are
+the 13 vendored LuCI 23.05 sources, compiled and stripped. The names searched are
+`os.execute`, `io.popen`, `exec`, `execi` and `sys.call`. These are internal runs.
+
+| Tool | OpenWrt LNUM32 build | Stock 5.1 build |
+|---|---|---|
+| unluac 2.0.0 (crates.io), then a text search | reads 1 of 13 files | reads all 13; the search finds the same command calls |
+| `luad` 0.5.0 | finds the calls with a five-part `query`; arguments need a separate `origins` run joined by instruction ID | not run |
+| `luad calls` | 25 calls, one line each | not run |
+
+On stock files `luad` has no advantage in finding the calls, and decompiled source shows
+more of what surrounds them. `luad calls` puts the whole argument on one line where the
+source builds it across several statements. On the vendor build it needs no other tool. It
+also counts the 31 calls it could not name, one of which runs a command chosen at run time.
+
 ### Decompiling OpenWrt Lua, 2026-12-24
 
 Inputs are the 13 vendored LuCI 23.05 sources, compiled and stripped with OpenWrt's LNUM32

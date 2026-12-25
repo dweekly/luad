@@ -13,7 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::closure_writes::{Captures, ClosureWrites};
-use crate::later_writes::LaterWrites;
+use crate::later_writes::{IndexSet, LaterWrites};
 use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
 use crate::ControlFlowGraph;
 
@@ -461,6 +461,7 @@ pub fn analyze_callees(
     let captures = Captures {
         upvalues: captures,
         closure_writes: &closure_writes,
+        captured: IndexSet::default(),
         limited: false,
     };
     let dataflow = run_dataflow(maxstacksize, instructions, cfg, captures, &FileWork::new());
@@ -1706,6 +1707,7 @@ pub(crate) fn analyze_root_global_stores(
     let captures = Captures {
         upvalues: &CaptureEnvironment::new(),
         closure_writes: &closure_writes,
+        captured: IndexSet::default(),
         limited: summary.exhausted,
     };
     let frame_size = proto.maxstacksize as usize;
@@ -1920,6 +1922,7 @@ fn analyze_proto_tree(
     let captures = Captures {
         upvalues: captures,
         closure_writes: &closure_writes,
+        captured: IndexSet::default(),
         limited: summary.exhausted,
     };
     let dataflow = run_dataflow(
