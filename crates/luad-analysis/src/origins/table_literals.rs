@@ -21,6 +21,9 @@ const MAX_TABLE_SCAN_STEPS: usize = 64;
 const MAX_TABLE_FIELDS: usize = 64;
 /// Bytes of a key that take about as long to compare with others as going past an instruction.
 const KEY_BYTES_PER_STEP: usize = 64;
+/// Steps that a copied node or evidence ID counts for. This bounds the memory that the copies
+/// for one file take, not only the time.
+const COPIED_NODE_STEPS: usize = 4;
 
 /// The tables that one block created, followed from instruction to instruction.
 pub(super) struct BlockTables<'a> {
@@ -252,8 +255,9 @@ impl TableScan {
             _ => 0,
         };
         let value = match stored_values.get(&inst.pc) {
-            // Forgetting a table in it later copies it.
-            Some(FlowValue::Origin(held)) if held.has_table => held.cost / 2,
+            // Forgetting a table in it later copies it, and the copy stays for as long as the
+            // table is followed.
+            Some(FlowValue::Origin(held)) if held.has_table => held.cost * COPIED_NODE_STEPS,
             Some(FlowValue::Origin(held)) => held.cost / NODES_LOOKED_AT_PER_WORK,
             _ => 0,
         };
