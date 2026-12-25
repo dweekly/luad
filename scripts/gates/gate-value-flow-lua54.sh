@@ -10,6 +10,8 @@ cd "${ROOT_DIR}"
 echo "==> Running bounded Lua 5.4 callee, argument origin, call relation and query gate"
 mkdir -p "${RESULT_DIR}"
 
+# The query test runs the program itself.
+cargo build -p luad-cli --bin luad --locked
 cargo run -p luad-oracle --bin run_gate -- \
   --spec "${SPEC_FILE}" \
   --out-dir "${RESULT_DIR}" \
