@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::callees::{exceeds_state_slots, ValueWork};
 use crate::closure_writes::{Captures, ClosureWrites};
 use crate::key_loads::KeyLoads;
-use crate::later_writes::LaterWrites;
+use crate::later_writes::{later_writers, LaterWrites, Writers};
 use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
 use crate::private_tables::PrivateTables;
 use crate::value_view::{
@@ -2777,6 +2777,7 @@ fn derive_child_captures(
                 .is_some_and(|instruction| instruction.mnemonic == "CLOSURE")
         })
         .collect();
+    let own_variables = own_variables(instructions, cfg, parent_captures.closure_writes, &closures);
     for (pc, (block, position)) in closures {
         let closure = &instructions[pc];
         let Some(child_index) = closure.operands.iter().find_map(|operand| match operand {
@@ -2789,7 +2790,7 @@ fn derive_child_captures(
             continue;
         };
         let state = cursor.before(block, position);
-        let destination = register_operand(closure, 0);
+        let own_variables = own_variables.get(&pc).copied();
         let candidate = environments.entry(child_index).or_default();
         let mut captured = captured_variables(instructions, pc);
         for slot in 0..child.upvalues.len() {
@@ -2800,7 +2801,7 @@ fn derive_child_captures(
                         child,
                         slot as u8,
                         closure,
-                        destination,
+                        own_variables,
                         &captured,
                         state,
                         &later_writes,
@@ -2837,6 +2838,61 @@ fn derive_child_captures(
         .collect()
 }
 
+/// Where each closure goes before anything can run it.
+fn own_variables(
+    instructions: &[SemanticInstruction],
+    cfg: &ControlFlowGraph,
+    closure_writes: &ClosureWrites,
+    closures: &BTreeMap<usize, (usize, usize)>,
+) -> BTreeMap<usize, OwnVariables> {
+    let mut own = BTreeMap::new();
+    let mut moves = BTreeMap::new();
+    for (&pc, &(block, position)) in closures {
+        let Some(made_in) = register_operand(&instructions[pc], 0) else {
+            continue;
+        };
+        own.insert(
+            pc,
+            OwnVariables {
+                made_in,
+                moved_to: None,
+            },
+        );
+        let next = cfg.blocks[block].instruction_pcs[position + 1..]
+            .iter()
+            .filter_map(|&pc| instructions.get(pc))
+            .find(|instruction| !is_closure_binding(instruction));
+        if let Some((next, register)) = next
+            .filter(|next| next.mnemonic == "MOVE" && register_operand(next, 1) == Some(made_in))
+            .and_then(|next| Some((next.pc, register_operand(next, 0)?)))
+        {
+            let captures_it = captured_variables(instructions, pc)
+                .any(|captured| *captured.variable == EffectTarget::Register { index: register });
+            if captures_it {
+                moves.insert((pc, register), next);
+            }
+        }
+    }
+    let asked = moves.keys().copied().collect();
+    for ((pc, register), writers) in later_writers(instructions, cfg, closure_writes, &asked) {
+        if writers == Writers::One(moves[&(pc, register)]) {
+            if let Some(own) = own.get_mut(&pc) {
+                own.moved_to = Some(register);
+            }
+        }
+    }
+    own
+}
+
+/// The registers that a closure goes into before anything can run it.
+#[derive(Clone, Copy)]
+struct OwnVariables {
+    made_in: u8,
+    /// A captured variable that the next instruction moves the closure to, if nothing else
+    /// changes it while the closure shares it. Lua 5.4 compiles `f = function() f() end` so.
+    moved_to: Option<u8>,
+}
+
 /// What a slot captures when several closures of one prototype capture different things.
 fn join_capture(left: &OriginExpression, right: &OriginExpression) -> OriginExpression {
     merge_equal(left, right).unwrap_or_else(|| {
@@ -2854,7 +2910,7 @@ fn captured_by_closure(
     child: &Prototype,
     slot: u8,
     closure: &SemanticInstruction,
-    closure_destination: Option<u8>,
+    own_variables: Option<OwnVariables>,
     captured: &Captured<'_>,
     state: &RegisterState,
     later_writes: &LaterWrites,
@@ -2875,13 +2931,15 @@ fn captured_by_closure(
     }
     let value = match captured.variable {
         EffectTarget::Register { index } => {
+            let made_here = own_variables.is_some_and(|own| own.made_in == *index);
+            let moved_here = own_variables.is_some_and(|own| own.moved_to == Some(*index));
             if parent_captures
                 .closure_writes
                 .may_write_captured(closure.pc, *index)
-                || later_writes.may_write_register(closure.pc, *index)
+                || (!moved_here && later_writes.may_write_register(closure.pc, *index))
             {
                 unknown(OriginUnknownReason::MutableCapture, [])
-            } else if Some(*index) == closure_destination {
+            } else if made_here || moved_here {
                 // The closure cannot run before it is stored, so what it sees is itself.
                 expression(
                     OriginExpressionKind::Prototype {
@@ -3407,6 +3465,11 @@ fn same_shape(left: &OriginExpression, right: &OriginExpression) -> bool {
                 && same_shape(left_left, right_left)
                 && same_shape(left_right, right_right)
         }
+        // Lua 5.4 may store one constant twice.
+        (
+            OriginExpressionKind::Literal { value: left, .. },
+            OriginExpressionKind::Literal { value: right, .. },
+        ) => left == right,
         // Every remaining kind is a leaf, whose evidence is outside its `kind`.
         (left, right) => left == right,
     }

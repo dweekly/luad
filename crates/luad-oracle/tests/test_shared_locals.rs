@@ -56,21 +56,70 @@ fn a_local_declared_before_its_function_is_named() {
 
 #[test]
 fn a_recursive_local_function_names_itself() {
+    for source in [
+        "local function walk(t) walk(t.next); KEEP(walk) end",
+        "local walk; walk = function(t) walk(t.next); KEEP(walk) end",
+        "local walk = print; walk = function(t) walk(t.next); KEEP(walk) end",
+        "for i = 1, 2 do local walk; walk = function(t) walk(t.next); KEEP(walk) end end",
+    ] {
+        for kept in kept(source) {
+            assert!(
+                matches!(&kept, OriginExpressionKind::Prototype { prototype }
+                    if prototype.to_string() == "0/0"),
+                "{source}: {kept:?}"
+            );
+        }
+    }
+    for source in [
+        "local walk; walk = function(t) walk(t.next); KEEP(walk) end; walk = print",
+        "local walk; SET = function(g) walk = g end
+         walk = function(t) walk(t.next); KEEP(walk) end",
+        "local walk; walk = function(t) walk(t.next); KEEP(walk); walk = nil end",
+    ] {
+        for kept in kept(source) {
+            assert!(
+                matches!(&kept, OriginExpressionKind::Unknown { .. }),
+                "{source}: {kept:?}"
+            );
+        }
+    }
     let source = "local function walk(t) walk(t.next); KEEP(walk) end";
     assert_eq!(targets(source, "0/0"), ["0/0", "KEEP"]);
-    for chunk in both(source) {
+}
+
+/// The argument of the call to `KEEP`, on both Lua versions.
+fn kept(source: &str) -> [OriginExpressionKind; 2] {
+    both(source).map(|chunk| {
         let origins = luad_analysis::analyze_chunk_origins(&chunk);
-        let kept = &origins.prototypes[1].calls[1].argument_window;
+        let calls = &origins.prototypes.last().expect("a function").calls;
+        let kept = &calls[1].argument_window;
         let CallArgumentWindow::Fixed { arguments, .. } = kept else {
             panic!("{kept:?}");
         };
-        let value = &arguments[0].origin.kind;
-        assert!(
-            matches!(value, OriginExpressionKind::Prototype { prototype }
-                if prototype.to_string() == "0/0"),
-            "{value:?}"
-        );
-    }
+        arguments[0].origin.kind.clone()
+    })
+}
+
+#[test]
+fn a_constant_that_is_stored_twice_is_one_value() {
+    // Lua 5.4 forgets where a string is stored when a function inside uses the string too.
+    let source = "local v
+        if G then v = P .. '/timer'; KEEP(function() return '/timer' end)
+        else v = P .. '/timer' end
+        sink(v)";
+    let chunk = luad_oracle::compile_and_parse_lua54(source, false).expect("5.4 compile");
+    let shown = format!("{:?}", chunk.main_proto.constants);
+    assert_eq!(shown.matches("\"/timer\"").count(), 2, "{shown}");
+    let origins = luad_analysis::analyze_chunk_origins(&chunk);
+    let sink = &origins.prototypes[0].calls[1].argument_window;
+    let CallArgumentWindow::Fixed { arguments, .. } = sink else {
+        panic!("{sink:?}");
+    };
+    let value = &arguments[0].origin.kind;
+    assert!(
+        matches!(value, OriginExpressionKind::Concat { .. }),
+        "{value:?}"
+    );
 }
 
 #[test]
