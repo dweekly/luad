@@ -250,6 +250,21 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 .with_source(inst.source.clone()),
             );
         }
+        // Without one, Lua counts up to wherever the last call left the top.
+        if raw.takes_open_values() && !previous.is_some_and(|word| word.leaves_open_values()) {
+            diags.push(
+                Diagnostic::error(
+                    "L55-OPEN-001",
+                    DiagnosticCategory::Instruction,
+                    inst_id.clone(),
+                    format!(
+                        "{} at PC {pc} takes every value up to the stack top, but no open call or VARARG right before it sets that top",
+                        op.name()
+                    ),
+                )
+                .with_source(inst.source.clone()),
+            );
+        }
         if let Some(fault) = proto.vararg_fault(pc, op.name()) {
             diags.push(
                 Diagnostic::error(

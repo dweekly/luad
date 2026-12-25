@@ -246,6 +246,28 @@ pub struct RawInstruction53 {
 }
 
 impl RawInstruction53 {
+    /// Whether this takes every value up to the stack top, as in `f(g())`.
+    #[must_use]
+    pub fn takes_open_values(&self) -> bool {
+        match self.opcode {
+            Some(Opcode53::Call | Opcode53::TailCall | Opcode53::Return | Opcode53::SetList) => {
+                self.b == 0
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this leaves the stack top after the last of its results.
+    #[must_use]
+    pub fn leaves_open_values(&self) -> bool {
+        match self.opcode {
+            Some(Opcode53::TailCall) => true,
+            Some(Opcode53::Call) => self.c == 0,
+            Some(Opcode53::VarArg) => self.b == 0,
+            _ => false,
+        }
+    }
+
     pub const OFFSET_SBX: i32 = 131071;
 
     #[must_use]

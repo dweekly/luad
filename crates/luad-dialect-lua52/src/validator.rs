@@ -100,6 +100,25 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
             continue;
         };
 
+        // Without one, Lua counts up to wherever the last call left the top.
+        let previous = pc
+            .checked_sub(1)
+            .map(|before| proto.instructions[before].raw_word);
+        let previous = previous.map(RawInstruction52::decode);
+        if raw.takes_open_values() && !previous.is_some_and(|word| word.leaves_open_values()) {
+            diags.push(
+                Diagnostic::error(
+                    "L52-OPEN-001",
+                    DiagnosticCategory::Instruction,
+                    inst_id.clone(),
+                    format!(
+                        "{} at PC {pc} takes every value up to the stack top, but no open call or VARARG right before it sets that top",
+                        op.name()
+                    ),
+                )
+                .with_source(inst.source.clone()),
+            );
+        }
         // Companion pairing validation
         match op {
             Opcode52::LoadKx | Opcode52::SetList if op == Opcode52::LoadKx || raw.c == 0 => {

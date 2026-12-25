@@ -557,6 +557,21 @@ fn validate_proto_lua54(
             );
         }
 
+        // Without one, Lua counts up to wherever the last call left the top.
+        if raw.takes_open_values() && !previous.is_some_and(|word| word.leaves_open_values()) {
+            diagnostics.push(
+                Diagnostic::error(
+                    "L54-VAL-OPEN-001",
+                    DiagnosticCategory::Instruction,
+                    inst_id.clone(),
+                    format!(
+                        "{} at PC {pc} takes every value up to the stack top, but no open call or VARARG right before it sets that top",
+                        op.name()
+                    ),
+                )
+                .with_source(inst.source.clone()),
+            );
+        }
         let vararg_fault = proto.vararg_fault(pc, op.name()).or_else(|| {
             let keeps_others = op == Opcode54::Varargprep && raw.a != proto.numparams;
             keeps_others.then(|| {

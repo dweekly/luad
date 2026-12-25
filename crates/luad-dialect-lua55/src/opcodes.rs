@@ -467,6 +467,27 @@ pub struct RawInstruction55 {
 }
 
 impl RawInstruction55 {
+    /// Whether this takes every value up to the stack top, as in `f(g())`.
+    #[must_use]
+    pub fn takes_open_values(&self) -> bool {
+        match self.opcode {
+            Some(Opcode55::Call | Opcode55::Tailcall | Opcode55::Return) => self.b == 0,
+            Some(Opcode55::Setlist) => self.vb == 0,
+            _ => false,
+        }
+    }
+
+    /// Whether this leaves the stack top after the last of its results.
+    #[must_use]
+    pub fn leaves_open_values(&self) -> bool {
+        match self.opcode {
+            Some(Opcode55::Tailcall) => true,
+            Some(Opcode55::Call) => self.c == 0,
+            Some(Opcode55::Vararg) => self.c == 0,
+            _ => false,
+        }
+    }
+
     pub const OFFSET_SB: i32 = 127;
     pub const OFFSET_SC: i32 = 127;
     pub const OFFSET_SBX: i32 = 65535;

@@ -336,6 +336,10 @@ fn test_all_83_opcodes_parse_and_validate_without_false_positives() {
             Opcode54::Tforcall => None,
             _ => op.metamethod_companion().or(op.second_half()),
         };
+        // With zeros for operands these take open values, which something has to leave.
+        if matches!(op, Opcode54::Call | Opcode54::Setlist) {
+            words.push(RawInstruction54::encode_iabc(Opcode54::Vararg, 0, 0, 0, 0));
+        }
         words.push(match op.mode() {
             luad_dialect_lua54::OpMode54::IsJ => RawInstruction54::encode_isj(op, 0),
             luad_dialect_lua54::OpMode54::IAx => RawInstruction54::encode_iax(op, 0),

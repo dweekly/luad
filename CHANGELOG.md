@@ -45,6 +45,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
   said: in Lua 5.2 to 5.5, a test without a `JMP` after it or a `TFORCALL` without its
   `TFORLOOP`; in 5.4 and 5.5, also a `TFORPREP` that doesn't jump to its `TFORCALL`, and an
   `MMBIN`, `MMBINI` or `MMBINK` with other operands than the arithmetic before it.
+- `validate` refuses a `CALL`, `TAILCALL`, `RETURN` or `SETLIST` that takes every value up to
+  the stack top, as in `f(g())`, without an open call or `VARARG` right before it. Lua then
+  counts to wherever an earlier call left the top, so luad can't tell which values are taken.
 - `callees`, `callgraph` and `origins` no longer describe a register by its old value after a
   `CONCAT` joined it. Lua joins values in their own registers. Compiled code doesn't read
   them again, but altered code can.

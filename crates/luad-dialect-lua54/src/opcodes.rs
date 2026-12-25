@@ -478,6 +478,28 @@ pub struct RawInstruction54 {
 }
 
 impl RawInstruction54 {
+    /// Whether this takes every value up to the stack top, as in `f(g())`.
+    #[must_use]
+    pub fn takes_open_values(&self) -> bool {
+        match self.opcode {
+            Some(Opcode54::Call | Opcode54::Tailcall | Opcode54::Return | Opcode54::Setlist) => {
+                self.b == 0
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this leaves the stack top after the last of its results.
+    #[must_use]
+    pub fn leaves_open_values(&self) -> bool {
+        match self.opcode {
+            Some(Opcode54::Tailcall) => true,
+            Some(Opcode54::Call) => self.c == 0,
+            Some(Opcode54::Vararg) => self.c == 0,
+            _ => false,
+        }
+    }
+
     /// Bias constant for 8-bit signed sB field (`(1 << 7) - 1` = 127).
     pub const OFFSET_SB: i32 = (1 << 7) - 1;
     /// Bias constant for 8-bit signed sC field (`(1 << 7) - 1` = 127).

@@ -246,32 +246,39 @@ fn lua55() {
     );
 }
 
-type Check = (&'static str, fn(&str) -> (Verdict, Vec<Diagnostic>));
+type Check = (&'static str, fn(&str) -> Chunk, Validate);
 
-/// Every version, compiling a source and validating the result.
+/// Every version, with its compiler and its validation.
 const CHECKS: [Check; 5] = [
-    ("5.1", |source| {
-        let chunk = luad_oracle::compile_and_parse_lua51(source, true).expect("compile");
-        luad_dialect_lua51::validate_chunk_lua51(&chunk)
-    }),
-    ("5.2", |source| {
-        let chunk = luad_oracle::compile_and_parse_lua52(source, true).expect("compile");
-        luad_dialect_lua52::validate_chunk_lua52(&chunk)
-    }),
-    ("5.3", |source| {
-        let chunk = luad_oracle::compile_and_parse_lua53(source, true).expect("compile");
-        luad_dialect_lua53::validate_chunk_lua53(&chunk)
-    }),
-    ("5.4", |source| {
-        let chunk = luad_oracle::compile_and_parse_lua54(source, true).expect("compile");
-        luad_dialect_lua54::validate_chunk_lua54(&chunk)
-    }),
-    ("5.5", |source| {
-        let bytes = luad_oracle::compile_source_lua55(source, true).expect("compile");
-        let mut reader = luad_core::reader::SafeReader::new(&bytes);
-        let chunk = luad_dialect_lua55::decode_chunk_lua55(&mut reader).expect("decode");
-        luad_dialect_lua55::validate_chunk_lua55(&chunk)
-    }),
+    (
+        "5.1",
+        |source| luad_oracle::compile_and_parse_lua51(source, true).expect("compile"),
+        |chunk| luad_dialect_lua51::validate_chunk_lua51(chunk),
+    ),
+    (
+        "5.2",
+        |source| luad_oracle::compile_and_parse_lua52(source, true).expect("compile"),
+        |chunk| luad_dialect_lua52::validate_chunk_lua52(chunk),
+    ),
+    (
+        "5.3",
+        |source| luad_oracle::compile_and_parse_lua53(source, true).expect("compile"),
+        |chunk| luad_dialect_lua53::validate_chunk_lua53(chunk),
+    ),
+    (
+        "5.4",
+        |source| luad_oracle::compile_and_parse_lua54(source, true).expect("compile"),
+        |chunk| luad_dialect_lua54::validate_chunk_lua54(chunk),
+    ),
+    (
+        "5.5",
+        |source| {
+            let bytes = luad_oracle::compile_source_lua55(source, true).expect("compile");
+            let mut reader = luad_core::reader::SafeReader::new(&bytes);
+            luad_dialect_lua55::decode_chunk_lua55(&mut reader).expect("decode")
+        },
+        |chunk| luad_dialect_lua55::validate_chunk_lua55(chunk),
+    ),
 ];
 
 /// The compiler sizes a frame to fit, so these use its last register, or name the one after it.
@@ -300,8 +307,8 @@ fn compiled_functions_with_a_full_frame_are_valid() {
         ("5.3", format!("local {}; f({})", names(200), names(52))),
     ];
     for (since, source) in &sources {
-        for (version, validate) in CHECKS.iter().filter(|(version, _)| version >= since) {
-            let (verdict, diagnostics) = validate(source);
+        for (version, compile, validate) in CHECKS.iter().filter(|check| check.0 >= *since) {
+            let (verdict, diagnostics) = validate(&compile(source));
             assert_ne!(
                 verdict,
                 Verdict::Invalid,
@@ -384,5 +391,44 @@ fn variable_arguments_are_prepared_once_at_the_start() {
         let mut fixed = chunk;
         fixed.main_proto.is_vararg = 0;
         assert!(refused(&fixed), "{code}: without variable arguments");
+    }
+}
+
+#[test]
+fn an_open_count_needs_an_open_call_or_vararg_right_before_it() {
+    // Each takes all results of the `...` or call before it.
+    let sources = [
+        ("CALL", "f(...)"),
+        ("CALL", "f(g())"),
+        ("RETURN", "return 1, ..."),
+        ("RETURN", "return 1, g()"),
+        ("SETLIST", "local t = {...}"),
+        ("SETLIST", "local t = {1, g()}"),
+        ("TAILCALL", "return f(...)"),
+    ];
+    for (taker, source) in sources {
+        for (version, compile, validate) in CHECKS {
+            let chunk = compile(source);
+            let refused = |chunk: &Chunk| {
+                let (verdict, diagnostics) = validate(chunk);
+                let named = diagnostics
+                    .iter()
+                    .any(|found| found.code.ends_with("-OPEN-001"));
+                assert!(!named || verdict == Verdict::Invalid, "{diagnostics:?}");
+                named.then(|| format!("{diagnostics:?}"))
+            };
+            assert_eq!(refused(&chunk), None, "{version}: {source}");
+            // Without the open one, by each instruction that could be in its place.
+            let words = &chunk.main_proto.instructions;
+            let mut named = 0;
+            for pc in 1..words.len() {
+                let mut changed = chunk.clone();
+                changed.main_proto.instructions[pc - 1].raw_word = words[words.len() - 1].raw_word;
+                if refused(&changed).is_some_and(|found| found.contains(taker)) {
+                    named += 1;
+                }
+            }
+            assert_eq!(named, 1, "{version}: {source}");
+        }
     }
 }

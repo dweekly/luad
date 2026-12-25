@@ -6,7 +6,7 @@ use std::process::{Command, Output};
 
 use serde_json::{json, Value};
 
-const PINNED_CODES: [&str; 183] = [
+const PINNED_CODES: [&str; 188] = [
     "ANA-LIMIT-001",
     "ANA-LIMIT-002",
     "ANA-LIMIT-003",
@@ -47,6 +47,7 @@ const PINNED_CODES: [&str; 183] = [
     "L51-JMP-003",
     "L51-LINE-001",
     "L51-OP-001",
+    "L51-OPEN-001",
     "L51-PROFILE-001",
     "L51-PROTO-001",
     "L51-PROTO-002",
@@ -79,6 +80,7 @@ const PINNED_CODES: [&str; 183] = [
     "L52-HEADER-010",
     "L52-JMP-001",
     "L52-OP-001",
+    "L52-OPEN-001",
     "L52-PROTO-001",
     "L52-PROTO-002",
     "L52-REG-001",
@@ -109,6 +111,7 @@ const PINNED_CODES: [&str; 183] = [
     "L53-HEADER-011",
     "L53-JMP-001",
     "L53-OP-001",
+    "L53-OPEN-001",
     "L53-PROTO-001",
     "L53-PROTO-002",
     "L53-REG-001",
@@ -146,6 +149,7 @@ const PINNED_CODES: [&str; 183] = [
     "L54-VAL-HEADER-003",
     "L54-VAL-JUMP-001",
     "L54-VAL-OPCODE-001",
+    "L54-VAL-OPEN-001",
     "L54-VAL-PROTO-001",
     "L54-VAL-REG-001",
     "L54-VAL-TABLE-001",
@@ -174,6 +178,7 @@ const PINNED_CODES: [&str; 183] = [
     "L55-HEADER-012",
     "L55-JMP-001",
     "L55-OP-001",
+    "L55-OPEN-001",
     "L55-PROTO-001",
     "L55-PROTO-002",
     "L55-REG-001",
@@ -303,7 +308,7 @@ const STRUCTURE_CODES: [&str; 47] = [
     "L55-HEADER-012",
 ];
 
-const INSTRUCTION_CODES: [&str; 59] = [
+const INSTRUCTION_CODES: [&str; 64] = [
     "L51-BOOL-001",
     "L51-CLOSURE-001",
     "L51-CLOSURE-002",
@@ -314,6 +319,7 @@ const INSTRUCTION_CODES: [&str; 59] = [
     "L51-DISASM-001",
     "L51-DISASM-002",
     "L51-OP-001",
+    "L51-OPEN-001",
     "L51-PROTO-002",
     "L51-REG-001",
     "L51-REG-002",
@@ -325,6 +331,7 @@ const INSTRUCTION_CODES: [&str; 59] = [
     "L52-COMPANION-001",
     "L52-CONST-002",
     "L52-OP-001",
+    "L52-OPEN-001",
     "L52-PROTO-002",
     "L52-REG-001",
     "L52-REG-002",
@@ -334,6 +341,7 @@ const INSTRUCTION_CODES: [&str; 59] = [
     "L53-COMPANION-001",
     "L53-CONST-003",
     "L53-OP-001",
+    "L53-OPEN-001",
     "L53-PROTO-002",
     "L53-REG-001",
     "L53-REG-002",
@@ -346,6 +354,7 @@ const INSTRUCTION_CODES: [&str; 59] = [
     "L54-VAL-COMPANION-001",
     "L54-VAL-CONST-001",
     "L54-VAL-OPCODE-001",
+    "L54-VAL-OPEN-001",
     "L54-VAL-PROTO-001",
     "L54-VAL-REG-001",
     "L54-VAL-TABLE-001",
@@ -355,6 +364,7 @@ const INSTRUCTION_CODES: [&str; 59] = [
     "L55-COMPANION-001",
     "L55-CONST-002",
     "L55-OP-001",
+    "L55-OPEN-001",
     "L55-PROTO-002",
     "L55-REG-001",
     "L55-REG-002",
