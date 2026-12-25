@@ -37,6 +37,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
   with 48 nested loops each, where 0.6.0 took over 40 s.
   Long strings count toward the limits. A 620 KB file that passes one 500 KB string to 10,000
   calls made `origins -f jsonl` write 20 GB, and it now writes about 70 MB.
+- Indented JSON (`-f json`) puts the bytes of a string on one line instead of one line each. The
+  documents for 125 ordinary files are 14% smaller, and the content is the same.
 - `origins` treats values that change inside a loop differently: it gives up on one register at
   a time, and never because a loop passes one value around several variables.
 - luad no longer reports the old value of a local variable that an inner function may have

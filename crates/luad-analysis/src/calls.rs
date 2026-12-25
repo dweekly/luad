@@ -4,6 +4,7 @@
 //! from the origin analysis; this module selects calls and joins the two into one line.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::convert::Infallible;
 
 use luad_core::model::{Chunk, ConstantValue, LuaString, Prototype};
 use luad_core::scalar::render_byte_string_full;
@@ -831,13 +832,48 @@ fn match_call(call: &Call<'_>, calls: &Calls<'_>, requested: &[String]) -> Optio
         .then_some(CallNameMatch::Argument)
 }
 
+/// Which calls of a chunk to list.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CallFilter<'a> {
+    /// Names of functions to list calls to. Every call is listed when there are none.
+    ///
+    /// A name such as `exec` or `sys.exec` also selects longer paths that end in it. A name
+    /// longer than [`MAX_CALL_NAME`] selects nothing.
+    pub requested: &'a [String],
+    /// Also list the calls whose function has no known name.
+    pub unnamed: bool,
+    /// Leave out the calls whose arguments are all constants.
+    pub computed: bool,
+}
+
 /// List the calls of a validated Lua 5.1 chunk to any of `requested`, or every call when it
 /// is empty. `unnamed` adds the calls whose function has no known name.
-///
-/// A name such as `exec` or `sys.exec` also selects longer paths that end in it. A name longer
-/// than [`MAX_CALL_NAME`] selects nothing.
 #[must_use]
 pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallListing {
+    let filter = CallFilter {
+        requested,
+        unnamed,
+        computed: false,
+    };
+    let mut calls = Vec::new();
+    let listing = visit_calls::<Infallible>(chunk, filter, |call| {
+        calls.push(call);
+        Ok(())
+    });
+    let Ok(listing) = listing;
+    CallListing { calls, ..listing }
+}
+
+/// Pass every call that `filter` selects to `visit`, one at a time, because a file can hold many
+/// calls with long descriptions. The listing returned has only the counts.
+pub fn visit_calls<E>(
+    chunk: &Chunk,
+    filter: CallFilter<'_>,
+    mut visit: impl FnMut(ListedCall) -> Result<(), E>,
+) -> Result<CallListing, E> {
+    let CallFilter {
+        requested, unnamed, ..
+    } = filter;
     let callees = analyze_chunk_callees(chunk);
     let origins = crate::origins::analyze_origins_with_callees(chunk);
     let origins: HashMap<&StableId, &CallOriginFact> = origins
@@ -883,6 +919,11 @@ pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallLis
         if matched.is_none() && !requested.is_empty() {
             continue;
         }
+        let constant_arguments = matches!(window, CallArgumentWindow::Fixed { .. })
+            && arguments(window).all(is_constant);
+        if filter.computed && constant_arguments {
+            continue;
+        }
         let mut describer = Describer {
             calls: &calls,
             shapes: &shapes,
@@ -891,7 +932,7 @@ pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallLis
             full: false,
         };
         describer.call(call, 0);
-        listing.calls.push(ListedCall {
+        visit(ListedCall {
             call_id: fact.call_id.clone(),
             caller_proto: fact.proto_path.clone(),
             pc: fact.pc,
@@ -899,13 +940,12 @@ pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallLis
             call_kind: fact.call_kind.clone(),
             matched,
             expression: describer.out,
-            constant_arguments: matches!(window, CallArgumentWindow::Fixed { .. })
-                && arguments(window).all(is_constant),
+            constant_arguments,
             callee: fact.resolution.clone(),
             argument_window: bounded_window(window, &mut text_left),
-        });
+        })?;
     }
-    listing
+    Ok(listing)
 }
 
 fn byte_offset(chunk: &Chunk, path: &ProtoPath, pc: usize) -> usize {

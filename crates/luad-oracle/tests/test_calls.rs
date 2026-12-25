@@ -3,7 +3,9 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use luad_analysis::{list_calls, CallListing, CallNameMatch, ListedCall, MAX_CALL_NAME};
+use luad_analysis::{
+    list_calls, visit_calls, CallFilter, CallListing, CallNameMatch, ListedCall, MAX_CALL_NAME,
+};
 use luad_core::diagnostic::Verdict;
 use luad_core::model::{Chunk, ConstantValue};
 use luad_dialect_lua51::{validate_chunk_lua51, Opcode51 as Op, RawInstruction51 as Raw};
@@ -1440,4 +1442,31 @@ fn a_list_put_into_itself_is_not_described_inside() {
         ]
     });
     assert_eq!(expressions(&chunk), ["sink({<unsupported-value>})"]);
+}
+
+#[test]
+fn calls_left_out_do_not_use_up_the_text_limit() {
+    let long = "a".repeat(200_000);
+    let source = format!(
+        "local s = '{long}' {} sink(x .. '{}')",
+        "sink(s) ".repeat(100),
+        "b".repeat(40)
+    );
+    let chunk = compile_and_parse_lua51(&source, true).unwrap();
+    let last_is_known = |computed| {
+        let filter = CallFilter {
+            computed,
+            ..CallFilter::default()
+        };
+        let mut last = None;
+        let visit = |call| {
+            last = Some(call);
+            Ok::<(), ()>(())
+        };
+        visit_calls(&chunk, filter, visit).unwrap();
+        let window = serde_json::to_string(&last.unwrap().argument_window).unwrap();
+        !window.contains("analysis-limit")
+    };
+    assert!(last_is_known(true));
+    assert!(!last_is_known(false));
 }
