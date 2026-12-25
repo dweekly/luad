@@ -499,7 +499,9 @@ fn run_dataflow(
     // Reused by `transfer`.
     let mut before = RegisterState::new();
     let frame_size = maxstacksize as usize;
-    if exceeds_state_slots(cfg, frame_size) {
+    if exceeds_state_slots(cfg, frame_size)
+        || crate::call_frame::can_lose_stack_top(instructions, cfg)
+    {
         return DataflowResult {
             in_states: vec![vec![]; cfg.blocks.len()],
             exhausted: true,
