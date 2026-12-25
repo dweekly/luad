@@ -14,7 +14,7 @@ use luad_dialect_lua51::roles::{discover_roles_lua51, Lua51PhysicalRole};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::origins::{text_cost, unknown};
+use crate::origins::{has_unsettled_argument, text_cost, unknown};
 use crate::{
     analyze_chunk_callees, CallArgumentWindow, CallOriginFact, CalleeResolution, LoopKind,
     OriginExpression, OriginExpressionKind, OriginLiteral, OriginUnknownReason, SymbolicPathBasis,
@@ -76,6 +76,9 @@ pub struct CallListing {
     /// Calls whose function has no known name, by what is known instead, such as `parameter`
     /// or `call-result`. Any of them could be a call to a requested name.
     pub unnamed: BTreeMap<String, usize>,
+    /// Calls whose function or an argument is, or may be, unknown because of an analysis limit.
+    /// Any of them could be a call to a requested name.
+    pub limited: usize,
 }
 
 /// Whether `path` is `name`, or ends in it after a dot.
@@ -253,12 +256,12 @@ fn arguments(window: &CallArgumentWindow) -> impl Iterator<Item = &OriginExpress
 }
 
 /// `window` with every long text left out once `left` is used up. Many calls can share one long
-/// string, and each is printed with all of it.
-fn bounded_window(window: &CallArgumentWindow, left: &mut usize) -> CallArgumentWindow {
+/// string, and each is printed with all of it. Also returns whether any was left out.
+fn bounded_window(window: &CallArgumentWindow, left: &mut usize) -> (CallArgumentWindow, bool) {
     let text = arguments(window).map(text_cost).sum();
     if let Some(rest) = left.checked_sub(text) {
         *left = rest;
-        return window.clone();
+        return (window.clone(), false);
     }
     *left = 0;
     let mut window = window.clone();
@@ -269,7 +272,7 @@ fn bounded_window(window: &CallArgumentWindow, left: &mut usize) -> CallArgument
             argument.origin = unknown(OriginUnknownReason::AnalysisLimit, []);
         }
     }
-    window
+    (window, true)
 }
 
 /// The dotted names, such as `luci.sys.exec`, of the values an expression can have.
@@ -734,6 +737,13 @@ fn choices(expression: &OriginExpression) -> &[OriginExpression] {
     }
 }
 
+/// Whether a limit is the reason why the value, or one of its choices, is unknown.
+fn hidden_by_limit(expression: &OriginExpression) -> bool {
+    choices(expression).iter().any(|choice| {
+        matches!(choice.kind, OriginExpressionKind::Unknown { reason } if reason.is_limit())
+    })
+}
+
 /// What is known about a function that has no known name.
 fn unnamed_reason(call: &Call<'_>, calls: &Calls<'_>) -> Option<String> {
     use OriginExpressionKind as Kind;
@@ -876,7 +886,7 @@ pub fn visit_calls<E>(
     } = filter;
     let callees = analyze_chunk_callees(chunk);
     let origins = crate::origins::analyze_origins_with_callees(chunk);
-    let origins: HashMap<&StableId, &CallOriginFact> = origins
+    let origin_facts: HashMap<&StableId, &CallOriginFact> = origins
         .prototypes
         .iter()
         .flat_map(|p| &p.calls)
@@ -886,7 +896,7 @@ pub fn visit_calls<E>(
         .prototypes
         .iter()
         .flat_map(|p| &p.calls)
-        .filter_map(|fact| Some((fact, *origins.get(&fact.call_id)?)))
+        .filter_map(|fact| Some((fact, *origin_facts.get(&fact.call_id)?)))
         .collect();
     let mut shapes = Shapes::default();
     find_shapes(&chunk.main_proto, &mut shapes);
@@ -909,6 +919,23 @@ pub fn visit_calls<E>(
     for (fact, origin) in facts {
         let (call, window) = (&calls[&fact.call_id], &origin.argument_window);
         listing.call_sites += 1;
+        let stopped = callees.stopped || origins.stopped;
+        let limited_callee = match call.callee {
+            CalleeResolution::Unresolved { reason } if reason.is_limit() => true,
+            CalleeResolution::Unresolved { .. } | CalleeResolution::LookupLabel { .. } => {
+                stopped || call.origin.is_some_and(hidden_by_limit)
+            }
+            _ => false,
+        };
+        let limited_arguments = match window {
+            CallArgumentWindow::Open { reason, .. } if reason.is_limit() => true,
+            _ => {
+                (origins.stopped && has_unsettled_argument(window))
+                    || arguments(window).any(hidden_by_limit)
+            }
+        };
+        let is_limited = limited_callee || limited_arguments;
+        listing.limited += usize::from(is_limited);
         let reason = unnamed_reason(call, &calls);
         let is_unnamed = reason.is_some();
         if let Some(reason) = reason {
@@ -932,6 +959,8 @@ pub fn visit_calls<E>(
             full: false,
         };
         describer.call(call, 0);
+        let (argument_window, left_out) = bounded_window(window, &mut text_left);
+        listing.limited += usize::from(left_out && !is_limited);
         visit(ListedCall {
             call_id: fact.call_id.clone(),
             caller_proto: fact.proto_path.clone(),
@@ -942,7 +971,7 @@ pub fn visit_calls<E>(
             expression: describer.out,
             constant_arguments,
             callee: fact.resolution.clone(),
-            argument_window: bounded_window(window, &mut text_left),
+            argument_window,
         })?;
     }
     Ok(listing)

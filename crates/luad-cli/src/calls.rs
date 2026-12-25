@@ -27,6 +27,8 @@ pub struct CallsFile {
     pub call_sites: usize,
     /// Calls whose function has no known name, by what is known instead.
     pub unnamed: BTreeMap<String, usize>,
+    /// Calls whose function or an argument is, or may be, unknown because of an analysis limit.
+    pub limited_calls: usize,
 }
 
 /// Totals over every file. The last record.
@@ -45,6 +47,8 @@ pub struct CallsSummary {
     pub call_sites: usize,
     /// Calls whose function has no known name. Any of them could be a requested one.
     pub unnamed_calls: usize,
+    /// Calls whose function or an argument is, or may be, unknown because of an analysis limit.
+    pub limited_calls: usize,
 }
 
 /// One line of `--format jsonl` output.
@@ -171,6 +175,7 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
             calls_listed: 0,
             call_sites: 0,
             unnamed: BTreeMap::new(),
+            limited_calls: 0,
         };
         let context = match read {
             Ok((chunk, context)) => {
@@ -204,6 +209,7 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
                 })?;
                 file.call_sites = listing.call_sites;
                 file.unnamed = listing.unnamed;
+                file.limited_calls = listing.limited;
                 summary.files_read += 1;
                 context
             }
@@ -218,6 +224,7 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
         summary.calls_listed += file.calls_listed;
         summary.call_sites += file.call_sites;
         summary.unnamed_calls += file.unnamed.values().sum::<usize>();
+        summary.limited_calls += file.limited_calls;
         if jsonl {
             record(
                 writer,
@@ -254,6 +261,13 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
             writer,
             "{} calls have no known function name and could match too. Add --unnamed to list them.",
             summary.unnamed_calls
+        )?;
+    }
+    if summary.limited_calls > 0 {
+        writeln!(
+            writer,
+            "Calls that an analysis limit may have affected: {}.",
+            summary.limited_calls
         )?;
     }
     if summary.files_failed > 0 {

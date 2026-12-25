@@ -1463,7 +1463,9 @@ fn calls_left_out_do_not_use_up_the_text_limit() {
             last = Some(call);
             Ok::<(), ()>(())
         };
-        visit_calls(&chunk, filter, visit).unwrap();
+        let listing = visit_calls(&chunk, filter, visit).unwrap();
+        // The other calls say that something is missing.
+        assert_eq!(listing.limited > 0, !computed);
         let window = serde_json::to_string(&last.unwrap().argument_window).unwrap();
         !window.contains("analysis-limit")
     };

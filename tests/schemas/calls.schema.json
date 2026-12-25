@@ -335,6 +335,7 @@
       "required": [
         "call_sites",
         "calls_listed",
+        "limited_calls",
         "path",
         "unnamed"
       ],
@@ -356,6 +357,12 @@
             "string",
             "null"
           ]
+        },
+        "limited_calls": {
+          "description": "Calls whose function or an argument is, or may be, unknown because of an analysis limit.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
         },
         "path": {
           "type": "string"
@@ -379,6 +386,7 @@
         "calls_listed",
         "files_failed",
         "files_read",
+        "limited_calls",
         "other_files",
         "other_files_luajit",
         "other_files_named_lua",
@@ -402,6 +410,12 @@
           "minimum": 0.0
         },
         "files_read": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "limited_calls": {
+          "description": "Calls whose function or an argument is, or may be, unknown because of an analysis limit.",
           "type": "integer",
           "format": "uint",
           "minimum": 0.0
