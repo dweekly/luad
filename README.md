@@ -169,19 +169,18 @@ description of the bytecode, not recovered source. `calls` works on Lua 5.1 and 
 
 ### Check what a decompiler left out
 
-Decompilers can drop code without saying so. To check one, compile its source and list the
-calls of the original that `luad` can't match in it:
+Decompilers can drop code without saying so. To check one, compile its source and compare the
+calls and arguments in both files:
 
 ```bash
-calls() { luad callees "$1" | sed -E 's/^[^)]* R\([0-9]+\) //; s/ \[[^[]*$//' | sort; }
+calls() { luad calls "$1" | sed -nE 's/function 0[/0-9]*/function/g; s/^[^ ]+ proto:[^ ]+ //p' | sort; }
 luac5.1 -s -o rebuilt.luac decompiled.lua &&
-  diff <(calls original.luac) <(calls rebuilt.luac) | grep '^<'
+  diff <(calls original.luac) <(calls rebuilt.luac)
 ```
 
 [This recipe](docs/examples/RECIPES.md#14-check-a-decompilers-source-against-the-original) has
-an example and says what the check misses, so no output isn't proof. If `luad` reports an error,
-ignore the result. A script over `luac -l` can do the same for files
-that ordinary `luac` reads.
+an example, says what the check misses, and has a version for 0.6.0, which doesn't have `calls`.
+No output isn't proof. If `luad` reports an error, ignore the result.
 
 ### Decompile a router's Lua
 

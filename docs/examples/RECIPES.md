@@ -677,37 +677,39 @@ independently.
 ## 14. Check a decompiler's source against the original
 
 Decompilers can drop or change code without saying so. To check one, compile its source and
-compare the calls in both files. `original.luac` is the file you
-decompiled, and `decompiled.lua` is what came back. This works on Lua 5.1, in `bash` or `zsh`:
+compare the calls in both files, with their arguments. `original.luac` is the file you
+decompiled, and `decompiled.lua` is what came back. This works on Lua 5.1 and, with `luac5.4`,
+on 5.4, in `bash` or `zsh`. `luad calls` isn't in 0.6.0. Until the next release,
+[build luad from source](../../README.md#install) or use the
+[check for 0.6.0](#the-check-with-luad-060) below.
 
 ```bash
-calls() { luad callees "$1" | sed -E 's/^[^)]* R\([0-9]+\) //; s/ \[[^[]*$//' | sort; }
+calls() { luad calls "$1" | sed -nE 's/function 0[/0-9]*/function/g; s/^[^ ]+ proto:[^ ]+ //p' | sort; }
 luac5.1 -s -o rebuilt.luac decompiled.lua &&
-  diff <(calls original.luac) <(calls rebuilt.luac) | grep '^<'
+  diff <(calls original.luac) <(calls rebuilt.luac)
 ```
 
 If `luac5.1` reports an error, nothing is compared. If `luad` reports one, ignore the result.
-Otherwise, each line is a call that the original makes in more
-places than the decompiled source does, as far as `luad` can match them by name. We compiled
-this function with `luac5.1 -s`:
+Use file names without spaces. Lines with `<` are calls that only the original makes, or makes in
+more places. Lines with `>` are the decompiled source's. For example, we compiled this function:
 
 ```lua
-function apply(a)
-  if a then
-    local ok = save(a)
-    if check(ok) then os.execute("/etc/init.d/network reload") end
+function apply(macs)
+  if macs and #macs > 0 then
+    local list = table.concat(macs, "\n")
+    if not write("/etc/macs", list) then log("failed") end
   end
 end
 ```
 
-unluac-rs 2.0.0 gave back this, after its header comments and without the call to `save`
-(2026-12-24):
+unluac-rs 2.0.0 loses the value of `list` (2026-12-25). This source, shown without its comments,
+still compiles:
 
 ```lua
 function apply(a)
     local value
-    if a and check(value) then
-        os.execute("/etc/init.d/network reload")
+    if a and 0 < #a and not write("/etc/macs", value) then
+        log("failed")
     end
 end
 ```
@@ -715,27 +717,46 @@ end
 The check prints:
 
 ```text
-< GlobalLabel:save
+2,3c2
+< table.concat(param[0], "\n")
+< write("/etc/macs", table.concat(param[0], "\n"))
+---
+> write("/etc/macs", nil)
 ```
 
-To see where the lost call was, search for it with `luad callees original.luac | grep save`.
+To see where the lost call was, run `luad calls original.luac --to table.concat`.
 
 What to know about the result:
 
-- No output isn't proof that nothing was lost. When `luad` can't tell which function is called, it
-  prints a reason such as `unresolved:DynamicKey`, and only the number for each reason is
-  compared.
+- No output isn't proof that nothing was lost. Only calls and their arguments are compared, not
+  their order, assignments, conditions or return values.
+- `luad` prints a reason such as `<dynamic-key>` for a value it can't follow. Two different
+  values can have the same reason.
 - It leaves out the call that a `for x in iterator do` loop makes to its iterator.
-- It compares which functions are called and in how many places, not their arguments or order,
-  and no other code. Compare the two files' `luad origins` output for arguments.
-- A lost call goes unseen if the decompiled source has an extra one with the same name.
-  Decompilers do add calls, by writing one call in both branches of an `if`. Leave out
-  `| grep '^<'` to see those too.
-- A line such as `< proto:0/1` is a call to a function in the same file. `luad` numbers those
-  functions, so when the decompiler leaves one out, calls to later ones can show
-  up too.
-- Other lines can be harmless. A lookup written another way, such as `a.b(a)` for `a:b()`, can
-  count as a different call. On 13 LuCI files decompiled with unluac-rs, one of 1,017 calls was listed,
-  and it was such a lookup.
+- Not every line is a mistake. Decompilers write one call in both branches of an `if`, fill a
+  table one entry at a time instead of in `{...}`, or write `f(a, x)` for `a:f(x)`. Read the
+  original with `luad disasm` before you call a line a mistake.
+- `<unreachable>` marks calls that can't run. A decompiler may leave those out.
 - The original can be a router's own file, if it is in a format `luad` reads, such as OpenWrt's
   or TP-Link Archer's.
+
+### The check with luad 0.6.0
+
+This compares which functions are called and in how many places, not their arguments, and only
+on Lua 5.1. Each line is a call that the original makes in more places than the decompiled
+source does:
+
+```bash
+calls() { luad callees "$1" | sed -E 's/^[^)]* R\([0-9]+\) //; s/ \[[^[]*$//' | sort; }
+luac5.1 -s -o rebuilt.luac decompiled.lua &&
+  diff <(calls original.luac) <(calls rebuilt.luac) | grep '^<'
+```
+
+- Where `luad` can't tell which function is called, it prints a reason such as
+  `unresolved:DynamicKey`, and only the number for each reason is compared.
+- A lost call goes unseen if the decompiled source has an extra one with the same name. Leave out
+  `| grep '^<'` to see those too.
+- A line such as `< proto:0/1` is a call to a function in the same file. `luad` numbers those
+  functions, so when the decompiler leaves one out, calls to later ones can show up too.
+- On 13 LuCI files decompiled with unluac-rs, one of 1,017 calls was listed, and it was a lookup
+  written another way.
