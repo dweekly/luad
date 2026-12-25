@@ -401,6 +401,15 @@ impl std::ops::Deref for HeldOrigin {
 }
 
 impl FlowValue {
+    /// Whether both are the same shared value, without comparing what is in it.
+    fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Bottom, Self::Bottom) => true,
+            (Self::Origin(left), Self::Origin(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+
     fn origin(expression: OriginExpression) -> Self {
         Self::table(expression, false)
     }
@@ -619,6 +628,8 @@ fn run_dataflow(
     captures: Captures<OriginExpression>,
     file_work: &FileWork,
 ) -> DataflowResult {
+    // Reused by `transfer`.
+    let mut before = RegisterState::new();
     let frame_size = usize::from(proto.maxstacksize);
     if frame_size > MAX_REGISTER_WINDOW || exceeds_state_slots(cfg, frame_size) {
         return DataflowResult {
@@ -704,7 +715,13 @@ fn run_dataflow(
                     skip_state = Some(state.clone());
                 }
                 work.charge_step(frame_size);
-                work.charge(transfer(instruction, &mut state, captures, frame_size));
+                work.charge(transfer(
+                    instruction,
+                    &mut state,
+                    &mut before,
+                    captures,
+                    frame_size,
+                ));
                 if let Some(value) =
                     register_operand(instruction, 0).and_then(|index| state.get(usize::from(index)))
                 {
@@ -1138,11 +1155,23 @@ fn states_comparison_cost(left: &RegisterState, right: &RegisterState) -> usize 
         .sum()
 }
 
+/// Make `copy` equal to `state`, touching only the registers that differ. Most instructions
+/// change one of up to 250.
+fn copy_changed(copy: &mut RegisterState, state: &RegisterState) {
+    copy.resize(state.len(), FlowValue::Bottom);
+    for (copy, value) in copy.iter_mut().zip(state) {
+        if !copy.is_same(value) {
+            copy.clone_from(value);
+        }
+    }
+}
+
 /// Update the registers for one instruction, and return what that cost besides the value of its
 /// first operand.
 fn transfer(
     instruction: &SemanticInstruction,
     state: &mut RegisterState,
+    before: &mut RegisterState,
     captures: Captures<OriginExpression>,
     frame_size: usize,
 ) -> usize {
@@ -1160,7 +1189,8 @@ fn transfer(
 
     note_copies(instruction, state);
     let mut cost = 0;
-    let before = state.clone();
+    copy_changed(before, state);
+    let before: &RegisterState = before;
     invalidate_writes(instruction, state, frame_size);
     if let Some(start) = crate::call_frame::invalidation_start(instruction) {
         invalidate_from(
@@ -1197,7 +1227,7 @@ fn transfer(
                 set_register(
                     state,
                     destination,
-                    add_evidence(get_register(&before, source), &instruction.id),
+                    add_evidence(get_register(before, source), &instruction.id),
                 );
             }
         }
@@ -1216,7 +1246,7 @@ fn transfer(
                 set_register(
                     state,
                     destination,
-                    add_evidence(get_register(&before, source), &instruction.id),
+                    add_evidence(get_register(before, source), &instruction.id),
                 );
             }
         }
@@ -1321,8 +1351,8 @@ fn transfer(
                 }
             }
         }
-        "GETTABLE" => transfer_gettable(instruction, &before, state, false),
-        "SELF" => transfer_gettable(instruction, &before, state, true),
+        "GETTABLE" => transfer_gettable(instruction, before, state, false),
+        "SELF" => transfer_gettable(instruction, before, state, true),
         "NEWTABLE" => {
             if let Some(destination) = register_operand(instruction, 0) {
                 set_register(
@@ -1358,20 +1388,20 @@ fn transfer(
                 set_register(state, destination, FlowValue::origin(result));
             }
         }
-        "SETLIST" => cost = transfer_setlist(instruction, &before, state),
+        "SETLIST" => cost = transfer_setlist(instruction, before, state),
         "SETTABLE" => {
             cost = invalidate_table_aliases(
                 state,
-                &before,
+                before,
                 register_operand(instruction, 0),
                 instruction,
             );
         }
         "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "POW" => {
-            transfer_binary(instruction, &before, state)
+            transfer_binary(instruction, before, state)
         }
-        "UNM" | "NOT" | "LEN" => transfer_unary(instruction, &before, state),
-        "CONCAT" => transfer_concat(instruction, &before, state),
+        "UNM" | "NOT" | "LEN" => transfer_unary(instruction, before, state),
+        "CONCAT" => transfer_concat(instruction, before, state),
         "TFORLOOP" => cost = invalidate_table_values(state, instruction),
         "CALL" => {
             cost = invalidate_table_values(state, instruction);
@@ -1380,7 +1410,7 @@ fn transfer(
         "VARARG" => transfer_vararg(instruction, state, frame_size),
         _ => {}
     }
-    cost + lost_operands_cost(instruction, &before, state)
+    cost + lost_operands_cost(instruction, before, state)
 }
 
 /// What was copied from the registers an instruction reads for a result that does not hold it,
@@ -2107,6 +2137,8 @@ fn collect_parameter_fields(
     captures: Captures<OriginExpression>,
     budget: &ArgumentBudget,
 ) -> (Vec<ParameterFieldFact>, bool) {
+    // Reused by `transfer`.
+    let mut before = RegisterState::new();
     if proto.numparams == 0 {
         return (Vec::new(), false);
     }
@@ -2152,7 +2184,7 @@ fn collect_parameter_fields(
                 }
                 let reads = access == Some(ParameterFieldAccess::Read);
                 let hides = reads && lost.may_hide(instruction, &state);
-                transfer(instruction, &mut state, captures, frame_size);
+                transfer(instruction, &mut state, &mut before, captures, frame_size);
                 if hides {
                     lost.note_result(instruction, &state);
                 }
@@ -2279,8 +2311,10 @@ fn parameter_field_fact(
     access: ParameterFieldAccess,
 ) -> Option<ParameterFieldFact> {
     let (base_register, key_position) = accessed_base_and_key(instruction, access)?;
-    let base = origin_from_flow(get_register(state, base_register));
-    let (parameter_index, base_path) = parameter_root_path(&base, &proto.path)?;
+    let Some(FlowValue::Origin(base)) = state.get(usize::from(base_register)) else {
+        return None;
+    };
+    let (parameter_index, base_path) = parameter_root_path(base, &proto.path)?;
     let (constant_index, constant) = constant_at(instruction, key_position)?;
     let key = origin_literal(&constant)?;
     let key_id = StableId::constant(proto_from_instruction(&instruction.id), constant_index);
@@ -2319,6 +2353,8 @@ fn collect_calls(
     captures: Captures<OriginExpression>,
     budget: &ArgumentBudget,
 ) -> Vec<CallOriginFact> {
+    // Reused by `transfer`.
+    let mut before = RegisterState::new();
     let mut calls = Vec::new();
     let reachable_pcs: BTreeSet<_> = cfg
         .blocks
@@ -2352,6 +2388,7 @@ fn collect_calls(
             transfer(
                 instruction,
                 &mut state,
+                &mut before,
                 captures,
                 usize::from(proto.maxstacksize),
             );
@@ -2700,6 +2737,8 @@ struct StateCursor<'a> {
     /// How many instructions of `block` have been applied to `state`.
     applied: usize,
     state: RegisterState,
+    /// Reused by `transfer`.
+    previous: RegisterState,
 }
 
 impl<'a> StateCursor<'a> {
@@ -2719,6 +2758,7 @@ impl<'a> StateCursor<'a> {
             block: usize::MAX,
             applied: 0,
             state: RegisterState::default(),
+            previous: RegisterState::default(),
         }
     }
 
@@ -2731,7 +2771,13 @@ impl<'a> StateCursor<'a> {
         }
         for &pc in &self.cfg.blocks[block].instruction_pcs[self.applied..position] {
             if let Some(instruction) = self.instructions.get(pc) {
-                transfer(instruction, &mut self.state, self.captures, self.frame_size);
+                transfer(
+                    instruction,
+                    &mut self.state,
+                    &mut self.previous,
+                    self.captures,
+                    self.frame_size,
+                );
             }
         }
         self.applied = position;

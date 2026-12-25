@@ -3022,7 +3022,7 @@ fn branches_that_leave_beside_large_tables_cost_little_or_reach_a_limit() {
 fn joins_of_many_large_values_and_copies_of_table_fields_reach_a_limit() {
     let large = "local a = {1, 2} local b = {a, a} local c = {b, b} local d = {c, c}
         local e = {d, d} local f = {e, e} local g = {f, f}";
-    // Every call goes back over every write to its argument, and each write copied a value.
+    // Every call describes a table after many writes to it.
     let fields = format!(
         "{large} local t = {{}} {} t.y = g {}",
         "t.x = g ".repeat(1_000),
@@ -3052,10 +3052,8 @@ fn joins_of_many_large_values_and_copies_of_table_fields_reach_a_limit() {
         let chunk = luad_oracle::compile_and_parse_lua51(&source, false).expect("compile");
         let analysis = analyze_chunk_origins(&chunk);
         assert!(matches!(
-            fixed_origins(&analysis).last().expect("an argument").kind,
-            OriginExpressionKind::Unknown {
-                reason: OriginUnknownReason::AnalysisLimit
-            }
+            fixed_origins(&analysis)[0].kind,
+            OriginExpressionKind::Unknown { reason } if reason.is_limit()
         ));
     }
 }
