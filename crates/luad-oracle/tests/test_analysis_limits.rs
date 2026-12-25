@@ -562,6 +562,26 @@ fn test_a_stop_in_one_function_marks_the_unknown_arguments_of_the_file() {
     }
 }
 
+#[test]
+fn test_functions_that_each_stay_within_a_limit_reach_the_one_for_the_file() {
+    // The first functions keep their facts, and the later ones say why they have none.
+    for (count, code) in [(1, 0), (14, 5)] {
+        let swaps = "a, b = b, a ".repeat(1_000);
+        let function = format!("local function f(p) local a, b {swaps} sink(p.x) end ");
+        let source = function.repeat(count);
+        let (exit, records) = json_lines(&source, &["origins", "-f", "jsonl"]);
+        assert_eq!(exit, Some(code));
+        let is_described = |index: usize| {
+            let path = format!("0/{index}");
+            records.iter().any(|record| {
+                record["record_type"] == "parameter_field" && record["data"]["proto_path"] == path
+            })
+        };
+        assert!(is_described(0));
+        assert_eq!(is_described(count - 1), count == 1);
+    }
+}
+
 fn count_of(records: &[Value], record_type: &str) -> usize {
     records
         .iter()

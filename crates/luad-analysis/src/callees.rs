@@ -31,17 +31,52 @@ const MAX_STATE_SLOTS: usize = 4_000_000;
 /// value along costs the square of its length in time and memory.
 const MAX_VALUE_WORK: usize = 4_000_000;
 
-/// What the register values of one function have cost so far.
-#[derive(Default)]
-pub(crate) struct ValueWork(usize);
+/// Most work spent building the register values of all functions in one file.
+///
+/// A small function can cost as much as `MAX_VALUE_WORK`, and a file can repeat it.
+const MAX_FILE_VALUE_WORK: usize = 24_000_000;
 
-impl ValueWork {
+/// Registers compared where paths meet, for each unit of work.
+const REGISTERS_MET_PER_WORK: usize = 16;
+
+/// What the register values of the functions in one file may still cost.
+pub(crate) struct FileWork(Cell<usize>);
+
+impl FileWork {
+    pub(crate) fn new() -> Self {
+        Self(Cell::new(MAX_FILE_VALUE_WORK))
+    }
+}
+
+/// What the register values of one function may still cost.
+pub(crate) struct ValueWork<'a> {
+    file: &'a FileWork,
+    left: usize,
+    exceeded: bool,
+}
+
+impl<'a> ValueWork<'a> {
+    pub(crate) fn new(file: &'a FileWork) -> Self {
+        Self {
+            file,
+            left: MAX_VALUE_WORK,
+            exceeded: false,
+        }
+    }
+
     pub(crate) fn charge(&mut self, cost: usize) {
-        self.0 = self.0.saturating_add(cost);
+        self.exceeded |= cost > self.left || cost > self.file.0.get();
+        self.left = self.left.saturating_sub(cost);
+        self.file.0.set(self.file.0.get().saturating_sub(cost));
+    }
+
+    /// Count the comparison of every register in each state that reaches a block.
+    pub(crate) fn charge_meet(&mut self, predecessors: usize, frame_size: usize) {
+        self.charge((predecessors * frame_size).div_ceil(REGISTERS_MET_PER_WORK));
     }
 
     pub(crate) fn exceeded(&self) -> bool {
-        self.0 > MAX_VALUE_WORK
+        self.exceeded
     }
 }
 
@@ -61,6 +96,7 @@ pub(crate) struct EvidenceBudget {
     stores: Cell<usize>,
     /// Whether any limit on the work for a function or the file was reached.
     stopped: Cell<bool>,
+    work: FileWork,
 }
 
 impl EvidenceBudget {
@@ -69,6 +105,7 @@ impl EvidenceBudget {
             values: Cell::new(MAX_KEPT_EVIDENCE),
             stores: Cell::new(MAX_KEPT_EVIDENCE),
             stopped: Cell::new(false),
+            work: FileWork::new(),
         }
     }
 
@@ -389,7 +426,7 @@ pub fn analyze_callees(
         closure_writes: &closure_writes,
         limited: false,
     };
-    let dataflow = run_dataflow(maxstacksize, instructions, cfg, captures);
+    let dataflow = run_dataflow(maxstacksize, instructions, cfg, captures, &FileWork::new());
     let calls = if dataflow.exhausted {
         enumerate_with_reason(
             proto_path,
@@ -419,6 +456,7 @@ fn run_dataflow(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     captures: Captures<CaptureValue>,
+    file_work: &FileWork,
 ) -> DataflowResult {
     let frame_size = maxstacksize as usize;
     if exceeds_state_slots(cfg, frame_size) {
@@ -447,7 +485,7 @@ fn run_dataflow(
         .collect();
     let mut steps = 0usize;
     let mut exhausted = false;
-    let mut work = ValueWork::default();
+    let mut work = ValueWork::new(file_work);
 
     while let Some(block_idx) = worklist.pop_first() {
         let block = &cfg.blocks[block_idx];
@@ -458,6 +496,7 @@ fn run_dataflow(
         let incoming = if block.is_entry {
             in_states[block_idx].clone()
         } else {
+            work.charge_meet(block.predecessors.len(), frame_size);
             meet_predecessors(block, &out_states, frame_size)
         };
         if !register_states_equal(&incoming, &in_states[block_idx]) {
@@ -1751,7 +1790,13 @@ fn analyze_proto_tree(
         closure_writes: &closure_writes,
         limited: summary.exhausted,
     };
-    let dataflow = run_dataflow(proto.maxstacksize, &instructions, &cfg, captures);
+    let dataflow = run_dataflow(
+        proto.maxstacksize,
+        &instructions,
+        &cfg,
+        captures,
+        &budget.work,
+    );
     if summary.exhausted || dataflow.exhausted {
         budget.stopped.set(true);
     }

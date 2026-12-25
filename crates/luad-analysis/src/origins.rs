@@ -12,7 +12,7 @@ use luad_core::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::callees::{exceeds_state_slots, ValueWork};
+use crate::callees::{exceeds_state_slots, FileWork, ValueWork};
 use crate::closure_writes::{Captures, ClosureWrites};
 use crate::later_writes::LaterWrites;
 use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
@@ -426,6 +426,7 @@ struct ArgumentBudget {
     placeholders: Cell<usize>,
     /// Whether a limit on the work for a function or the file was reached.
     stopped: Cell<bool>,
+    work: FileWork,
 }
 
 impl ArgumentBudget {
@@ -435,6 +436,7 @@ impl ArgumentBudget {
             nodes: Cell::new(MAX_ARGUMENT_NODES),
             placeholders: Cell::new(MAX_ARGUMENT_PLACEHOLDERS),
             stopped: Cell::new(false),
+            work: FileWork::new(),
         }
     }
 
@@ -521,7 +523,7 @@ fn analyze_proto_tree(
         closure_writes: &closure_writes,
         limited: summary.exhausted,
     };
-    let dataflow = run_dataflow(proto, &instructions, &cfg, captures);
+    let dataflow = run_dataflow(proto, &instructions, &cfg, captures, &budget.work);
     if dataflow.exhausted {
         budget.stopped.set(true);
     }
@@ -588,6 +590,7 @@ fn run_dataflow(
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     captures: Captures<OriginExpression>,
+    file_work: &FileWork,
 ) -> DataflowResult {
     let frame_size = usize::from(proto.maxstacksize);
     if frame_size > MAX_REGISTER_WINDOW || exceeds_state_slots(cfg, frame_size) {
@@ -630,13 +633,14 @@ fn run_dataflow(
         .collect();
     let mut steps = 0usize;
     let mut exhausted = false;
-    let mut work = ValueWork::default();
+    let mut work = ValueWork::new(file_work);
     let mut changes_by_block: Vec<Option<Vec<SlotChanges>>> = vec![None; cfg.blocks.len()];
     while let Some(block_index) = worklist.pop_first() {
         let block = &cfg.blocks[block_index];
         if !block.is_reachable {
             continue;
         }
+        work.charge_meet(block.predecessors.len(), frame_size);
         let mut incoming =
             meet_predecessors(block, &cfg.blocks, &out_states, &skip_states, frame_size);
         // A loop may lead back to the first instruction, so the call is one of several ways in.
