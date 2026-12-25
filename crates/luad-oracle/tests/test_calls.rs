@@ -684,6 +684,76 @@ fn a_captured_variable_changed_in_place_is_not_known() {
     }
 }
 
+/// `CONCAT` leaves what it has joined so far in its operands' registers, and `LOADNIL` clears its
+/// second register even when that is below its first.
+#[test]
+fn registers_outside_the_result_are_not_kept_after_they_change() {
+    let strings = ["x", "sink", "require", "name", "key", "get"];
+    type Code = fn(&dyn Fn(&str) -> u32) -> Vec<u32>;
+    let cases: [(Code, &[&str]); 4] = [
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("sink")),
+                    Raw::encode_iabx(Op::LoadK, 1, k("x")),
+                    Raw::encode_iabc(Op::LoadNil, 2, 1, 0),
+                    Raw::encode_iabc(Op::Call, 0, 2, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            &["sink(nil)"],
+        ),
+        // The module's name is not `name` any more.
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("require")),
+                    Raw::encode_iabx(Op::LoadK, 1, k("name")),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("x")),
+                    Raw::encode_iabc(Op::Concat, 3, 1, 2),
+                    Raw::encode_iabc(Op::Call, 0, 2, 2),
+                    Raw::encode_iabc(Op::GetTable, 0, 0, 256 + k("get") as u16),
+                    Raw::encode_iabc(Op::Call, 0, 1, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            &["require(<overwritten>)", "require(<overwritten>).get()"],
+        ),
+        // `__concat` may have put something else where the table was.
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("sink")),
+                    Raw::encode_iabc(Op::NewTable, 1, 0, 0),
+                    Raw::encode_iabc(Op::SetTable, 1, 256 + k("key") as u16, 256 + k("x") as u16),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("x")),
+                    Raw::encode_iabc(Op::Concat, 3, 1, 2),
+                    Raw::encode_iabc(Op::Call, 0, 2, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            &["sink(<overwritten>)"],
+        ),
+        // The method is called on what `CONCAT` left, not on `x`.
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("x")),
+                    Raw::encode_iabc(Op::SelfOp, 0, 0, 256 + k("get") as u16),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("x")),
+                    Raw::encode_iabc(Op::Concat, 3, 1, 2),
+                    Raw::encode_iabc(Op::Call, 0, 2, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            &["x.get(<overwritten>)"],
+        ),
+    ];
+    for (code, expected) in cases {
+        assert_eq!(expressions(&chunk_with(&strings, code)), expected);
+    }
+}
+
 /// Arguments that could not be followed keep their place.
 #[test]
 fn an_open_argument_list_keeps_its_fixed_arguments() {

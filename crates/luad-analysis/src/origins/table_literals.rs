@@ -13,7 +13,7 @@ use super::{
     OriginUnknownReason, TableLiteralField, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES,
     NODES_LOOKED_AT_PER_WORK,
 };
-use crate::call_frame::invalidation_start;
+use crate::call_frame::{changed_in_place, invalidation_start};
 use crate::closure_writes::ClosureWrites;
 use crate::later_writes::IndexSet;
 
@@ -72,6 +72,11 @@ impl<'a> BlockTables<'a> {
             }
             _ => None,
         };
+        // `CONCAT` calls `__concat` for a table, and leaves what that returns in the register.
+        if let Some((start, end)) = changed_in_place(inst) {
+            self.created_at
+                .retain(|register, _| !(start..=end).contains(register));
+        }
         for target in &inst.writes {
             match target {
                 EffectTarget::Register { index } => {
@@ -495,6 +500,15 @@ impl TableScan {
                 };
             }
         } else {
+            if let Some((start, end)) = changed_in_place(inst) {
+                for register in start..=end {
+                    self.aliases.remove(register);
+                    self.newer_tables.remove(&register);
+                    if self.reachable_elsewhere {
+                        self.possible_aliases.insert(register);
+                    }
+                }
+            }
             for target in &inst.writes {
                 match target {
                     EffectTarget::Register { index } => {

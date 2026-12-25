@@ -121,13 +121,14 @@ struct Lookup {
     last_source: usize,
 }
 
-/// The lowest register an instruction can change. Every instruction that changes several
-/// changes registers from its first operand upwards.
+/// The lowest register an instruction can change. Most change registers from their first operand
+/// upwards. `CONCAT` also joins its operands in place, and `LOADNIL` always clears its second.
 fn lowest_write(word: RawInstruction51) -> Option<u8> {
     use Opcode51 as Op;
     match word.opcode? {
         Op::Jmp | Op::Eq | Op::Lt | Op::Le | Op::Test => None,
         Op::SetGlobal | Op::SetUpval | Op::SetTable | Op::SetList | Op::Close | Op::Return => None,
+        Op::Concat | Op::LoadNil => Some(word.a.min(u8::try_from(word.b).unwrap_or(u8::MAX))),
         _ => Some(word.a),
     }
 }
