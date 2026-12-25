@@ -749,7 +749,7 @@ What to know about the result:
 On 2,387 scripts from Linux packages, decompiled with unluac-rs 2.0.0 and compiled again for
 Lua 5.1, 37 files had calls that only the original makes. For 950 of the scripts we removed one
 call on purpose, and the check reported each of them. When we changed a string or number in one
-call of 667 scripts, it listed 629. The others were nearly all in comparisons such as
+call of 728 scripts, it listed 690. The others were nearly all in comparisons such as
 `assert(type(x) == "string")`.
 
 ### The check with luad 0.6.0
