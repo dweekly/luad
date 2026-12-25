@@ -727,9 +727,12 @@ What to know about the result:
 
 - No difference isn't proof that nothing was lost. Only calls and their arguments are compared,
   not their order, assignments, conditions or return values.
-- The last lines say how many calls look the same but have a part that `luad` can't tell, such as
+- If there are any, the last lines say how many calls look the same but have a part that `luad` can't tell, such as
   an argument `a == b` or a table that changed after it was made. A change there goes unseen.
   `-f json` lists these calls under `partly_known`.
+- `f("a") f("b")` rewritten as `f(c and "a" or "b")` isn't listed either. Only the totals show
+  it: `Compared 2 calls with 1`.
+- `f(g())` and `f((g()))` look the same, though the second passes on only one value.
 - In `f(a == 1 and "x" or "y")` or `f(a == 1 and x)` only the values are compared, not the
   condition that chooses between them.
 - `luad` can't tell two captured variables apart, the variables of two loops over the same values,

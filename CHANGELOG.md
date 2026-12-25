@@ -42,7 +42,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - `validate` refuses instructions that use more registers than their function has. On Lua 5.4 it
   checked one register of each instruction and only warned. On 5.2 and 5.3, `CALL`, `TAILCALL`,
   `TFORCALL` and `SETLIST` could go one or two registers too far, and on 5.5 `SETLIST` and `VARARG`
-  weren't checked. `cfg`, `xrefs`, `query` and `diff` refuse such Lua 5.4 files too.
+  weren't checked. The other commands that
+  analyze instructions, such as `cfg`, `xrefs`, `query` and `export`, refuse such Lua 5.4 files too.
 - `validate` refuses Lua 5.4 and 5.5 files with a `VARARGPREP` anywhere but at the start of a
   function with variable arguments. No compiler writes that, and the function would lose its
   registers there, so what luad said of them could be wrong. It also refuses a function with
@@ -66,7 +67,7 @@ is promoted to a supported tier and no interface carries a compatibility promise
   opcodes form a pair. It linked `LOADKX` or a metamethod instruction to any neighbor.
 - `disasm -f json` no longer labels the upvalue number of Lua 5.4 `GETUPVAL`, `SETUPVAL`,
   `GETTABUP` and `SETTABUP` as a register.
-- The commands that follow values through Lua 5.1 code (`callees`, `callgraph`, `origins`,
+- The commands that follow values through code (`callees`, `callgraph`, `origins`,
   `xrefs`, `callers`, `query` and `export`) are faster. `export` takes 0.03 s on LuCI's
   `util.lua`, where 0.6.0 took 0.2 s, and 0.1 s on a 166 KB file that took 3.4 s. The gain
   grows with the number of functions: on a file of 4,000 small ones, `export` went from 24 s
@@ -90,9 +91,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - `callers` uses less memory on many files: searching 655 ordinary files takes 22 MB instead of
   133 MB. Files with very long strings or lists of constants can take twice as long.
 - luad refuses a file whose contents would need more than about 1 GB of memory, with
-  `CORE-LIMIT-006`. Commands that read one file exit 5. `export` and `calls` can read many
-  files and report the refused one as failed. An 8 MB file of empty constants took 1 GB in every command, and
-  a larger one could take many times that.
+  `CORE-LIMIT-006`. Commands that read one file exit 5. `export`,
+  `calls` and `query --input-list` leave the file out, say so and go on with the others. An 8 MB
+  file of empty constants took 1 GB in every command, and a larger one could take many times that.
 - An invalid string reference in a Lua 5.5 file exits 1, and a string over the length limit
   exits 5. They were the wrong way round.
 - `origins` treats values that change inside a loop differently: it gives up on one register at

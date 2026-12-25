@@ -31,7 +31,7 @@ luad callers FILE --proto 0/1
 luac5.1 -s -o rebuilt.luac decompiled.lua && luad diff --calls original.luac rebuilt.luac
 ```
 
-Both files must be for Lua 5.1, or both for 5.4 (compile with `luac5.4`). A line starting with `-` is a call that only the original makes. A line with `?` is one that luad can't match with certainty. Look at each with `luad disasm` before you call it lost. If nothing is listed, that doesn't prove nothing was lost: conditions, assignments and the order of calls aren't compared, and the last lines say how many calls have a part luad can't tell. Recipe 14 in `docs/examples/RECIPES.md` of the luad repository lists what the check misses.
+Both files must be for Lua 5.1, or both for 5.4 (compile with `luac5.4`). A line starting with `-` is a call that only the original makes, and `+` one that only the rebuilt file makes. A line with `<` is made in fewer places than before, and one with `?` is a call that luad can't match with certainty. Look at each with `luad disasm` before you call it lost. If nothing is listed, that doesn't prove nothing was lost: conditions, assignments and the order of calls aren't compared, and luad says how many calls have a part it can't tell. Recipe 14 in `docs/examples/RECIPES.md` of the luad repository lists what the check misses.
 
 **Open a file that a decompiler refuses.** `luad convert FILE -o COPY` writes a standard Lua 5.1 copy. Given a folder, it tries every compiled Lua 5.1 file in it and reports any that it can't convert.
 

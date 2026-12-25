@@ -52,12 +52,14 @@ Available schema names are:
 - `cfg`
 - `callees`
 - `callgraph`
+- `callers`
 - `calls`
 - `origins`
 - `xrefs`
 - `query`
 - `analysis`
 - `diff`
+- `diff-calls`
 - `capabilities`
 - `manifest`
 - `export`
