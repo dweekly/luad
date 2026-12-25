@@ -631,7 +631,7 @@ fn whole_numbers_stored_as_floats_are_mentioned() {
     for (name, expected) in [
         (
             "files/whole",
-            Some("1 whole number was stored as a float, like 1.0."),
+            Some("Whole numbers stored as floats, like 1.0: 1."),
         ),
         ("files/other", None),
         (
