@@ -42,10 +42,10 @@
   "applicationCategory": "DeveloperApplication",
   "applicationSubCategory": "Reverse engineering",
   "operatingSystem": "Linux, macOS",
-  "softwareVersion": "0.6.0",
+  "softwareVersion": "0.7.0",
   "url": "https://dweekly.github.io/luad/",
   "codeRepository": "https://github.com/dweekly/luad",
-  "downloadUrl": "https://github.com/dweekly/luad/releases/tag/v0.6.0",
+  "downloadUrl": "https://github.com/dweekly/luad/releases/tag/v0.7.0",
   "programmingLanguage": "Rust",
   "license": "https://spdx.org/licenses/MIT.html",
   "description": "A Rust command-line tool and library that reads compiled Lua, including the changed formats routers use. It lists the functions a file calls and their arguments, converts files so decompilers can open them, and helps check what a decompiler left out.",
@@ -62,7 +62,7 @@
   <div style="display:flex;align-items:center;gap:.6rem">
     <img src="logo.png" alt="" width="26" height="26" style="display:block">
     <strong style="font-family:var(--mono);color:var(--text);letter-spacing:.04em">luad</strong>
-    <span class="tag-ver">v0.6.0 · experimental</span>
+    <span class="tag-ver">v0.7.0 · experimental</span>
   </div>
   <nav aria-label="Primary">
     <a href="#calls">Find calls</a>
@@ -89,7 +89,7 @@
     routers use as well as the standard one.</span>
   </p>
   <div class="cta rise">
-    <a class="btn btn-primary" href="https://github.com/dweekly/luad/releases/tag/v0.6.0">Download v0.6.0</a>
+    <a class="btn btn-primary" href="https://github.com/dweekly/luad/releases/tag/v0.7.0">Download v0.7.0</a>
     <a class="btn" href="https://github.com/dweekly/luad">Source on GitHub</a>
   </div>
 </section>
@@ -98,24 +98,20 @@
   <h2>Find the shell commands in a file</h2>
   <p>
     You have a router's compiled Lua and want to know which commands it runs.
-    <code>luad callees</code> lists the calls in a file and, where it can tell, the function called.
+    <code>luad calls</code> lists the calls to a function you name, each with its arguments.
     This file is LuCI's
     <a href="https://github.com/dweekly/luad/blob/main/tests/corpus/luci-23.05/applications/luci-app-nft-qos/luasrc/controller/nft-qos.lua"><code>nft-qos.lua</code></a>,
     built with OpenWrt's compiler and without debug information:
   </p>
-<pre><span class="c">$</span> luad callees nft-qos.luac | grep popen
-proto:0/1:pc:13 CALL     R(2) <span class="k">GlobalLabel:io.popen</span> [proto:0/1:pc:7, proto:0/1:pc:8]
-proto:0/1:pc:22 CALL     R(2) <span class="k">GlobalLabel:io.popen</span> [proto:0/1:pc:16, proto:0/1:pc:17]</pre>
+<pre><span class="c">$</span> luad calls nft-qos.luac --to io.popen
+nft-qos.luac proto:0/1:pc:13 <span class="k">io.popen("nft list chain inet nft-qos-monitor " .. param[1] .. " 2&gt;/dev/null")</span>
+nft-qos.luac proto:0/1:pc:22 <span class="k">io.popen("nft list chain ip nft-qos-monitor " .. param[1] .. " 2&gt;/dev/null")</span>
+<span class="c">Listed 2 of 20 calls in 1 file.
+0 calls have no known function name and could match too. Add --unnamed to list them.</span></pre>
   <p>
     <code>proto:0/1:pc:13</code> is the place: instruction 13, counting from 0, of the main
-    code's second function. <code>luad origins</code> shows what it can tell about the arguments:
-  </p>
-<pre><span class="c">$</span> luad origins nft-qos.luac | grep -A 1 'proto:0/1:pc:13 '
-proto:0/1:pc:13 CALL     R(2)
-  arg[0] R(3) &lt;- <span class="k">CONCAT("nft list chain inet nft-qos-monitor ", proto:0/1:parameter[1], " 2&gt;/dev/null")</span></pre>
-  <p>
-    The command includes <code>parameter[1]</code>, the second parameter of the function
-    making the call. So who calls that function, and with what?
+    code's second function. The command includes <code>param[1]</code>, the second parameter
+    of that function. So who calls it, and with what?
   </p>
 <pre><span class="c">$</span> luad callers nft-qos.luac --proto 0/1
 Callers of proto:0/1
@@ -124,10 +120,11 @@ Callers of proto:0/1
   nft-qos.luac proto:0/2:pc:15 [call_relation:unique-global-store] (field, <span class="k">"download"</span>)
 <span class="c">…</span></pre>
   <p>
-    In this file, always with a fixed word.
+    In this file, always with a fixed word. Give <code>luad calls</code> a folder, such as an
+    unpacked firmware image, and it searches every compiled file in it.
   </p>
   <p class="dim">
-    These commands work on Lua 5.1. When luad can't tell which function is called, or where a
+    <code>luad calls</code> works on Lua 5.1 and 5.4, and <code>luad callers</code> on 5.1. When luad can't tell which function is called, or where a
     value comes from, it says so and gives the reason.
   </p>
 </section>
@@ -159,17 +156,20 @@ end</pre>
   </div>
   <p>
     The call to <code>save</code> is gone, and <code>check</code> is given <code>nil</code>. To catch
-    that, compile the decompiled source again and compare the calls in both files:
+    that, compile the decompiled source again and let luad compare the calls in both files:
   </p>
-<pre><span class="c">$</span> calls() { luad callees "$1" | sed -E 's/^[^)]* R\([0-9]+\) //; s/ \[[^[]*$//' | sort; }
-<span class="c">$</span> luac5.1 -s -o rebuilt.luac decompiled.lua &amp;&amp;
-    diff &lt;(calls apply.luac) &lt;(calls rebuilt.luac) | grep '^&lt;'
-<span class="e">&lt; GlobalLabel:save</span></pre>
+<pre><span class="c">$</span> luac5.1 -s -o rebuilt.luac decompiled.lua &amp;&amp; luad diff --calls apply.luac rebuilt.luac
+Only in apply.luac:
+<span class="e">- proto:0/0:pc:4 save(param[0])
+- proto:0/0:pc:7 check(save(param[0]))</span>
+Only in rebuilt.luac:
+<span class="k">+ proto:0/0:pc:4 check(nil)</span>
+<span class="c">Compared 3 calls with 2. Only in the first file: 2. Only in the second: 1. Not certain: 0. In fewer places: 0.
+Only calls and what is known of their arguments were compared. Other code can still differ.</span></pre>
   <p>
-    If luad reports an error, ignore the result. Otherwise, each line
-    is a call in the original that luad can't match in the decompiled source. Look at
-    it before you call it lost: the same call written another way can show up too. No output
-    doesn't prove that nothing was lost. In 811 Lua files from six router firmware images,
+    A line with <code>-</code> is a call that luad found only in the original
+    (<code>param[0]</code> is the function's first parameter). Look at each one before
+    you call it lost, because some harmless rewriting shows up too. An empty list doesn't prove that nothing was lost. In 811 Lua files from six router firmware images,
     unluac-rs lost a call like this in 13, and in 104 its source had fewer functions. The
     <a href="https://github.com/dweekly/luad/blob/main/docs/examples/RECIPES.md#14-check-a-decompilers-source-against-the-original">recipe</a>
     explains what the check misses, and the
@@ -325,15 +325,15 @@ Callers of proto:0/28
   <h2>Install</h2>
   <p>
     Prebuilt archives for Linux x86-64 and macOS arm64 are attached to
-    <a href="https://github.com/dweekly/luad/releases/tag/v0.6.0">the release</a>.
+    <a href="https://github.com/dweekly/luad/releases/tag/v0.7.0">the release</a>.
     Download all five release assets into an empty directory with the GitHub CLI, then
     verify the checksums and extract the archive for your platform:
   </p>
-<pre><span class="c">$</span> mkdir luad-0.6.0-downloads &amp;&amp; cd luad-0.6.0-downloads
-<span class="c">$</span> gh release download v0.6.0 --repo dweekly/luad
+<pre><span class="c">$</span> mkdir luad-0.7.0-downloads &amp;&amp; cd luad-0.7.0-downloads
+<span class="c">$</span> gh release download v0.7.0 --repo dweekly/luad
 <span class="c">$</span> shasum -a 256 -c SHA256SUMS
-<span class="c">$</span> tar xzf luad-0.6.0-macos-aarch64.tar.gz
-<span class="c">$</span> ./luad-0.6.0-macos-aarch64/luad --help</pre>
+<span class="c">$</span> tar xzf luad-0.7.0-macos-aarch64.tar.gz
+<span class="c">$</span> ./luad-0.7.0-macos-aarch64/luad --help</pre>
   <p>
     The example is for macOS arm64. On Linux x86-64, use <code>linux-x86_64</code> in
     place of <code>macos-aarch64</code>. The release also includes an evidence index and
@@ -341,7 +341,7 @@ Callers of proto:0/28
     use the GitHub CLI, adding <code>--source-digest</code> with the source revision named
     in the release notes:
   </p>
-<pre><span class="c">$</span> gh attestation verify luad-0.6.0-macos-aarch64.tar.gz \
+<pre><span class="c">$</span> gh attestation verify luad-0.7.0-macos-aarch64.tar.gz \
     --repo dweekly/luad \
     --signer-workflow dweekly/luad/.github/workflows/ci.yml</pre>
   <p>Or build from source with Rust 1.85 or newer:</p>
@@ -352,12 +352,12 @@ Callers of proto:0/28
 <section class="shell" id="limits">
   <h2>What doesn't work yet</h2>
   <p>
-    The latest release is 0.6.0, and luad is experimental. No Lua version is officially
+    The latest release is 0.7.0, and luad is experimental. No Lua version is officially
     supported yet, and commands and output formats may change between releases.
   </p>
   <div class="table-scroll">
   <table>
-    <caption class="dim" style="text-align:left;padding-bottom:.6rem;font-size:.85rem">What v0.6.0 reads. All of it is <em>experimental</em>.</caption>
+    <caption class="dim" style="text-align:left;padding-bottom:.6rem;font-size:.85rem">What v0.7.0 reads. All of it is <em>experimental</em>.</caption>
     <thead><tr><th scope="col">Dialect</th><th scope="col">Opcodes</th><th scope="col">State</th></tr></thead>
     <tbody>
       <tr><td>lua5.1</td><td>38</td><td class="ok">Best tested. Reads stock and LNUM32 layouts, and TP-Link Archer files with renumbered opcodes.</td></tr>
@@ -381,10 +381,10 @@ Callers of proto:0/28
       every instruction is interpreted correctly, or that every vendor layout works.
     </p>
     <p>
-      The <a href="https://github.com/dweekly/luad/blob/v0.6.0/docs/examples/RECIPES.md#13-reproducible-firmware-investigation-walkthrough">public firmware walkthrough</a>
+      The <a href="https://github.com/dweekly/luad/blob/v0.7.0/docs/examples/RECIPES.md#13-reproducible-firmware-investigation-walkthrough">public firmware walkthrough</a>
       goes from a mixed folder of files to layouts, constants and raw disassembly, and then
       to choosing a decompiler. You don't need a decompiler to build or test luad. The
-      <a href="https://github.com/dweekly/luad/releases/tag/v0.6.0">release notes and evidence</a>
+      <a href="https://github.com/dweekly/luad/releases/tag/v0.7.0">release notes and evidence</a>
       say exactly what this release covers.
     </p>
   </div>
@@ -470,9 +470,9 @@ Callers of proto:0/28
   <p>
     A file from unknown firmware is exactly what you shouldn't feed to a C loader. luad
     has no <code>unsafe</code> code, limits how deeply nested a file can be, and runs a fuzz
-    suite in CI. Some analysis commands, such as <code>callees</code> and
-    <code>origins</code>, can still use gigabytes of memory on a small file built to cause
-    trouble, so run luad with a memory and time limit too. In testing, one established tool ran forever on
+    suite in CI. Some analysis commands, such as <code>calls</code> and
+    <code>export</code>, can still use gigabytes of memory on a file of a few megabytes built to
+    cause trouble, so run luad with a memory and time limit too. In testing, one established tool ran forever on
     a malformed chunk, so finishing at all isn't something to take for granted.
   </p>
 </section>
@@ -482,7 +482,7 @@ Callers of proto:0/28
 <footer class="shell">
   <p>
     <a href="https://github.com/dweekly/luad">github.com/dweekly/luad</a> ·
-    <a href="https://github.com/dweekly/luad/releases/tag/v0.6.0">v0.6.0</a> ·
+    <a href="https://github.com/dweekly/luad/releases/tag/v0.7.0">v0.7.0</a> ·
     <a href="https://github.com/dweekly/luad/issues">Issues</a> ·
     MIT or Apache-2.0
   </p>
