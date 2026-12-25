@@ -44,6 +44,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
   said: in Lua 5.2 to 5.5, a test without a `JMP` after it or a `TFORCALL` without its
   `TFORLOOP`; in 5.4 and 5.5, also a `TFORPREP` that doesn't jump to its `TFORCALL`, and an
   `MMBIN`, `MMBINI` or `MMBINK` with other operands than the arithmetic before it.
+- `callees`, `callgraph` and `origins` no longer describe a register by its old value after a
+  `CONCAT` joined it. Lua joins values in their own registers. Compiled code doesn't read
+  them again, but altered code can.
 - Lua 5.1's `LOADNIL` with its last register below its first sets that last register, as in
   Lua. luad said that it sets none. No compiler writes that either.
 - `validate --strict` no longer refuses Lua 5.3 and 5.5 functions that use more than 250

@@ -316,6 +316,36 @@ fn sink_arguments(source: &str) -> Vec<String> {
         .collect()
 }
 
+/// Lua joins the values in their own registers, so none of them is what it was before.
+#[test]
+fn a_concatenation_leaves_none_of_its_operands_as_they_were() {
+    let source = "local joined = nil; joined = 7 .. 8 .. 9; sink(joined)";
+    let mut chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let words = &mut chunk.main_proto.instructions;
+    let argument = words.iter().rposition(|word| word.raw_word & 63 == 0);
+    let argument = argument.expect("the MOVE of the argument");
+    // The call takes register 1 for `sink`.
+    for register in [0, 2, 3] {
+        // MOVE names its source in B, the top nine bits.
+        let word = &mut chunk.main_proto.instructions[argument];
+        word.raw_word = word.raw_word & 0x007F_FFFF | register << 23;
+        let analysis = analyze_chunk_origins(&chunk);
+        let [fact] = all_facts(&analysis)[..] else {
+            panic!("one call");
+        };
+        let CallArgumentWindow::Fixed { arguments } = &fact.argument_window else {
+            panic!("one argument");
+        };
+        let kind = &arguments[0].origin.kind;
+        if register == 0 {
+            assert!(matches!(kind, OriginExpressionKind::Concat { .. }));
+        } else {
+            let reason = OriginUnknownReason::Overwritten;
+            assert_eq!(*kind, OriginExpressionKind::Unknown { reason });
+        }
+    }
+}
+
 #[test]
 fn a_call_forgets_a_local_that_a_closure_can_change() {
     // The closure is called by name, passed on, and called by code that was given it before.

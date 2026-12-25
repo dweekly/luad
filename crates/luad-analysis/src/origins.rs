@@ -1890,6 +1890,15 @@ fn transfer_concat(
         OriginExpressionKind::Concat { parts },
         [instruction.id.clone()],
     );
+    // Lua joins the values where they are: the first register gets the result too, and
+    // numbers in the others become strings.
+    let gone = FlowValue::origin(unknown(
+        OriginUnknownReason::Overwritten,
+        [instruction.id.clone()],
+    ));
+    for register in *start..=*end {
+        set_register(state, register, gone.clone());
+    }
     set_register(state, *destination, FlowValue::origin(result));
 }
 
