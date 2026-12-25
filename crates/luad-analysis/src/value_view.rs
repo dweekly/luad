@@ -35,6 +35,30 @@ pub(crate) fn lift(dialect: &str, proto: &Prototype) -> Vec<SemanticInstruction>
             }
         }
     }
+    for instruction in &mut instructions {
+        // Lua 5.1 copies the table to the next register before it reads a key from there.
+        if let ("SELF", [TypedOperand::Register { index: method }, table, key]) =
+            (instruction.mnemonic.as_str(), &mut instruction.operands[..])
+        {
+            let copied_to = method.checked_add(1);
+            if dialect != "lua5.4"
+                && matches!(key, TypedOperand::Register { index } if Some(*index) == copied_to)
+            {
+                *key = table.clone();
+            }
+        }
+        // Lua joins the values where they are.
+        if let (
+            "CONCAT",
+            [_, TypedOperand::Register { index: start }, TypedOperand::Register { index: end }],
+        ) = (instruction.mnemonic.as_str(), &instruction.operands[..])
+        {
+            let (start, end) = (*start, *end);
+            instruction
+                .writes
+                .push(EffectTarget::RegisterRange { start, end });
+        }
+    }
     instructions
 }
 
@@ -100,7 +124,7 @@ fn restore_written_order(instruction: &mut SemanticInstruction, word: u32, next:
     };
     match (opcode, companion) {
         (Opcode54::Addi | Opcode54::Shri, Opcode54::Mmbini) if word.b == next.a => {
-            // Events 7 and 16 are `__sub` and `__shl`.
+            // Events 6, 7 and 16 are `__add`, `__sub` and `__shl`.
             let opposite = match (opcode, next.c) {
                 (Opcode54::Addi, 7) => Some("SUB"),
                 (Opcode54::Shri, 16) => Some("SHL"),
@@ -111,7 +135,8 @@ fn restore_written_order(instruction: &mut SemanticInstruction, word: u32, next:
                 instruction.mnemonic = opposite.to_string();
                 *right = TypedOperand::ImmediateInt { value: written };
             }
-            if next.k != 0 {
+            // Lua only takes the number as the left operand of an addition.
+            if next.k != 0 && (opcode, next.c) == (Opcode54::Addi, 6) {
                 std::mem::swap(left, right);
             }
         }

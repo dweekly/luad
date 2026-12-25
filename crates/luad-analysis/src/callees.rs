@@ -14,6 +14,7 @@ use crate::closure_writes::{Captures, ClosureWrites};
 use crate::key_loads::KeyLoads;
 use crate::later_writes::{later_writers, IndexSet, LaterWrites, Writers};
 use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
+use crate::origins::MAX_UPVALUES;
 use crate::value_view::{
     self, captured_variables, globals_are_an_upvalue, immediate_constant, is_closure_binding,
     Captured,
@@ -1904,8 +1905,7 @@ fn global_store(
         TypedOperand::Constant { value, .. } => lua_string(value)?.raw_bytes.clone(),
         TypedOperand::Register { index } => match get_register(state, *index) {
             FlowValue::Known(known) => match &known.kind {
-                // The names of globals are plain, and only plain text is kept as it was.
-                ValueKind::LiteralString(text) if is_plain(text) => text.as_bytes().into(),
+                ValueKind::LiteralString(text) => unescape(text)?.into(),
                 _ => return None,
             },
             _ => return None,
@@ -1922,9 +1922,26 @@ fn global_store(
     Some((name, value))
 }
 
-fn is_plain(text: &str) -> bool {
-    text.bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+/// The bytes that `escape_bytes` wrote as `text`.
+fn unescape(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.bytes();
+    while let Some(byte) = rest.next() {
+        bytes.push(match byte {
+            b'\\' => match rest.next()? {
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'x' => {
+                    let mut digit = || char::from(rest.next()?).to_digit(16);
+                    u8::try_from(digit()? * 16 + digit()?).ok()?
+                }
+                other => other,
+            },
+            other => other,
+        });
+    }
+    Some(bytes)
 }
 
 /// The name of a global that this instruction reads from the table of globals in a register.
@@ -2164,7 +2181,7 @@ fn derive_child_captures(
         let candidate = environments.entry(child_index).or_default();
 
         let mut captured = captured_variables(instructions, pc);
-        for slot in 0..child.upvalues.len() {
+        for slot in 0..child.upvalues.len().min(MAX_UPVALUES) {
             let value = captured.next().map_or(
                 CaptureValue::Unknown {
                     reason: CalleeUnresolvedReason::AmbiguousCapture,
@@ -2565,7 +2582,7 @@ fn unknown_capture_environment(
     proto: &luad_core::model::Prototype,
     reason: CalleeUnresolvedReason,
 ) -> CaptureEnvironment {
-    (0..proto.upvalues.len())
+    (0..proto.upvalues.len().min(MAX_UPVALUES))
         .map(|index| (index as u8, CaptureValue::Unknown { reason }))
         .collect()
 }

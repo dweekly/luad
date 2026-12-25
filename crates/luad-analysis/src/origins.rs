@@ -29,6 +29,8 @@ use table_literals::{BlockTables, Stored};
 const MAX_EXPRESSION_DEPTH: usize = 24;
 const MAX_EXPRESSION_NODES: usize = 512;
 const MAX_REGISTER_WINDOW: usize = 256;
+/// An instruction cannot name more upvalues than this.
+pub(crate) const MAX_UPVALUES: usize = 256;
 const MAX_TRANSFER_STEPS: usize = 1_000_000;
 /// Looking at a node costs much less than building one.
 const NODES_LOOKED_AT_PER_WORK: usize = 16;
@@ -857,6 +859,19 @@ fn run_dataflow(
                     set_register(&mut ended, register, value);
                     skip_state = Some((crate::CfgEdgeKind::Fallthrough, ended));
                 }
+                // Without a round, Lua 5.4 may not have set the loop's variable.
+                if instruction.mnemonic == "FORPREP"
+                    && value_view::is_lua54_numeric_loop(instruction)
+                {
+                    let variable = register_operand(instruction, 0).and_then(|r| r.checked_add(3));
+                    if let Some(variable) = variable {
+                        let unset =
+                            unknown(OriginUnknownReason::Overwritten, [instruction.id.clone()]);
+                        let mut skipped = state.clone();
+                        set_register(&mut skipped, variable, FlowValue::origin(unset));
+                        skip_state = Some((crate::CfgEdgeKind::ConditionalTrue, skipped));
+                    }
+                }
                 // A generic loop ends when its first variable is nil.
                 if instruction.mnemonic == "TFORLOOP" {
                     let first = register_operand(instruction, 0).and_then(|r| r.checked_add(3));
@@ -1583,6 +1598,10 @@ fn transfer(
             transfer_call_results(instruction, state, frame_size);
         }
         "VARARG" => transfer_vararg(instruction, state, frame_size),
+        // The `__close` metamethods can change tables, like any call.
+        _ if value_view::runs_close_methods(instruction) => {
+            cost = invalidate_table_values(state, instruction, captures);
+        }
         "FORPREP" => transfer_forprep(instruction, &before, state),
         "FORLOOP" => cost = transfer_forloop(instruction, &before, state),
         "TFORLOOP" | "TFORCALL" => {
@@ -1618,6 +1637,14 @@ fn lost_operands_cost(
             | "LEN"
             | "CONCAT"
             | "FORPREP"
+            | "GETTABUP"
+            | "IDIV"
+            | "BAND"
+            | "BOR"
+            | "BXOR"
+            | "SHL"
+            | "SHR"
+            | "BNOT"
     );
     if !copies_operands {
         return 0;
@@ -3118,7 +3145,7 @@ fn derive_child_captures(
         let own_variables = own_variables.get(&pc).copied();
         let candidate = environments.entry(child_index).or_default();
         let mut captured = captured_variables(instructions, pc);
-        for slot in 0..child.upvalues.len() {
+        for slot in 0..child.upvalues.len().min(MAX_UPVALUES) {
             let value = captured
                 .next()
                 .map(|captured| {
@@ -3351,6 +3378,7 @@ fn root_capture_environment(
     proto
         .upvalues
         .iter()
+        .take(MAX_UPVALUES)
         .enumerate()
         .map(|(index, upvalue)| {
             let id = StableId::upvalue(proto.path.clone(), index);
@@ -3382,6 +3410,7 @@ fn unknown_capture_environment(
     proto
         .upvalues
         .iter()
+        .take(MAX_UPVALUES)
         .enumerate()
         .map(|(index, _)| {
             (
@@ -3865,16 +3894,9 @@ fn shapes_match(left: &OriginExpression, right: &OriginExpression, compared: &Ce
         (
             OriginExpressionKind::Literal { value: left, .. },
             OriginExpressionKind::Literal { value: right, .. },
-        ) => left == right,
+        ) => same_literal(left, right),
         // Every remaining kind is a leaf, whose evidence is outside its `kind`.
         (left, right) => {
-            if let (
-                OriginExpressionKind::Literal { value: l, .. },
-                OriginExpressionKind::Literal { value: r, .. },
-            ) = (left, right)
-            {
-                same_literal(l, r);
-            }
             if let (
                 OriginExpressionKind::Global { name: l },
                 OriginExpressionKind::Global { name: r },
@@ -4136,6 +4158,21 @@ fn is_call(instruction: &SemanticInstruction) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparing_long_strings_counts_their_bytes() {
+        let long = |end: &str| {
+            let text = "a".repeat(BYTES_PER_NODE * 100) + end;
+            literal(
+                None,
+                &ConstantValue::LongString(LuaString::from_bytes(text.as_bytes())),
+                [],
+            )
+        };
+        let compared = Cell::new(0);
+        assert!(!shapes_match(&long("b"), &long("c"), &compared));
+        assert!(compared.get() >= 100);
+    }
 
     #[test]
     fn equal_join_unions_nested_evidence() {

@@ -39,7 +39,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
   weren't checked. `cfg`, `xrefs` and `query` refuse such Lua 5.4 files too.
 - `validate` refuses Lua 5.4 and 5.5 files with a `VARARGPREP` anywhere but at the start of a
   function with variable arguments. No compiler writes that, and the function would lose its
-  registers there, so what luad said of them could be wrong.
+  registers there, so what luad said of them could be wrong. It also refuses a function with
+  variable arguments that starts otherwise, and `VARARG` in a function without them.
 - `validate` refuses code that no compiler writes and that Lua runs differently from what luad
   said: in Lua 5.2 to 5.5, a test without a `JMP` after it or a `TFORCALL` without its
   `TFORLOOP`; in 5.4 and 5.5, also a `TFORPREP` that doesn't jump to its `TFORCALL`, and an
@@ -89,6 +90,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
   not only those of the first.
   A field that only the first pass reads from a parameter, because the loop then replaces the
   variable, is no longer listed as a parameter field. That was already so for later loops.
+- `origins`, `calls` and `export` describe tables that hold both a list and named fields, such as
+  `{"-n", timeout = 5}`, and tables inside such tables. They used to report `unsupported-value`.
 - `origins` describes lists of tables that look alike, such as `{{1, 2}, {3, 4}}`, which it
   gave up on before. Writing to a new table no longer makes it forget others that look the same.
 - Together, these changes to `origins` affect 1,286 of 87,320 arguments in 655 ordinary files.

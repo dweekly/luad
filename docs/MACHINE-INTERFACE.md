@@ -689,7 +689,11 @@ place. It looks like Lua but is not source: `param[0]` is the first parameter of
 calling function, `0/1:param[0]` belongs to another function, `<a | b>` means either value
 can arrive, `<item 2 of ipairs(t)>` is the second variable of a `for` loop, `<number from 1
 to #t>` is the variable of a numeric one, `f(…)` is a call that is already being described, and `<dynamic-key>` and similar are the reasons `origins` gives for an unknown
-value. After 2,000 bytes it is cut and ends in `…`. `argument_window` has the full tree.
+value. The values in `<a | b>` are sorted by their text, and each is listed once. A table shows
+its numbered fields first, and those from 1 on without a key, as in `{"a", "b", k = 1}`; `<more>`
+means that it can have other fields. All numbers of Lua 5.1 are floats, so a whole one has no
+`.0` there, while Lua 5.4 files show `1` and `1.0`. After 2,000 bytes the text is cut and ends
+in `…`. `argument_window` has the full tree.
 `constant_arguments` is true when every argument is a constant; `--computed` leaves those
 calls out.
 

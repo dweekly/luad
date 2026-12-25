@@ -556,7 +556,7 @@ fn a_numeric_loop_that_never_runs_leaves_its_variable_alone() {
 fn loops_that_a_compiler_would_not_write_are_not_misdescribed() {
     let strings = ["sink", "x", "y", "1"];
     type Code = fn(&dyn Fn(&str) -> u32) -> Vec<u32>;
-    let cases: [(Code, &str); 6] = [
+    let cases: [(Code, &str); 8] = [
         // `FORPREP` leaves the start minus the step in the counter.
         (
             |k| {
@@ -642,6 +642,32 @@ fn loops_that_a_compiler_would_not_write_are_not_misdescribed() {
                 ]
             },
             "sink(<overwritten>)",
+        ),
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("x")),
+                    Raw::encode_iabx(Op::LoadK, 1, k("1")),
+                    Raw::encode_iabc(Op::Concat, 2, 0, 1),
+                    Raw::encode_iabc(Op::Call, 0, 1, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            "<overwritten>()",
+        ),
+        // `SELF` copies the table over its key.
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("sink")),
+                    Raw::encode_iabx(Op::GetGlobal, 4, k("x")),
+                    Raw::encode_iabx(Op::LoadK, 2, k("y")),
+                    Raw::encode_iabc(Op::SelfOp, 1, 4, 2),
+                    Raw::encode_iabc(Op::Call, 0, 2, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            "sink(<dynamic-key>)",
         ),
         // The loop has ended, so its first variable is nil.
         (
@@ -1421,4 +1447,27 @@ fn a_list_put_into_itself_is_not_described_inside() {
         ]
     });
     assert_eq!(expressions(&chunk), ["sink({<unsupported-value>})"]);
+}
+
+/// Two values stay two when only their ends differ, past where a description is cut.
+#[test]
+fn long_values_that_differ_at_the_end_are_two() {
+    let long = "a".repeat(2_100);
+    let found = sinks(&format!(
+        "local s if x then s = '{long}b' else s = '{long}c' end sink(s)"
+    ));
+    assert!(found[0].starts_with(r#"sink(<"aaa"#), "{}", &found[0][..20]);
+}
+
+/// A step of 1.0 makes a loop over whole numbers count in floats.
+#[test]
+fn a_float_step_of_a_lua54_loop_is_shown() {
+    for (step, expected) in [
+        (", 1", "sink(<number from 1 to 9>)"),
+        (", 1.0", "sink(<number from 1 to 9 by 1.0>)"),
+    ] {
+        let source = format!("for i = 1, 9{step} do sink(i) end");
+        let chunk = compile_and_parse_lua54(&source, true).expect("required official Lua 5.4");
+        assert_eq!(expressions(&chunk), [expected]);
+    }
 }

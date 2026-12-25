@@ -7,6 +7,8 @@ use luad_core::ProtoPath;
 use luad_dialect_lua51::{discover_roles_lua51, Lua51PhysicalRole, Opcode51, RawInstruction51};
 use luad_dialect_lua54::{Opcode54, RawInstruction54};
 
+use crate::origins::MAX_UPVALUES;
+
 type CanonicalCell = (ProtoPath, SharedCell);
 
 /// Identification of a shared variable cell in an owning prototype.
@@ -218,7 +220,7 @@ fn map_prototype_upvalues(
     remaining_budget: &mut usize,
 ) {
     if path.depth() == 0 {
-        for slot in 0..proto.upvalues.len() {
+        for slot in 0..proto.upvalues.len().min(MAX_UPVALUES) {
             summary.upvalue_to_cells.insert(
                 (path.clone(), slot as u8),
                 [(path.clone(), SharedCell::Upvalue(slot as u8))]
@@ -230,7 +232,7 @@ fn map_prototype_upvalues(
 
     for (child_index, captured) in read(proto).closures {
         let child_path = path.child(child_index);
-        for (slot, variable) in captured.into_iter().enumerate() {
+        for (slot, variable) in captured.into_iter().take(MAX_UPVALUES).enumerate() {
             if *remaining_budget == 0 {
                 summary.exhausted = true;
                 return;
@@ -284,7 +286,7 @@ fn collect_mutations_postorder(
     // A nested function assigns through this slot if it captured it and assigns to its own.
     for (child_index, captured) in captures.closures {
         let child_path = path.child(child_index);
-        for (slot, variable) in captured.into_iter().enumerate() {
+        for (slot, variable) in captured.into_iter().take(MAX_UPVALUES).enumerate() {
             if let Some(SharedCell::Upvalue(own)) = variable {
                 if summary
                     .written_slots

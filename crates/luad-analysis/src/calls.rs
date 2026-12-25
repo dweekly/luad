@@ -432,17 +432,19 @@ impl Describer<'_> {
         let mut texts = Vec::new();
         for option in options {
             self.value(option, depth);
-            texts.push(std::mem::take(&mut self.out));
+            // Values that differ only after a cut are still two.
+            let cut = self.full.then_some(texts.len());
+            texts.push((std::mem::take(&mut self.out), cut));
             self.full = false;
         }
         self.out = before;
         texts.sort();
         texts.dedup();
         match &texts[..] {
-            [only] => self.push(only),
+            [(only, _)] => self.push(only),
             _ => {
                 self.push("<");
-                self.list(&texts, " | ", |d, text| d.push(text));
+                self.list(&texts, " | ", |d, (text, _)| d.push(text));
                 self.push(">");
             }
         }
@@ -553,8 +555,13 @@ impl Describer<'_> {
                 self.list(&over[..over.len().min(2)], " to ", |d, part| {
                     d.value(part, depth);
                 });
-                // A step of 1, which Lua 5.4 stores as an integer, is what a loop has without one.
-                let is_one = |step: &OriginExpression| matches!(&step.kind, Kind::Literal { value, .. } if matches!(value.render().as_str(), "1" | "1.0"));
+                // A step of 1 is what a loop has without one. In Lua 5.4, 1.0 makes the loop
+                // count in floats.
+                let one = if self.has_env { "1" } else { "1.0" };
+                let is_one = |step: &OriginExpression| {
+                    matches!(&step.kind, Kind::Literal { value, .. }
+                        if matches!(value.render().as_str(), "1") || value.render() == one)
+                };
                 if let Some(step) = over.get(2).filter(|step| !is_one(step)) {
                     self.push(" by ");
                     self.value(step, depth);

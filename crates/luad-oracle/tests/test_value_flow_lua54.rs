@@ -7,6 +7,7 @@ use luad_analysis::origins::{
     CallArgumentWindow, OriginExpression, OriginExpressionKind, OriginLiteral, OriginUnknownReason,
 };
 use luad_core::model::Chunk;
+use luad_dialect_lua54::Opcode54;
 
 fn compile(source: &str) -> Chunk {
     luad_oracle::compile_and_parse_lua54(source, false).expect("official compile")
@@ -245,6 +246,8 @@ fn a_global_assigned_through_another_name_counts() {
         "function helper() end helper() _ENV.helper = x",
         "function helper() end helper() local env = _ENV env.helper = x",
         "function helper() end helper() helper = 1",
+        "local k = 'helper' function helper() end _ENV[k] = x helper()",
+        "local k = 'a-\\n\\1' _ENV['a-\\n\\1'] = function() end _ENV[k] = x _ENV['a-\\n\\1']()",
     ] {
         let analysis = luad_analysis::analyze_chunk_call_relations(&compile(source));
         assert!(
@@ -269,6 +272,21 @@ fn the_end_of_a_scope_runs_its_close_method() {
     let changed = format!("local v = 'old' do {close} end sink(v)");
     let expected = format!("?{:?}", OriginUnknownReason::MutableCapture);
     assert_eq!(last_arguments(&changed), [expected]);
+    // No call comes after the closure is made and the variable set, only the close method.
+    let only_closed = "local v local f = function() v = 1 end do local g <close> = x v = 'old' end";
+    let expected = format!("?{:?}", OriginUnknownReason::MutableCapture);
+    assert_eq!(
+        last_arguments(&format!("{only_closed} sink(v)")),
+        [expected]
+    );
+    // It can change any table.
+    for source in [
+        "local t do local g <close> = x t = {'old'} G = t end sink(t)",
+        "local t for _ in f do t = {'old'} G = t break end sink(t)",
+    ] {
+        let argument = last_arguments(source).remove(0);
+        assert!(!argument.contains("old"), "{source}: {argument}");
+    }
     // Nothing to close, and a closure that nothing calls.
     let kept = "local v = 'old' do local a function f() v = a end end sink(v)";
     assert_eq!(last_arguments(kept), ["\"old\""]);
@@ -276,4 +294,66 @@ fn the_end_of_a_scope_runs_its_close_method() {
     let source = "local run = os.execute do local g <close> = x function f() run = g end end run()";
     let reason = format!("{:?}", CalleeUnresolvedReason::MutableCapture);
     assert_eq!(targets(&compile(source)), [reason]);
+}
+
+/// The arguments of the last call in the first nested function, changed by `change`.
+fn changed(source: &str, change: impl Fn(&mut luad_core::model::Prototype)) -> Vec<String> {
+    let mut chunk = compile(source);
+    change(&mut chunk.main_proto.protos[0]);
+    let (verdict, problems) = luad_dialect_lua54::validate_chunk_lua54(&chunk);
+    assert_eq!(
+        verdict,
+        luad_core::Verdict::ValidForAnalysis,
+        "{problems:?}"
+    );
+    let analysis = luad_analysis::analyze_chunk_origins(&chunk);
+    let last = analysis.prototypes[0].calls.len() + analysis.prototypes[1].calls.len() - 1;
+    arguments(&chunk).swap_remove(last)
+}
+
+#[test]
+fn changed_instructions_are_described_as_lua_runs_them() {
+    const K: u32 = 1 << 15;
+    let register_a = |word: &mut u32, a: u32| *word = *word & !(0xff << 7) | a << 7;
+    // Only a metamethod would get these operands in the other order.
+    for (source, expected) in [
+        ("function f(x) sink(x - 1) end", "(p0 SUB 1)"),
+        ("function f(x) sink(x << 1) end", "(p0 SHL 1)"),
+    ] {
+        let swapped = changed(source, |proto| {
+            let mut words = proto.instructions.iter_mut();
+            let companion = words.find(|i| i.raw_word & 0x7f == Opcode54::Mmbini as u32);
+            companion.expect("MMBINI").raw_word |= K;
+        });
+        assert_eq!(swapped, [expected]);
+    }
+    // The loop's body writes the register that counts the rounds left.
+    let source = "function f() for i = 1, 10 do local a = 77 sink(i) end end";
+    let counted = changed(source, |proto| {
+        let load = proto.instructions.iter_mut().rev();
+        let mut loads = load
+            .filter(|i| i.raw_word & 0x7f == Opcode54::Loadi as u32 && i.raw_word >> 7 & 0xff == 4);
+        register_a(&mut loads.next().expect("a = 77").raw_word, 1);
+    });
+    assert!(counted[0].contains("?Overwritten"), "{counted:?}");
+    // Without a round, the loop's variable was never set.
+    let source = "function f(n) for i = 5.0, n do end local a = n sink(a) end";
+    let after = changed(source, |proto| {
+        let moves = proto.instructions.iter_mut().rev();
+        let last = moves
+            .filter(|i| i.raw_word & 0x7f == Opcode54::Move as u32)
+            .next();
+        let word = &mut last.expect("the argument").raw_word;
+        *word = *word & !(0xff << 16) | 4 << 16;
+    });
+    assert!(after[0].contains("?Overwritten"), "{after:?}");
+    // No instruction can name the last of these upvalues, which is not `_ENV`.
+    let source = "local other = 'wrong' function f() sink(_ENV) end";
+    let expected = changed(source, |_| {});
+    let many = changed(source, |proto| {
+        let mut more = proto.upvalues[0].clone();
+        (more.instack, more.idx) = (1, 0);
+        proto.upvalues.resize(257, more);
+    });
+    assert_eq!(many, expected);
 }
