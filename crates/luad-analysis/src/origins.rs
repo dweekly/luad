@@ -380,7 +380,9 @@ enum FlowValue {
 /// The expression in a register, with what table writes ask of every register.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HeldOrigin {
-    expression: OriginExpression,
+    expression: Arc<OriginExpression>,
+    /// What copying the expression costs, in nodes and evidence IDs.
+    cost: usize,
     /// Whether a table is anywhere in it.
     has_table: bool,
     /// Whether it is a table that no instruction has read from this register since it was made,
@@ -403,8 +405,10 @@ impl FlowValue {
 
     fn table(expression: OriginExpression, is_only_copy: bool) -> Self {
         let has_table = contains_table(&expression);
+        let cost = retained_nodes(&expression);
         Self::Origin(Arc::new(HeldOrigin {
-            expression,
+            expression: Arc::new(expression),
+            cost,
             has_table,
             is_only_copy,
         }))
@@ -460,8 +464,10 @@ impl ArgumentBudget {
 /// What building this value cost, or nothing if it is an existing value passed along.
 fn value_cost(value: &FlowValue) -> usize {
     match value {
-        FlowValue::Origin(expression) if Arc::strong_count(expression) == 1 => {
-            retained_nodes(expression)
+        FlowValue::Origin(held)
+            if Arc::strong_count(held) == 1 && Arc::strong_count(&held.expression) == 1 =>
+        {
+            held.cost
         }
         _ => 0,
     }
@@ -657,8 +663,7 @@ fn run_dataflow(
                 if instruction.mnemonic == "TESTSET" {
                     skip_state = Some(state.clone());
                 }
-                let looked_at = transfer(instruction, &mut state, captures, frame_size);
-                work.charge(looked_at / NODES_LOOKED_AT_PER_WORK);
+                work.charge(transfer(instruction, &mut state, captures, frame_size));
                 if let Some(value) =
                     register_operand(instruction, 0).and_then(|index| state.get(usize::from(index)))
                 {
@@ -775,7 +780,7 @@ fn pool_evidence(
         })
         .collect();
     for members in circles(&held, work) {
-        let mut value = held[members[0]].1.expression.clone();
+        let mut value = OriginExpression::clone(&held[members[0]].1);
         for &member in &members {
             union_expression_evidence(&mut value, &held[member].1);
             union_expression_evidence(&mut value, held[member].2);
@@ -910,7 +915,7 @@ fn meet_many<'a>(values: impl Iterator<Item = &'a FlowValue>) -> FlowValue {
 
     let same = |left: &FlowValue, right: &FlowValue| match (left, right) {
         (FlowValue::Origin(left), FlowValue::Origin(right)) => {
-            Arc::ptr_eq(left, right) || same_shape(left, right)
+            Arc::ptr_eq(&left.expression, &right.expression) || same_shape(left, right)
         }
         _ => false,
     };
@@ -958,14 +963,16 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
             left.clone()
         }
         (FlowValue::Origin(left), FlowValue::Origin(right)) => {
+            // The one that may have a copy, if either does.
+            let known = if left.is_only_copy { right } else { left };
+            if Arc::ptr_eq(&left.expression, &right.expression) {
+                return FlowValue::Origin(Arc::clone(known));
+            }
             if let Some(merged) = merge_equal(left, right) {
-                if merged != left.expression {
-                    return FlowValue::origin(merged);
+                if merged == *known.expression {
+                    return FlowValue::Origin(Arc::clone(known));
                 }
-                if left.is_only_copy && !right.is_only_copy {
-                    return FlowValue::origin(merged);
-                }
-                return FlowValue::Origin(Arc::clone(left));
+                return FlowValue::origin(merged);
             }
             if let Some(cutoff) = first_cutoff(left).or_else(|| first_cutoff(right)) {
                 return FlowValue::origin(unknown(
@@ -998,7 +1005,7 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
             collect_candidate_options(left, &mut candidates);
             collect_candidate_options(right, &mut candidates);
 
-            let deduplicated = distinct_options(candidates);
+            let deduplicated = distinct_options(candidates.into_iter().cloned().collect());
 
             let mut outer_evidence: BTreeSet<StableId> = left
                 .evidence
@@ -1034,8 +1041,8 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
     }
 }
 
-/// Update the registers for one instruction, and return how many expression nodes it looked at
-/// in registers that it neither reads nor writes.
+/// Update the registers for one instruction, and return what that cost besides the value of its
+/// first operand.
 fn transfer(
     instruction: &SemanticInstruction,
     state: &mut RegisterState,
@@ -1055,7 +1062,7 @@ fn transfer(
     }
 
     note_copies(instruction, state);
-    let mut looked_at = 0;
+    let mut cost = 0;
     let before = state.clone();
     invalidate_writes(instruction, state, frame_size);
     if let Some(start) = crate::call_frame::invalidation_start(instruction) {
@@ -1254,9 +1261,9 @@ fn transfer(
                 set_register(state, destination, FlowValue::origin(result));
             }
         }
-        "SETLIST" => transfer_setlist(instruction, &before, state),
+        "SETLIST" => cost = transfer_setlist(instruction, &before, state),
         "SETTABLE" => {
-            looked_at = invalidate_table_aliases(
+            cost = invalidate_table_aliases(
                 state,
                 &before,
                 register_operand(instruction, 0),
@@ -1268,15 +1275,63 @@ fn transfer(
         }
         "UNM" | "NOT" | "LEN" => transfer_unary(instruction, &before, state),
         "CONCAT" => transfer_concat(instruction, &before, state),
-        "TFORLOOP" => invalidate_table_values(state, instruction),
+        "TFORLOOP" => cost = invalidate_table_values(state, instruction),
         "CALL" => {
-            invalidate_table_values(state, instruction);
+            cost = invalidate_table_values(state, instruction);
             transfer_call_results(instruction, state, frame_size);
         }
         "VARARG" => transfer_vararg(instruction, state, frame_size),
         _ => {}
     }
-    looked_at
+    cost + lost_operands_cost(instruction, &before, state)
+}
+
+/// What was copied from the registers an instruction reads for a result that does not hold it,
+/// because it reached a limit or could not be described.
+fn lost_operands_cost(
+    instruction: &SemanticInstruction,
+    before: &RegisterState,
+    state: &RegisterState,
+) -> usize {
+    let copies_operands = matches!(
+        instruction.mnemonic.as_str(),
+        "GETTABLE"
+            | "SELF"
+            | "SETLIST"
+            | "ADD"
+            | "SUB"
+            | "MUL"
+            | "DIV"
+            | "MOD"
+            | "POW"
+            | "UNM"
+            | "NOT"
+            | "LEN"
+            | "CONCAT"
+    );
+    if !copies_operands {
+        return 0;
+    }
+    let held_cost = |value: &FlowValue| match value {
+        FlowValue::Origin(held) => held.cost,
+        FlowValue::Bottom => 0,
+    };
+    let registers = |target: &EffectTarget| match target {
+        EffectTarget::Register { index } => usize::from(*index)..usize::from(*index) + 1,
+        EffectTarget::RegisterRange { start, end } => usize::from(*start)..usize::from(*end) + 1,
+        _ => 0..0,
+    };
+    let read: usize = instruction
+        .reads
+        .iter()
+        .filter_map(|target| before.get(registers(target)))
+        .flatten()
+        .map(held_cost)
+        .sum();
+    let kept = register_operand(instruction, 0)
+        .and_then(|register| state.get(usize::from(register)))
+        .map_or(0, held_cost);
+    read.saturating_sub(kept)
 }
 
 /// Note that a table is no longer only in its register once this instruction reads it, unless
@@ -1301,8 +1356,14 @@ fn note_copies(instruction: &SemanticInstruction, state: &mut RegisterState) {
         };
         let slots = state.iter_mut().zip(0..=u8::MAX).skip(usize::from(start));
         for (slot, register) in slots.take_while(|(_, register)| *register <= end) {
-            if slot.is_only_copy() && Some(register) != filled {
-                *slot = FlowValue::origin(origin_from_flow(slot.clone()));
+            match &*slot {
+                FlowValue::Origin(held) if held.is_only_copy && Some(register) != filled => {
+                    *slot = FlowValue::Origin(Arc::new(HeldOrigin {
+                        is_only_copy: false,
+                        ..HeldOrigin::clone(held)
+                    }));
+                }
+                _ => {}
             }
         }
     }
@@ -1334,10 +1395,11 @@ fn transfer_gettable(
         // determinable, so the field is reconstructed where the key is.
         let key_origin = register_operand(instruction, 2)
             .map(|key_register| origin_from_flow(get_register(before, key_register)));
-        let base = origin_from_flow(get_register(before, source));
-        let resolved = key_origin
-            .as_ref()
-            .and_then(|key| field_over_literal_keys(&base, key, instruction));
+        let base = get_register(before, source);
+        let resolved = match (&base, key_origin.as_ref()) {
+            (FlowValue::Origin(base), Some(key)) => field_over_literal_keys(base, key, instruction),
+            _ => None,
+        };
         set_register(
             state,
             destination,
@@ -1521,22 +1583,24 @@ fn transfer_setlist(
     instruction: &SemanticInstruction,
     before: &RegisterState,
     state: &mut RegisterState,
-) {
+) -> usize {
     let Some(base) = register_operand(instruction, 0) else {
-        return;
+        return 0;
     };
     let counts = count_operands(instruction);
     let Some((count, variable)) = counts.first().copied() else {
-        return;
+        return 0;
     };
     // Compiled code fills a list before anything else can hold it. Otherwise a copy could be
     // anywhere, and would lack the new entries.
     let is_only_copy = before
         .get(usize::from(base))
         .is_some_and(FlowValue::is_only_copy);
-    if !is_only_copy {
-        invalidate_table_values(state, instruction);
-    }
+    let cost = if is_only_copy {
+        0
+    } else {
+        invalidate_table_values(state, instruction)
+    };
     if variable {
         set_register(
             state,
@@ -1546,7 +1610,7 @@ fn transfer_setlist(
                 [instruction.id.clone()],
             )),
         );
-        return;
+        return cost;
     }
     let table = origin_from_flow(get_register(before, base));
     let mut table_evidence = table.evidence.clone();
@@ -1559,7 +1623,7 @@ fn transfer_setlist(
                 base,
                 FlowValue::table(unknown(reason, [instruction.id.clone()]), is_only_copy),
             );
-            return;
+            return cost;
         }
     };
     for offset in 0..count {
@@ -1575,7 +1639,7 @@ fn transfer_setlist(
                     [instruction.id.clone()],
                 )),
             );
-            return;
+            return cost;
         };
         entries.push(origin_from_flow(get_register(state, register)));
     }
@@ -1588,10 +1652,11 @@ fn transfer_setlist(
             is_only_copy,
         ),
     );
+    cost
 }
 
-/// Forget every table that writing to the one in `base` may change, and return how many
-/// expression nodes were looked at for that.
+/// Forget every table that writing to the one in `base` may change, and return what that
+/// cost.
 fn invalidate_table_aliases(
     state: &mut RegisterState,
     before: &RegisterState,
@@ -1601,11 +1666,11 @@ fn invalidate_table_aliases(
     let Some(register) = base else {
         return 0;
     };
-    let base = get_register(before, register);
-    let is_only_copy = base.is_only_copy();
-    let base = origin_from_flow(base);
-    if is_only_copy {
-        if contains_table(&base) {
+    let Some(FlowValue::Origin(base)) = before.get(usize::from(register)) else {
+        return 0;
+    };
+    if base.is_only_copy {
+        if base.has_table {
             let changed = unknown(
                 OriginUnknownReason::UnsupportedValue,
                 [instruction.id.clone()],
@@ -1619,10 +1684,10 @@ fn invalidate_table_aliases(
     // possible alias and each has to be matched; comparing against the set as a whole matches
     // only a candidate that happens to share its exact shape.
     let mut aliases = Vec::new();
-    collect_candidate_options(&base, &mut aliases);
+    collect_candidate_options(base, &mut aliases);
     // A loop or a limit leaves nothing of what the register may hold, so it may be a copy of
     // any table here. A value loaded from elsewhere may be one that was stored there.
-    let may_be_any_copy = |alias: &OriginExpression| match alias.kind {
+    let may_be_any_copy = |alias: &&OriginExpression| match alias.kind {
         OriginExpressionKind::Unknown { reason } => {
             matches!(
                 reason,
@@ -1638,29 +1703,55 @@ fn invalidate_table_aliases(
         _ => false,
     };
     if aliases.iter().any(may_be_any_copy) {
-        invalidate_table_values(state, instruction);
-        return 0;
+        return invalidate_table_values(state, instruction);
     }
-    aliases.retain(contains_table);
+    aliases.retain(|alias| contains_table(alias));
     if aliases.is_empty() {
         return 0;
     }
-    let looked_at = Cell::new(0);
+    let looked_at = Cell::new(base.cost);
+    let nodes = expression_size(base).1;
     let is_alias = |part: &OriginExpression| {
-        looked_at.set(looked_at.get() + aliases.len());
-        contains_table(part) && aliases.iter().any(|alias| same_shape(part, alias))
+        looked_at.set(looked_at.get() + 1);
+        aliases.iter().any(|alias| {
+            if std::mem::discriminant(&part.kind) != std::mem::discriminant(&alias.kind) {
+                return false;
+            }
+            looked_at.set(looked_at.get() + nodes);
+            same_shape(part, alias)
+        })
     };
+    let mut copied = 0;
     for (slot, previous) in state.iter_mut().zip(before) {
         if let FlowValue::Origin(candidate) = previous {
-            if !candidate.has_table || !any_part(candidate, &is_alias) {
-                continue;
+            if candidate.has_table && any_part(candidate, &is_alias) {
+                copied += forget_tables_in(slot, candidate, &is_alias, instruction);
             }
-            let mut rewritten = OriginExpression::clone(candidate);
-            forget_tables(&mut rewritten, &is_alias, instruction);
-            *slot = FlowValue::origin(rewritten);
         }
     }
-    looked_at.get()
+    copied + looked_at.get().div_ceil(NODES_LOOKED_AT_PER_WORK)
+}
+
+/// Put `held` in a register without the tables that `may_change`, and return what that copied.
+fn forget_tables_in(
+    slot: &mut FlowValue,
+    held: &HeldOrigin,
+    may_change: &dyn Fn(&OriginExpression) -> bool,
+    instruction: &SemanticInstruction,
+) -> usize {
+    // Most often nothing is left, and then there is nothing to copy.
+    let (mut rewritten, cost) = if may_change(held) {
+        let changed = unknown(
+            OriginUnknownReason::UnsupportedValue,
+            [instruction.id.clone()],
+        );
+        (changed, 0)
+    } else {
+        (OriginExpression::clone(held), held.cost)
+    };
+    forget_tables(&mut rewritten, may_change, instruction);
+    *slot = FlowValue::origin(rewritten);
+    cost
 }
 
 /// Replace every part of an expression that is a table this instruction may change, and say
@@ -1757,16 +1848,19 @@ fn is_table(expression: &OriginExpression) -> bool {
     )
 }
 
-fn invalidate_table_values(state: &mut RegisterState, instruction: &SemanticInstruction) {
+/// Forget every table in every register, and return what that cost.
+fn invalidate_table_values(state: &mut RegisterState, instruction: &SemanticInstruction) -> usize {
+    let mut forgotten = 0usize;
+    let mut copied = 0;
     for value in state {
-        if let FlowValue::Origin(origin) = value {
-            if origin.has_table {
-                let mut rewritten = origin.expression.clone();
-                forget_tables(&mut rewritten, &is_table, instruction);
-                *value = FlowValue::origin(rewritten);
-            }
-        }
+        let held = match &*value {
+            FlowValue::Origin(held) if held.has_table => Arc::clone(held),
+            _ => continue,
+        };
+        forgotten += 1;
+        copied += forget_tables_in(value, &held, &is_table, instruction);
     }
+    copied + forgotten.div_ceil(NODES_LOOKED_AT_PER_WORK)
 }
 
 fn transfer_call_results(
@@ -2068,7 +2162,7 @@ fn hidden_base<'a>(
     let (base_register, key_position) = accessed_base_and_key(instruction, access)?;
     constant_at(instruction, key_position)?;
     match state.get(usize::from(base_register)) {
-        Some(FlowValue::Origin(base)) => first_cutoff(base).map(|_| &base.expression),
+        Some(FlowValue::Origin(base)) => first_cutoff(base).map(|_| &*base.expression),
         _ => None,
     }
 }
@@ -3017,7 +3111,7 @@ fn union_expression_evidence(left: &mut OriginExpression, right: &OriginExpressi
     }
 }
 
-fn collect_candidate_options(expr: &OriginExpression, out: &mut Vec<OriginExpression>) {
+fn collect_candidate_options<'a>(expr: &'a OriginExpression, out: &mut Vec<&'a OriginExpression>) {
     match &expr.kind {
         OriginExpressionKind::Alternatives { options } => {
             for opt in options {
@@ -3025,7 +3119,7 @@ fn collect_candidate_options(expr: &OriginExpression, out: &mut Vec<OriginExpres
             }
         }
         _ => {
-            out.push(expr.clone());
+            out.push(expr);
         }
     }
 }
@@ -3043,7 +3137,7 @@ fn add_evidence(value: FlowValue, evidence: &StableId) -> FlowValue {
         FlowValue::Origin(expression) => match expression.evidence.binary_search(evidence) {
             Ok(_) => FlowValue::Origin(expression),
             Err(_) => FlowValue::origin(add_expression_evidence(
-                Arc::unwrap_or_clone(expression).expression,
+                Arc::unwrap_or_clone(Arc::unwrap_or_clone(expression).expression),
                 [evidence.clone()],
             )),
         },
@@ -3053,7 +3147,7 @@ fn add_evidence(value: FlowValue, evidence: &StableId) -> FlowValue {
 
 fn origin_from_flow(value: FlowValue) -> OriginExpression {
     match value {
-        FlowValue::Origin(origin) => Arc::unwrap_or_clone(origin).expression,
+        FlowValue::Origin(origin) => Arc::unwrap_or_clone(Arc::unwrap_or_clone(origin).expression),
         FlowValue::Bottom => unknown(OriginUnknownReason::MissingDefinition, []),
     }
 }
