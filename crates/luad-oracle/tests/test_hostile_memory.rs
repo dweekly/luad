@@ -155,6 +155,46 @@ fn one_name_stored_and_called() -> Vec<u8> {
     chunk(function(true, &with_return(code), &constants, &[]))
 }
 
+/// 12,000 calls while a closure may write 120 locals, none of them next to another.
+fn calls_beside_a_writing_closure() -> Vec<u8> {
+    const OP_SETUPVAL: u32 = 8;
+    let writes = (0..120)
+        .map(|slot| i_abc(OP_SETUPVAL, 0, slot, 0))
+        .collect();
+    let mut child = function(false, &with_return(writes), &[], &[]);
+    let upvalue_count = 8 + 4 + 4;
+    child[upvalue_count] = 120;
+    let mut code = vec![i_abx(OP_CLOSURE, 0, 0)];
+    code.extend((0..120).map(|slot| i_abc(OP_MOVE, 0, slot * 2 + 1, 0)));
+    code.extend(vec![i_abc(OP_CALL, 241, 1, 1); 12_000]);
+    chunk(function_with_registers(
+        250,
+        true,
+        &with_return(code),
+        &[],
+        &[child],
+    ))
+}
+
+/// 4,000 writes that each end the same open list, in a function of 250 registers.
+fn one_open_list_written_many_times() -> Vec<u8> {
+    const OP_NEWTABLE: u32 = 10;
+    const OP_SETLIST: u32 = 34;
+    const OP_VARARG: u32 = 37;
+    const JUMP_TO_NEXT: u32 = 131_071;
+    let mut code = vec![i_abc(OP_NEWTABLE, 0, 0, 0), i_abc(OP_VARARG, 1, 0, 0)];
+    for _ in 0..4_000 {
+        code.extend([i_abc(OP_SETLIST, 0, 0, 1), i_abx(OP_JMP, 0, JUMP_TO_NEXT)]);
+    }
+    chunk(function_with_registers(
+        250,
+        true,
+        &with_return(code),
+        &[],
+        &[],
+    ))
+}
+
 fn run_limited(file: &Path, args: &[&str], limit_kib: u32) -> (Option<i32>, String) {
     let output = Command::new("sh")
         .arg("-c")
@@ -309,6 +349,35 @@ fn test_stores_listed_per_call_stop_at_a_budget() {
     );
 }
 
+#[test]
+fn test_calls_beside_a_writing_closure_do_not_each_list_every_captured_local() {
+    let commands: [&[&str]; 4] = [
+        &["callees", "-f", "json"],
+        &["callgraph", "-f", "json"],
+        &["origins", "-f", "json"],
+        &["export"],
+    ];
+    assert_commands(
+        "writing-closure.luac",
+        &calls_beside_a_writing_closure(),
+        SMALL_KIB,
+        0,
+        &commands,
+    );
+}
+
+#[test]
+fn test_an_open_list_written_many_times_does_not_collect_every_write() {
+    let commands: [&[&str]; 2] = [&["calls"], &["origins", "-f", "json"]];
+    assert_commands(
+        "open-list.luac",
+        &one_open_list_written_many_times(),
+        BUDGET_KIB,
+        0,
+        &commands,
+    );
+}
+
 /// Two registers copied into each other `copies` times, so both carry a long history.
 fn swap_history(first: u32, copies: usize) -> Vec<u32> {
     let mut code = vec![first];
@@ -370,4 +439,34 @@ fn test_history_of_a_captured_value_is_not_copied_per_closure_without_limit() {
         0,
         &commands,
     );
+}
+
+#[test]
+fn test_lists_of_values_with_a_long_history_are_not_copied_per_branch() {
+    let history = format!(
+        "return function(c) local v if c then v = 1 {} else v = 1 end ",
+        "elseif c then v = 1 ".repeat(3_999)
+    );
+    let entries = "v, ".repeat(50);
+    let lists: String = (1..9)
+        .map(|n| format!("local t{n} = {{{entries}}} "))
+        .collect();
+    let stores: String = (1..9).map(|n| format!("c.a = t{n} ")).collect();
+    let copies: String = (1..15).map(|n| format!("local a{n} = t ")).collect();
+    let programs = [
+        // Each branch reads every list, so another table may hold it too.
+        format!(
+            "{history} {lists} {} end",
+            format!("if c then {stores} return end ").repeat(100)
+        ),
+        // Each branch calls something, which may change every list.
+        format!(
+            "{history} local t = {{{entries}}} {copies} {} end",
+            "if c then c() return end ".repeat(1_000)
+        ),
+    ];
+    for source in programs {
+        let bytes = luad_oracle::compile_source_lua51(&source, true).expect("compile");
+        assert_commands("lists.luac", &bytes, BUDGET_KIB, 0, &[&["origins"]]);
+    }
 }

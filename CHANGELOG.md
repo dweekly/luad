@@ -5,6 +5,14 @@ is promoted to a supported tier and no interface carries a compatibility promise
 
 ## Unreleased
 
+- `calls` lists every call to a function you name, such as `os.execute`, across files and
+  whole folders of Lua 5.1 bytecode. Each line shows the arguments in Lua terms, following
+  local variables, string building and the results of other calls. It says how many calls
+  have a function it couldn't name. `luad schema calls` prints the schema of its JSONL.
+- `origins`, `callers` and `export` keep the contents of a list built inside a call's
+  arguments when a later entry is itself a call, as in `f({a, g(b), c})`. They used to
+  report `unsupported-value`, or `open-argument-window` when the last entry was a call. That
+  last entry is now `open-result-window` and stands for any number of values.
 - The commands that follow values through Lua 5.1 code (`callees`, `callgraph`, `origins`,
   `xrefs`, `callers`, `query` and `export`) are faster. `export` takes 0.03 s on LuCI's
   `util.lua`, where 0.6.0 took 0.2 s, and 0.1 s on a 166 KB file that took 3.4 s. The gain

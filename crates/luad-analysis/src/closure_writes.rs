@@ -48,6 +48,9 @@ pub(crate) struct Captures<'a, T> {
     pub(crate) upvalues: &'a BTreeMap<u8, T>,
     /// The function's own variables that its calls may change.
     pub(crate) closure_writes: &'a ClosureWrites,
+    /// The registers that any closure of the function keeps. The callee analysis leaves it
+    /// empty, because it does not follow tables.
+    pub(crate) captured: IndexSet,
     /// Whether a limit stopped the search for the closures that change variables.
     pub(crate) limited: bool,
 }

@@ -2328,17 +2328,16 @@ fn test_call_frame_table_reconstruction_cannot_restore_stale_aliases() {
     let CallArgumentWindow::Fixed { arguments } = &a.prototypes[0].calls[1].argument_window else {
         panic!("fixed")
     };
-    let OriginExpressionKind::TableLiteral { fields, incomplete } = &arguments[0].origin.kind
-    else {
-        panic!("fresh alias to live table")
-    };
-    assert!(!incomplete);
-    assert_eq!(
-        fields.len(),
-        1,
-        "a write through a clobbered alias cannot invent a live table field"
+    // Lua 5.1.5 leaves the copy in R(5), because `os.getenv` never uses that register, and
+    // passes `{fixed = "fixed", PATH = "PATH"}`. A Lua function there could have cleared it.
+    assert!(
+        matches!(
+            arguments[0].origin.kind,
+            OriginExpressionKind::Unknown { .. }
+        ),
+        "a write through a register the call may have left alone: {:?}",
+        arguments[0].origin
     );
-    assert!(has_string_literal(&fields[0].value, "fixed"));
 }
 
 /// Source whose two locals are copied into each other until their history reaches the limit.
