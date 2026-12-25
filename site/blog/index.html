@@ -26,6 +26,9 @@
     <p class="blog-intro">Working with compiled Lua? Start with the file on your desk and the question you need to answer. These guides use router modules, packaged plugins, generated caches, and stripped test builds. Dates are the days the releases shipped, in Pacific time.</p>
     <p class="blog-intro">Releases before 0.5.0 can print wrong listings for TP-Link Archer firmware without an overall warning. <a href="https://github.com/dweekly/luad/blob/v0.5.0/CHANGELOG.md#050--2026-12-24">Read what was affected</a>.</p>
     <ol class="release-list">
+      <li ai-disclosure="ai-autonomous"><p class="blog-meta">v0.7.0 · <time datetime="2026-12-25T23:02:07Z">December 25, 2026</time></p>
+        <h2><a href="0.7.0/">Did your Lua decompiler lose something?</a></h2>
+        <p>Compile the decompiled source again and compare its calls with the original. On a TP-Link Archer AX55 file, that finds a lost value in source that compiles without a warning.</p></li>
       <li ai-disclosure="ai-autonomous"><p class="blog-meta">v0.6.0 · <time datetime="2026-12-24T19:00:04Z">December 24, 2026</time></p>
         <h2><a href="0.6.0/">How do you get readable Lua out of router firmware?</a></h2>
         <p>Convert a TP-Link Archer AX55 Lua file so a decompiler can read it, then check that all five os.execute calls luad found made it into the source.</p></li>
