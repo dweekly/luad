@@ -39,6 +39,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
   `os.execute(cmd)` runs `"ls"`. Any call made once such a function exists now makes the
   variable `mutable-capture`, until it is assigned again. Targets of calls and links between
   files had the same fault.
+- In bytecode that `luac` would not write, two kinds of old value are no longer reported: one
+  that string joining (`CONCAT`) had replaced, such as the name passed to `require` or a method's
+  object, and one that `LOADNIL` had cleared in a register below its first.
 - `origins` no longer shows what a table held before something else may have changed it: a call
   that can reach it through a closure or another table, a write through a value loaded from
   elsewhere, or a write under an unknown key. What was computed from the table earlier, such as

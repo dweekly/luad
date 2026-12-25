@@ -2463,16 +2463,19 @@ fn reconstruct_table_literal(
         {
             return None;
         }
-        let writes_current_reg =
-            crate::call_frame::may_clobber(inst, &EffectTarget::Register { index: current_reg })
-                || inst.writes.iter().any(|target| match target {
-                    EffectTarget::Register { index } => *index == current_reg,
-                    EffectTarget::RegisterRange { start, end } => {
-                        (*start..=*end).contains(&current_reg)
-                    }
-                    EffectTarget::RegisterRangeToTop { start } => *start <= current_reg,
-                    _ => false,
-                });
+        // `CONCAT` calls `__concat` for a table, and leaves what that returns in the register.
+        let changed_in_place = crate::call_frame::changed_in_place(inst)
+            .is_some_and(|(start, end)| (start..=end).contains(&current_reg));
+        let writes_current_reg = changed_in_place
+            || crate::call_frame::may_clobber(inst, &EffectTarget::Register { index: current_reg })
+            || inst.writes.iter().any(|target| match target {
+                EffectTarget::Register { index } => *index == current_reg,
+                EffectTarget::RegisterRange { start, end } => {
+                    (*start..=*end).contains(&current_reg)
+                }
+                EffectTarget::RegisterRangeToTop { start } => *start <= current_reg,
+                _ => false,
+            });
 
         if writes_current_reg {
             if inst.mnemonic == "MOVE" {
@@ -2761,6 +2764,15 @@ fn reconstruct_table_literal(
                 };
             }
         } else {
+            if let Some((start, end)) = crate::call_frame::changed_in_place(inst) {
+                for register in start..=end {
+                    aliases.remove(&register);
+                    newer_tables.remove(&register);
+                    if reachable_elsewhere {
+                        possible_aliases.insert(register);
+                    }
+                }
+            }
             for target in &inst.writes {
                 match target {
                     EffectTarget::Register { index } => {

@@ -233,11 +233,11 @@ fn lift_instruction_51(
                 value: raw.b as usize,
                 is_variable: false,
             });
-            writes.push(EffectTarget::RegisterRange {
-                start: raw.a,
-                end: raw.b as u8,
-            });
-            explanation = format!("Set nil into R({}..{})", raw.a, raw.b as u8);
+            // Lua counts down from R(B) and always clears it, even when B is below A.
+            let end = raw.b as u8;
+            let start = raw.a.min(end);
+            writes.push(EffectTarget::RegisterRange { start, end });
+            explanation = format!("Set nil into R({start}..{end})");
         }
         Opcode51::GetUpval => {
             operands.push(TypedOperand::Register { index: raw.a });

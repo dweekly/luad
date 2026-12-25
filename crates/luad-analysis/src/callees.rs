@@ -781,6 +781,15 @@ fn transfer(
     }
 
     let before = state.clone();
+    if let Some((start, end)) = crate::call_frame::changed_in_place(inst) {
+        for register in start..=end {
+            set_register(
+                state,
+                register,
+                FlowValue::Unknown(CalleeUnresolvedReason::Overwritten),
+            );
+        }
+    }
     invalidate_writes(inst, state, frame_size);
     if let Some(start) = crate::call_frame::invalidation_start(inst) {
         invalidate_from(
