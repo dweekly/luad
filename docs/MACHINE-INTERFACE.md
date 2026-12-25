@@ -691,7 +691,9 @@ can arrive, `<item 2 of ipairs(t)>` is the second variable of a `for` loop, `<nu
 to #t>` is the variable of a numeric one, `f(…)` is a call that is already being described, and `<dynamic-key>` and similar are the reasons `origins` gives for an unknown
 value. The values in `<a | b>` are sorted by their text, and each is listed once. A table shows
 its numbered fields first, and those from 1 on without a key, as in `{"a", "b", k = 1}`; `<more>`
-means that it can have other fields. All numbers of Lua 5.1 are floats, so a whole one has no
+means that it can have other fields. Strings
+joined to each other are shown as one. `f(g())` passes every result of `g`, or only the first, as
+in `f((g()))`; `argument_window` tells which. All numbers of Lua 5.1 are floats, so a whole one has no
 `.0` there, while Lua 5.4 files show `1` and `1.0`. After 2,000 bytes the text is cut and ends
 in `…`. `argument_window` has the full tree.
 `constant_arguments` is true when every argument is a constant; `--computed` leaves those

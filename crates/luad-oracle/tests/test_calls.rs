@@ -88,7 +88,8 @@ fn arguments_are_described_in_lua_terms() {
         ("sink(x.y['a b'][2])", r#"sink(x.y["a b"][2])"#),
         ("sink(-x + #y * 2, not z)", "sink((-x + (#y * 2)), not z)"),
         ("sink('rm ' .. x .. ' -f')", r#"sink("rm " .. x .. " -f")"#),
-        ("sink(('ls %s'):format(x))", r#"sink("ls %s":format(x))"#),
+        ("sink(('ls %s'):format(x))", r#"sink(("ls %s"):format(x))"#),
+        ("sink('a' .. 'b' .. x .. 'c')", r#"sink("ab" .. x .. "c")"#),
         ("sink(x:y(1))", "sink(x:y(1))"),
         ("sink(f(1), g(h(2)))", "sink(f(1), g(h(2)))"),
         ("sink(1, f())", "sink(1, f())"),
@@ -117,6 +118,36 @@ fn arguments_are_described_in_lua_terms() {
         sinks("function f(a) return function(b) sink(a, b) end end"),
         ["sink(0/0:param[0], param[0])"]
     );
+}
+
+/// Two programs that do different things must not look the same.
+#[test]
+fn an_expression_keeps_the_parentheses_it_needs() {
+    for source in [
+        "sink((a .. b):gsub(c, d))",
+        "sink(a .. b:gsub(c, d))",
+        "sink((a .. b).c)",
+        "sink((a .. b)(c))",
+        "sink(((a .. b) + c))",
+        "sink(#(a .. b))",
+        "sink(#a .. b)",
+        "sink((#a).b)",
+        "sink(#a.b)",
+        "sink(-(a .. b))",
+        "sink(-(-a))",
+        "sink(not not a)",
+        "sink(((-a) ^ b))",
+        "sink(-(a ^ b))",
+        "sink((-a + b))",
+        "sink(({a})[1])",
+        "sink((nil).a)",
+    ] {
+        let older = compile_and_parse_lua51(source, true).expect("required official Lua 5.1");
+        let newer = compile_and_parse_lua54(source, true).expect("required official Lua 5.4");
+        for chunk in [older, newer] {
+            assert_eq!(expressions(&chunk).last().unwrap(), source);
+        }
+    }
 }
 
 /// A call may change any table it can reach, so only a table nobody else holds keeps its
@@ -439,7 +470,7 @@ fn an_argument_is_hidden_only_when_the_method_lookup_supplied_it() {
                 let method = abc(Op::SelfOp, 0, 0, 256 + k("a b") as u16);
                 vec![object, method, call, ret]
             },
-            r#"nil["a b"](nil)"#,
+            r#"(nil)["a b"](nil)"#,
         ),
         (
             &|k| {
@@ -453,7 +484,7 @@ fn an_argument_is_hidden_only_when_the_method_lookup_supplied_it() {
                 ];
                 [&[object, method][..], &copied].concat()
             },
-            r#"nil.execute("id")"#,
+            r#"(nil).execute("id")"#,
         ),
     ];
     for (code, expected) in cases {

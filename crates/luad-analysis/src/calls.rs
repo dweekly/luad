@@ -343,6 +343,24 @@ fn has_choice(expression: &OriginExpression) -> bool {
     }
 }
 
+fn string(expression: &OriginExpression) -> Option<&LuaString> {
+    match &expression.kind {
+        OriginExpressionKind::Literal {
+            value: OriginLiteral::String { value },
+            ..
+        } => Some(value),
+        _ => None,
+    }
+}
+
+/// Whether this is written with `..`, which binds less tightly than the other operators.
+fn is_joined(expression: &OriginExpression) -> bool {
+    match &expression.kind {
+        OriginExpressionKind::Concat { parts } => parts.iter().any(|part| string(part).is_none()),
+        _ => false,
+    }
+}
+
 fn is_constant(expression: &OriginExpression) -> bool {
     match &expression.kind {
         OriginExpressionKind::Literal { .. } => true,
@@ -509,6 +527,49 @@ impl Describer<'_> {
         }
     }
 
+    fn grouped(&mut self, expression: &OriginExpression, depth: usize, in_parentheses: bool) {
+        if in_parentheses {
+            self.push("(");
+        }
+        self.value(expression, depth);
+        if in_parentheses {
+            self.push(")");
+        }
+    }
+
+    /// A value that is called or looked into. As in Lua, all but a name, a lookup or a call has
+    /// to be in parentheses: `(a .. b):find(c)` is not `a .. b:find(c)`.
+    fn prefix(&mut self, expression: &OriginExpression, depth: usize) {
+        use OriginExpressionKind as Kind;
+        let needs = matches!(
+            expression.kind,
+            Kind::Literal { .. }
+                | Kind::Table { .. }
+                | Kind::TableLiteral { .. }
+                | Kind::Concat { .. }
+                | Kind::Unary { .. }
+        );
+        self.grouped(expression, depth, needs);
+    }
+
+    /// Values joined with `..`. Strings next to each other are shown as the one they make.
+    fn joined(&mut self, parts: &[OriginExpression], depth: usize) {
+        let both = |left: &_, right: &_| string(left).is_some() && string(right).is_some();
+        let groups: Vec<_> = parts.chunk_by(both).collect();
+        self.list(&groups, " .. ", |d, group| match group {
+            [only] => d.value(only, depth),
+            strings => {
+                // `quoted` shows no more of it than this.
+                let bytes = strings
+                    .iter()
+                    .filter_map(string)
+                    .flat_map(|s| s.raw_bytes.iter());
+                let text: Vec<u8> = bytes.take(MAX_EXPRESSION + 4).copied().collect();
+                d.quoted(&LuaString::from_bytes(&text));
+            }
+        });
+    }
+
     fn value(&mut self, expression: &OriginExpression, depth: usize) {
         use OriginExpressionKind as Kind;
         if self.full {
@@ -531,7 +592,7 @@ impl Describer<'_> {
             Kind::Prototype { prototype } => self.push(&format!("function {prototype}")),
             Kind::Global { name } => self.push(&name.display),
             Kind::Field { base, key, .. } => {
-                self.value(base, depth);
+                self.prefix(base, depth);
                 self.key(key);
             }
             Kind::CallResult {
@@ -577,7 +638,7 @@ impl Describer<'_> {
                 self.list(over, ", ", |d, part| d.value(part, depth));
                 self.push(">");
             }
-            Kind::Concat { parts } => self.list(parts, " .. ", |d, part| d.value(part, depth)),
+            Kind::Concat { parts } => self.joined(parts, depth),
             Kind::Table { entries } => {
                 self.push("{");
                 self.list(entries, ", ", |d, entry| d.value(entry, depth));
@@ -628,7 +689,10 @@ impl Describer<'_> {
                     "BNOT" => "~",
                     other => other,
                 });
-                self.value(operand, depth);
+                let is_minus = |inner: &OriginExpression| matches!(&inner.kind, Kind::Unary { operator, .. } if operator == "UNM");
+                // `--` would start a comment.
+                let apart = operator == "UNM" && is_minus(operand);
+                self.grouped(operand, depth, apart || is_joined(operand));
             }
             Kind::Binary {
                 operator,
@@ -636,7 +700,9 @@ impl Describer<'_> {
                 right,
             } => {
                 self.push("(");
-                self.value(left, depth);
+                // Only `^` binds more tightly than what stands before a value.
+                let signed = operator == "POW" && matches!(left.kind, Kind::Unary { .. });
+                self.grouped(left, depth, signed || is_joined(left));
                 self.push(match operator.as_str() {
                     "ADD" => " + ",
                     "SUB" => " - ",
@@ -652,7 +718,7 @@ impl Describer<'_> {
                     "SHR" => " >> ",
                     other => other,
                 });
-                self.value(right, depth);
+                self.grouped(right, depth, is_joined(right));
                 self.push(")");
             }
             Kind::Alternatives { options } => self.choice(options, depth),
@@ -736,11 +802,11 @@ impl Describer<'_> {
                     .filter(|origin| !matches!(origin.kind, OriginExpressionKind::Unknown { .. }));
                 match (name, arguments.first(), known) {
                     (Some(name), Some(Some(object)), _) if is_method => {
-                        self.value(object, depth);
+                        self.prefix(object, depth);
                         self.push(&format!(":{name}"));
                         arguments.remove(0);
                     }
-                    (.., Some(origin)) => self.value(origin, depth),
+                    (.., Some(origin)) => self.prefix(origin, depth),
                     (Some(name), ..) => self.push(&format!("<unknown>.{name}")),
                     (None, ..) => {
                         self.push("<unknown>[");
@@ -759,7 +825,7 @@ impl Describer<'_> {
                     OriginExpressionKind::Prototype { prototype } => {
                         self.push(&format!("<function {prototype}>"));
                     }
-                    _ => self.value(origin, depth),
+                    _ => self.prefix(origin, depth),
                 },
                 None => self.push(&format!("<{}>", kebab(reason))),
             },
