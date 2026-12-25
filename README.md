@@ -13,14 +13,21 @@
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License: MIT OR Apache-2.0"></a>
 </p>
 
-`luad` reads compiled Lua bytecode and tells you what's in it: the exact format it was
-built for, its instructions, constants and closure bindings, and where each of those
-sits in the original bytes. It's a Rust command-line tool and library, written without
-`unsafe` code, and it handles the nonstandard Lua chunks that turn up in router and other
-embedded firmware.
+`luad` answers two questions about a compiled Lua file: which functions does it
+call, and which calls did your decompiler leave out? It reads the bytecode itself, in the
+standard format and in the changed formats that many routers use.
 
-It doesn't decompile. If you want source code back from a router's Lua and your decompiler
-refuses the file, `luad convert` can usually write a standard copy for it to read.
+- **Find calls.** `luad callees` lists the calls in a file and, where it can tell, the function
+  called. `luad origins` shows what it can tell about the arguments. See
+  [Find the commands a file runs](#find-the-commands-a-file-runs).
+- **Check decompiled source.** Compile the source again and compare its calls with the
+  original's. See [Check what a decompiler left out](#check-what-a-decompiler-left-out).
+- **Open files your decompiler refuses.** `luad convert` writes a standard copy. See
+  [Decompile a router's Lua](#decompile-a-routers-lua).
+
+For your own scripts, `luad` gives each file's instructions, constants and calls as JSON, with
+where each one sits in the original bytes. It's a Rust command-line tool and library, written
+without `unsafe` code. It doesn't decompile, so you still need a decompiler for source code.
 
 ## Status: 0.6.0, experimental
 
@@ -123,6 +130,41 @@ luad convert chunk.luac -o copy.luac        # a copy that decompilers can read
 luad convert rootfs/ -o copies/             # the same for a whole folder
 luad diagnostics L51-REG-SPAN-001           # look up a diagnostic code
 ```
+
+### Find the commands a file runs
+
+This is LuCI's [`nft-qos.lua`](tests/corpus/luci-23.05/applications/luci-app-nft-qos/luasrc/controller/nft-qos.lua),
+built with OpenWrt's compiler and without debug information:
+
+```console
+$ luad callees nft-qos.luac | grep popen
+proto:0/1:pc:13 CALL     R(2) GlobalLabel:io.popen [proto:0/1:pc:7, proto:0/1:pc:8]
+proto:0/1:pc:22 CALL     R(2) GlobalLabel:io.popen [proto:0/1:pc:16, proto:0/1:pc:17]
+$ luad origins nft-qos.luac | grep -A 1 'proto:0/1:pc:13 '
+proto:0/1:pc:13 CALL     R(2)
+  arg[0] R(3) <- CONCAT("nft list chain inet nft-qos-monitor ", proto:0/1:parameter[1], " 2>/dev/null")
+```
+
+`proto:0/1:pc:13` is instruction 13 of the main code's second function, and `parameter[1]` is
+that function's second parameter. `luad callers nft-qos.luac --proto 0/1` shows who calls it. When `luad` can't tell
+which function is called, or where a value comes from, it gives the reason. These commands work
+on Lua 5.1 only.
+
+### Check what a decompiler left out
+
+Decompilers can drop code without saying so. To check one, compile its source and list the
+calls of the original that `luad` can't match in it:
+
+```bash
+calls() { luad callees "$1" | sed -E 's/^[^)]* R\([0-9]+\) //; s/ \[[^[]*$//' | sort; }
+luac5.1 -s -o rebuilt.luac decompiled.lua &&
+  diff <(calls original.luac) <(calls rebuilt.luac) | grep '^<'
+```
+
+[This recipe](docs/examples/RECIPES.md#14-check-a-decompilers-source-against-the-original) has
+an example and says what the check misses, so no output isn't proof. If `luad` reports an error,
+ignore the result. A script over `luac -l` can do the same for files
+that ordinary `luac` reads.
 
 ### Decompile a router's Lua
 
@@ -349,7 +391,7 @@ delete the document in the same change and update this index.
 | Document | Purpose | Fresh as of | Revalidate or delete when |
 |---|---|---:|---|
 | [`README.md`](README.md) | What luad is, installation, current limitations, first workflows, and the documentation index. | 2026-12-24 | Public scope, known analysis defects, support status, setup, workflows, or the documentation set changes. |
-| [`luad-inspect skill`](.agents/skills/luad-inspect/SKILL.md) | Find literal bytes through structural export and trace uses and observed callers on eligible profiles. | 2026-12-24 | Literal selectors, export completeness, caller coverage or package availability change. |
+| [`luad-inspect skill`](.agents/skills/luad-inspect/SKILL.md) | Instructions for coding agents: find calls, check decompiled source, convert files and trace strings. | 2026-12-24 | Commands, their output, supported Lua versions or recipe 14 change. |
 | [`AGENTS.md`](AGENTS.md) | Binding instructions, bounded implementation scope, completeness discipline, and safety constraints. | 2026-10-22 | Development workflow, proof policy, current priority, or repository invariants change. |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Crate responsibilities, representations, completeness and context boundaries, and evidence layers. | 2026-10-22 | Crates, ownership, effect completeness, identity/context boundaries, or evidence layers change. |
 | [`CHANGELOG.md`](CHANGELOG.md) | Backward-facing record of released and unreleased user-visible changes. | 2026-12-24 | Every user-visible change or release; never use it as a forward plan. |
