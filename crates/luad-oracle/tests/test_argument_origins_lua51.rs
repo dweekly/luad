@@ -2897,3 +2897,61 @@ fn a_table_filled_after_it_went_into_another_is_not_described_inside_it() {
         assert!(luad_analysis::has_unknown(holder), "{source}: {holder:?}");
     }
 }
+
+#[test]
+fn filling_small_tables_beside_large_ones_costs_little_or_reaches_a_limit() {
+    let names = |prefix: &str, count: usize| {
+        let names: Vec<_> = (0..count).map(|i| format!("{prefix}{i}")).collect();
+        names.join(",")
+    };
+    // 120 variables hold a table of 511 parts, and a loop of 61 passes fills small ones.
+    let source = |body: &str| {
+        format!(
+            "local a = {{1, 2}} {} local {} = {} local {} local small, copy
+            while w do {} = {}, 1 {} end sink(h)",
+            "local b = {a, a} local c = {b, b} local d = {c, c} local e = {d, d}
+            local f = {e, e} local g = {f, f} local h = {g, g}",
+            names("r", 120),
+            vec!["h"; 120].join(","),
+            names("v", 60),
+            names("v", 60),
+            names("v", 60).trim_start_matches("v0,"),
+            body.repeat(300)
+        )
+    };
+    // Nothing else can hold these, so the large ones need no look.
+    assert_eq!(kinds_at_sinks(&source("small = {1} ")), ["table"]);
+    assert_eq!(
+        kinds_at_sinks(&source("do local new = {1} new.x = 1 end ")),
+        ["table"]
+    );
+    // This one has a copy, which could be in any of them.
+    let copied = source("small = {1} copy = small small.x = 1 ");
+    let chunk = luad_oracle::compile_and_parse_lua51(&copied, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    assert!(matches!(
+        fixed_origins(&analysis)[0].kind,
+        OriginExpressionKind::Unknown {
+            reason: OriginUnknownReason::AnalysisLimit
+        }
+    ));
+}
+
+#[test]
+fn a_list_that_reached_a_limit_keeps_the_reason() {
+    let list = |count| vec!["{1,2,3,4,5,6,7,8,9,10,11}"; count].join(",");
+    for count in [50, 51, 120] {
+        let source = format!("sink({{{}}})", list(count));
+        let chunk = luad_oracle::compile_and_parse_lua51(&source, false).expect("compile");
+        let analysis = analyze_chunk_origins(&chunk);
+        assert!(
+            matches!(
+                fixed_origins(&analysis)[0].kind,
+                OriginExpressionKind::Unknown {
+                    reason: OriginUnknownReason::ExpressionNodeLimit
+                }
+            ),
+            "{count}"
+        );
+    }
+}
