@@ -18,9 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::callees::{exceeds_state_slots, ValueWork};
 use crate::closure_writes::{Captures, ClosureWrites};
 use crate::key_loads::KeyLoads;
-use crate::later_writes::{later_writers, LaterWrites, Writers};
+use crate::later_writes::{later_writers, IndexSet, LaterWrites, Writers};
 use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
-use crate::private_tables::PrivateTables;
 use crate::value_view::{
     self, captured_variables, immediate_constant, is_closure_binding, Captured,
 };
@@ -31,6 +30,8 @@ const MAX_EXPRESSION_DEPTH: usize = 24;
 const MAX_EXPRESSION_NODES: usize = 512;
 const MAX_REGISTER_WINDOW: usize = 256;
 const MAX_TRANSFER_STEPS: usize = 1_000_000;
+/// Looking at a node costs much less than building one.
+const NODES_LOOKED_AT_PER_WORK: usize = 16;
 const MAX_ALTERNATIVES: usize = 8;
 /// How many entries of a list each `SETLIST` but the last stores, `LFIELDS_PER_FLUSH` in Lua.
 const LIST_BATCH: usize = 50;
@@ -455,15 +456,17 @@ enum FlowValue {
     Origin(Arc<HeldOrigin>),
 }
 
-/// The expression in a register, and whether a table is anywhere in it.
-///
-/// Every call and many table writes ask that of every register.
+/// The expression in a register, with what table writes ask of every register.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HeldOrigin {
     expression: OriginExpression,
+    /// Whether a table is anywhere in it.
     has_table: bool,
     /// Whether the entries of this list hold a table. False for any other value.
     has_nested_table: bool,
+    /// Whether it is a table that no instruction has read from this register since it was made,
+    /// except to fill it. Then no other register holds the table or anything made from it.
+    is_only_copy: bool,
 }
 
 impl std::ops::Deref for HeldOrigin {
@@ -476,6 +479,10 @@ impl std::ops::Deref for HeldOrigin {
 
 impl FlowValue {
     fn origin(expression: OriginExpression) -> Self {
+        Self::table(expression, false)
+    }
+
+    fn table(expression: OriginExpression, is_only_copy: bool) -> Self {
         let has_table = contains_table(&expression);
         let has_nested_table = match &expression.kind {
             OriginExpressionKind::Table { entries } => entries.iter().any(contains_table),
@@ -485,7 +492,12 @@ impl FlowValue {
             expression,
             has_table,
             has_nested_table,
+            is_only_copy,
         }))
+    }
+
+    fn is_only_copy(&self) -> bool {
+        matches!(self, Self::Origin(held) if held.is_only_copy)
     }
 }
 
@@ -585,12 +597,12 @@ fn analyze_proto_tree(
         summary.assigns_slot(child, slot)
     });
     let key_loads = KeyLoads::new(&instructions, &cfg);
-    let private_tables = PrivateTables::new(&instructions, &cfg);
+    let captured = captured_registers(&instructions);
     let captures = Captures {
         upvalues: captures,
         closure_writes: &closure_writes,
         key_loads: &key_loads,
-        private_tables: &private_tables,
+        captured,
         limited: summary.exhausted,
         // Not if the file assigns something else to it.
         globals_are_an_upvalue: value_view::globals_are_an_upvalue(dialect)
@@ -770,7 +782,8 @@ fn run_dataflow(
                 // `FORLOOP` sets the loop's variable only when it goes round again.
                 let variable = loop_variable_register(instruction)
                     .map(|register| (register, get_register(&state, register)));
-                transfer(instruction, &mut state, captures, frame_size);
+                let looked_at = transfer(instruction, &mut state, captures, frame_size);
+                work.charge(looked_at / NODES_LOOKED_AT_PER_WORK);
                 if let Some((register, value)) = variable {
                     let mut ended = state.clone();
                     set_register(&mut ended, register, value);
@@ -832,8 +845,10 @@ fn run_dataflow(
                     _ => Vec::new(),
                 };
                 changes.value -= 1;
-                *slot =
-                    FlowValue::origin(unknown(OriginUnknownReason::ControlFlowConflict, evidence));
+                *slot = FlowValue::table(
+                    unknown(OriginUnknownReason::ControlFlowConflict, evidence),
+                    slot.is_only_copy(),
+                );
             }
             if !circulating.is_empty() {
                 pool_evidence(
@@ -1090,10 +1105,13 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
         }
         (FlowValue::Origin(left), FlowValue::Origin(right)) => {
             if let Some(merged) = merge_equal(left, right) {
-                if merged == left.expression {
-                    return FlowValue::Origin(Arc::clone(left));
+                if merged != left.expression {
+                    return FlowValue::origin(merged);
                 }
-                return FlowValue::origin(merged);
+                if left.is_only_copy && !right.is_only_copy {
+                    return FlowValue::origin(merged);
+                }
+                return FlowValue::Origin(Arc::clone(left));
             }
             if let Some(cutoff) = first_cutoff(left).or_else(|| first_cutoff(right)) {
                 return FlowValue::origin(unknown(
@@ -1162,14 +1180,16 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
     }
 }
 
+/// Update the registers for one instruction, and return how many expression nodes it looked at
+/// in registers that it neither reads nor writes.
 fn transfer(
     instruction: &SemanticInstruction,
     state: &mut RegisterState,
     captures: Captures<OriginExpression>,
     frame_size: usize,
-) {
+) -> usize {
     if is_closure_binding(instruction) {
-        return;
+        return 0;
     }
     if !value_view::is_known(&instruction.mnemonic) {
         invalidate_all(
@@ -1177,9 +1197,11 @@ fn transfer(
             OriginUnknownReason::UnsupportedInstruction,
             [instruction.id.clone()],
         );
-        return;
+        return 0;
     }
 
+    note_copies(instruction, state);
+    let mut looked_at = 0;
     let before = state.clone();
     invalidate_writes(instruction, state, frame_size);
     if let Some(start) = crate::call_frame::runs_functions_from(instruction) {
@@ -1356,10 +1378,13 @@ fn transfer(
                 set_register(
                     state,
                     destination,
-                    FlowValue::origin(expression(
-                        OriginExpressionKind::Table { entries: vec![] },
-                        [instruction.id.clone()],
-                    )),
+                    FlowValue::table(
+                        expression(
+                            OriginExpressionKind::Table { entries: vec![] },
+                            [instruction.id.clone()],
+                        ),
+                        true,
+                    ),
                 );
             }
         }
@@ -1383,31 +1408,16 @@ fn transfer(
                 set_register(state, destination, FlowValue::origin(result));
             }
         }
-        "SETLIST" => transfer_setlist(instruction, &before, state, captures),
+        "SETLIST" => looked_at = transfer_setlist(instruction, &before, state, captures),
         "SETTABLE" => {
             let base = register_operand(instruction, 0);
-            if captures.private_tables.is_own_write(instruction.pc) {
-                if let Some(slot) = base.and_then(|base| state.get_mut(usize::from(base))) {
-                    *slot = FlowValue::origin(unknown(
-                        OriginUnknownReason::UnsupportedValue,
-                        [instruction.id.clone()],
-                    ));
-                }
-            } else {
-                invalidate_table_aliases(
-                    state,
-                    &before,
-                    base,
-                    instruction,
-                    captures.private_tables,
-                );
-            }
+            looked_at = invalidate_table_aliases(state, &before, base, instruction, captures);
         }
         // The table may be a copy of any in a register, unless it is the table of globals.
         "SETTABUP" => {
             let table = captured_operand(instruction, 0, captures);
             if !table.is_some_and(|table| is_globals(&table, captures)) {
-                invalidate_table_values(state, instruction, captures.private_tables);
+                looked_at = invalidate_table_values(state, instruction, captures);
             }
         }
         "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "POW" | "IDIV" | "BAND" | "BOR" | "BXOR"
@@ -1416,7 +1426,7 @@ fn transfer(
         "CONCAT" => transfer_concat(instruction, &before, state),
         // A tail call to a C function goes on with the next instruction.
         "CALL" | "TAILCALL" => {
-            invalidate_table_values(state, instruction, captures.private_tables);
+            looked_at = invalidate_table_values(state, instruction, captures);
             transfer_call_results(instruction, state, frame_size);
         }
         "VARARG" => transfer_vararg(instruction, state, frame_size),
@@ -1424,10 +1434,40 @@ fn transfer(
         "FORLOOP" => transfer_forloop(instruction, &before, state),
         "TFORLOOP" | "TFORCALL" => {
             // The iterator is a call like any other, and can change tables.
-            invalidate_table_values(state, instruction, captures.private_tables);
+            looked_at = invalidate_table_values(state, instruction, captures);
             transfer_tforloop(instruction, &before, state);
         }
         _ => {}
+    }
+    looked_at
+}
+
+/// Note that a table is no longer only in its register once this instruction reads it, unless
+/// it only fills the table.
+fn note_copies(instruction: &SemanticInstruction, state: &mut RegisterState) {
+    let filled = match instruction.mnemonic.as_str() {
+        "SETTABLE" => register_operand(instruction, 0).filter(|table| {
+            // `t[t]` and `t.x = t` read it as well.
+            !instruction.operands.iter().skip(1).any(
+                |operand| matches!(operand, TypedOperand::Register { index } if index == table),
+            )
+        }),
+        "SETLIST" => register_operand(instruction, 0),
+        _ => None,
+    };
+    for target in &instruction.reads {
+        let (start, end) = match target {
+            EffectTarget::Register { index } => (*index, *index),
+            EffectTarget::RegisterRange { start, end } => (*start, *end),
+            EffectTarget::RegisterRangeToTop { start } => (*start, u8::MAX),
+            _ => continue,
+        };
+        let slots = state.iter_mut().zip(0..=u8::MAX).skip(usize::from(start));
+        for (slot, register) in slots.take_while(|(_, register)| *register <= end) {
+            if slot.is_only_copy() && Some(register) != filled {
+                *slot = FlowValue::origin(origin_from_flow(slot.clone()));
+            }
+        }
     }
 }
 
@@ -1843,57 +1883,52 @@ fn transfer_setlist(
     before: &RegisterState,
     state: &mut RegisterState,
     captures: Captures<OriginExpression>,
-) {
+) -> usize {
     let Some(base) = register_operand(instruction, 0) else {
-        return;
+        return 0;
     };
     let counts = count_operands(instruction);
     let Some((count, variable)) = counts.first().copied() else {
-        return;
+        return 0;
     };
     let count = if variable {
         determinable_prefix_length(before, base, before.len()).len()
     } else {
         count
     };
+    // Compiled code fills a list before anything else can hold it. Otherwise a copy could be
+    // anywhere, and would lack the new entries.
+    let is_only_copy = before
+        .get(usize::from(base))
+        .is_some_and(FlowValue::is_only_copy);
+    let looked_at = if is_only_copy {
+        0
+    } else {
+        invalidate_table_values(state, instruction, captures)
+    };
     if variable {
         close_open_window(state, base, instruction);
     }
     let table = origin_from_flow(get_register(before, base));
-    if !captures.private_tables.is_own_write(instruction.pc) {
-        if matches!(table.kind, OriginExpressionKind::Table { .. }) {
-            forget_copies_of_list(state, base, &table, instruction);
-        } else {
-            invalidate_table_aliases(
-                state,
-                before,
-                Some(base),
-                instruction,
-                captures.private_tables,
-            );
-        }
-    }
     let mut table_evidence = table.evidence.clone();
     let batch = counts.get(1).map_or(0, |(batch, _)| *batch);
-    let mut entries = match table.kind {
+    let mut entries = match &table.kind {
         // Each write says which positions it fills. Any but the next ones would replace
         // entries, leave a gap or, after an open list, start at an unknown place.
         OriginExpressionKind::Table { entries }
             if batch.checked_sub(1).map(|filled| filled * LIST_BATCH) == Some(entries.len())
                 && !entries.last().is_some_and(is_open_tail) =>
         {
-            entries
+            entries.clone()
         }
         _ => {
+            let reason = first_cutoff(&table).unwrap_or(OriginUnknownReason::UnsupportedValue);
             set_register(
                 state,
                 base,
-                FlowValue::origin(unknown(
-                    OriginUnknownReason::UnsupportedValue,
-                    [instruction.id.clone()],
-                )),
+                FlowValue::table(unknown(reason, [instruction.id.clone()]), is_only_copy),
             );
-            return;
+            return looked_at;
         }
     };
     for offset in 0..count {
@@ -1909,9 +1944,9 @@ fn transfer_setlist(
                     [instruction.id.clone()],
                 )),
             );
-            return;
+            return looked_at;
         };
-        entries.push(origin_from_flow(get_register(before, register)));
+        entries.push(origin_from_flow(get_register(state, register)));
     }
     if variable {
         // One last entry stands for however many values the open tail holds.
@@ -1934,11 +1969,12 @@ fn transfer_setlist(
     set_register(
         state,
         base,
-        FlowValue::origin(bounded_expression(
-            OriginExpressionKind::Table { entries },
-            table_evidence,
-        )),
+        FlowValue::table(
+            bounded_expression(OriginExpressionKind::Table { entries }, table_evidence),
+            is_only_copy,
+        ),
     );
+    looked_at
 }
 
 /// Mark the registers a `SETLIST` took an open result list from.
@@ -1966,17 +2002,31 @@ fn close_open_window(state: &mut RegisterState, base: u8, instruction: &Semantic
     }
 }
 
+/// Forget every table that writing to the one in `base` may change, and return how many
+/// expression nodes were looked at for that.
 fn invalidate_table_aliases(
     state: &mut RegisterState,
     before: &RegisterState,
     base: Option<u8>,
     instruction: &SemanticInstruction,
-    private_tables: &PrivateTables,
-) {
-    let Some(base) = base else {
-        return;
+    captures: Captures<OriginExpression>,
+) -> usize {
+    let Some(register) = base else {
+        return 0;
     };
-    let base = origin_from_flow(get_register(before, base));
+    let base = get_register(before, register);
+    let is_only_copy = base.is_only_copy();
+    let base = origin_from_flow(base);
+    if is_only_copy {
+        if contains_table(&base) {
+            let changed = unknown(
+                OriginUnknownReason::UnsupportedValue,
+                [instruction.id.clone()],
+            );
+            set_register(state, register, FlowValue::table(changed, true));
+        }
+        return 0;
+    }
     // The mutated register may itself hold a set of reaching definitions, in which case the
     // write goes through whichever one the branch selected. Every table option is therefore a
     // possible alias and each has to be matched; comparing against the set as a whole matches
@@ -1995,6 +2045,9 @@ fn invalidate_table_aliases(
                     | OriginUnknownReason::AmbiguousCapture
                     // A table given up here may still be described inside another one.
                     | OriginUnknownReason::UnsupportedValue
+                    // The register may still hold what it held before.
+                    | OriginUnknownReason::Overwritten
+                    | OriginUnknownReason::OpenResultWindow
             ) || reason.is_limit()
         }
         OriginExpressionKind::Field { .. }
@@ -2003,54 +2056,71 @@ fn invalidate_table_aliases(
         _ => false,
     };
     if aliases.iter().any(may_be_any_copy) {
-        invalidate_table_values(state, instruction, private_tables);
-        return;
+        return invalidate_table_values(state, instruction, captures);
     }
     aliases.retain(contains_table);
     if aliases.is_empty() {
-        return;
+        return 0;
     }
     let is_alias = |part: &OriginExpression| {
         contains_table(part) && aliases.iter().any(|alias| same_shape(part, alias))
     };
-    forget_tables_in_registers(state, &is_alias, instruction, private_tables);
+    let looked_at = forget_tables_in_registers(state, &is_alias, instruction, captures);
+    looked_at.saturating_mul(aliases.len())
 }
 
 /// Forget the tables of every register that `may_change` selects, but keep the entries of a
 /// list that only its own register refers to. Tables inside such a list can still change.
+/// Returns how many expression nodes were looked at.
 fn forget_tables_in_registers(
     state: &mut RegisterState,
     may_change: &dyn Fn(&OriginExpression) -> bool,
     instruction: &SemanticInstruction,
-    private_tables: &PrivateTables,
-) {
-    let unchanged = private_tables.unchanged_by(instruction.pc);
-    for (register, value) in state.iter_mut().enumerate() {
+    captures: Captures<OriginExpression>,
+) -> usize {
+    let looked_at = Cell::new(0);
+    let may_change = |part: &OriginExpression| {
+        looked_at.set(looked_at.get() + 1);
+        may_change(part)
+    };
+    for (register, value) in (0..=u8::MAX).zip(state.iter_mut()) {
         let FlowValue::Origin(origin) = value else {
             continue;
         };
-        let is_private = u8::try_from(register).is_ok_and(|index| unchanged.contains(index));
-        let is_private_list =
-            is_private && matches!(origin.kind, OriginExpressionKind::Table { .. });
-        // Checked before copying: a file can hold many long lists across many calls.
-        if !origin.has_table || (is_private_list && !origin.has_nested_table) {
+        // A closure keeps the register, not the value, so it may hold any table put there.
+        let is_private = origin.is_only_copy && !captures.captured.contains(register);
+        let private_entries = match &origin.kind {
+            OriginExpressionKind::Table { entries } if is_private => Some(entries),
+            _ => None,
+        };
+        // Checked before copying: a file can hold many long lists across many writes.
+        let changes = match (&origin.kind, private_entries) {
+            _ if !origin.has_table => false,
+            (_, Some(entries)) => {
+                origin.has_nested_table && entries.iter().any(|entry| any_part(entry, &may_change))
+            }
+            (OriginExpressionKind::Table { .. }, None) if !origin.has_nested_table => {
+                may_change(origin)
+            }
+            _ => any_part(origin, &may_change),
+        };
+        if !changes {
             continue;
         }
         let mut rewritten = origin.expression.clone();
-        let forgotten = match &mut rewritten.kind {
-            OriginExpressionKind::Table { entries } if is_private_list => {
-                let mut forgotten = false;
+        match &mut rewritten.kind {
+            OriginExpressionKind::Table { entries } if is_private => {
                 for entry in entries {
-                    forgotten |= forget_tables(entry, may_change, instruction);
+                    forget_tables(entry, &may_change, instruction);
                 }
-                forgotten
             }
-            _ => forget_tables(&mut rewritten, may_change, instruction),
-        };
-        if forgotten {
-            *value = FlowValue::origin(rewritten);
+            _ => {
+                forget_tables(&mut rewritten, &may_change, instruction);
+            }
         }
+        *value = FlowValue::table(rewritten, is_private);
     }
+    looked_at.get()
 }
 
 /// Replace every part of an expression that is a table this instruction may change, and say
@@ -2108,38 +2178,6 @@ fn forget_tables(
     forgotten
 }
 
-/// Forget every copy of the list that an instruction is about to fill.
-///
-/// Copies of this table no longer have all its entries. Another table may look the same, but the
-/// instruction that made it is not in the evidence of this one.
-fn forget_copies_of_list(
-    state: &mut RegisterState,
-    base: u8,
-    list: &OriginExpression,
-    instruction: &SemanticInstruction,
-) {
-    let is_copy = |part: &OriginExpression| {
-        same_shape(part, list)
-            && part
-                .evidence
-                .iter()
-                .any(|id| list.evidence.binary_search(id).is_ok())
-    };
-    for (index, slot) in state.iter_mut().enumerate() {
-        let FlowValue::Origin(candidate) = &*slot else {
-            continue;
-        };
-        let changes = candidate.has_table && any_part(&candidate.expression, &is_copy);
-        if index == usize::from(base) || !changes {
-            continue;
-        }
-        let mut rewritten = candidate.expression.clone();
-        if forget_tables(&mut rewritten, &is_copy, instruction) {
-            *slot = FlowValue::origin(rewritten);
-        }
-    }
-}
-
 /// Whether an expression or any part of it is what `matches` looks for.
 fn any_part(expression: &OriginExpression, matches: &dyn Fn(&OriginExpression) -> bool) -> bool {
     let within = |part: &OriginExpression| any_part(part, matches);
@@ -2182,12 +2220,25 @@ fn is_table(expression: &OriginExpression) -> bool {
     )
 }
 
+/// The registers that any closure of the function keeps.
+fn captured_registers(instructions: &[SemanticInstruction]) -> IndexSet {
+    let mut all = IndexSet::default();
+    for closure in instructions.iter().filter(|i| i.mnemonic == "CLOSURE") {
+        for captured in captured_variables(instructions, closure.pc) {
+            if let EffectTarget::Register { index } = captured.variable {
+                all.insert(*index);
+            }
+        }
+    }
+    all
+}
+
 fn invalidate_table_values(
     state: &mut RegisterState,
     instruction: &SemanticInstruction,
-    private_tables: &PrivateTables,
-) {
-    forget_tables_in_registers(state, &is_table, instruction, private_tables);
+    captures: Captures<OriginExpression>,
+) -> usize {
+    forget_tables_in_registers(state, &is_table, instruction, captures)
 }
 
 fn transfer_call_results(

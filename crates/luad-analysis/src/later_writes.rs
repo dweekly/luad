@@ -46,12 +46,6 @@ impl IndexSet {
         Self([self.0[0] & kept.0[0], self.0[1] & kept.0[1]])
     }
 
-    /// This set without the indices from `start` through `end`.
-    pub(crate) fn without(self, start: u8, end: u8) -> Self {
-        let removed = Self::range(start, end);
-        Self([self.0[0] & !removed.0[0], self.0[1] & !removed.0[1]])
-    }
-
     /// The indices in the set, lowest first.
     pub(crate) fn iter(self) -> impl Iterator<Item = u8> {
         let Self([mut low, mut high]) = self;

@@ -12,9 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::closure_writes::{Captures, ClosureWrites};
 use crate::key_loads::KeyLoads;
-use crate::later_writes::{later_writers, LaterWrites, Writers};
+use crate::later_writes::{later_writers, IndexSet, LaterWrites, Writers};
 use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
-use crate::private_tables::PrivateTables;
 use crate::value_view::{
     self, captured_variables, globals_are_an_upvalue, immediate_constant, is_closure_binding,
     Captured,
@@ -397,7 +396,7 @@ pub fn analyze_callees(
         upvalues: captures,
         closure_writes: &closure_writes,
         key_loads: &key_loads,
-        private_tables: &PrivateTables::default(),
+        captured: IndexSet::default(),
         limited: false,
         globals_are_an_upvalue: false,
     };
@@ -1624,7 +1623,7 @@ pub(crate) fn analyze_root_global_stores(
         upvalues: &main_captures(chunk, &summary),
         closure_writes: &closure_writes,
         key_loads: &key_loads,
-        private_tables: &PrivateTables::default(),
+        captured: IndexSet::default(),
         limited: summary.exhausted,
         globals_are_an_upvalue: globals_are_an_upvalue(&chunk.dialect),
     };
@@ -1920,7 +1919,7 @@ fn analyze_proto_tree(
         upvalues: captures,
         closure_writes: &closure_writes,
         key_loads: &key_loads,
-        private_tables: &PrivateTables::default(),
+        captured: IndexSet::default(),
         limited: summary.exhausted,
         globals_are_an_upvalue: globals_are_an_upvalue(dialect),
     };

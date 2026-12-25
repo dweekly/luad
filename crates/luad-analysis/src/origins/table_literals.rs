@@ -412,6 +412,8 @@ impl TableScan {
                 .aliases
                 .iter()
                 .any(|register| captured.contains(register));
+            // A copy in the registers the callee gets may still be there afterwards.
+            self.reachable_elsewhere |= self.aliases.iter().any(|register| register >= start);
             if self.reachable_elsewhere {
                 self.last_escape_pc = Some(pc);
             }
