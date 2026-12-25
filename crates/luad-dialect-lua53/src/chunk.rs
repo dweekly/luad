@@ -192,8 +192,63 @@ fn load_string_53(
                 .with_source(size_loc)
         })?;
         let bytes = reader.read_exact(len)?;
-        Ok(Some(LuaString::from_bytes(bytes)))
+        Ok(Some(reader.lua_string(bytes)?))
     }
+}
+
+/// Read `sizek` constants. Apart from the functions, so that nested ones need less stack.
+fn load_constants(
+    reader: &mut SafeReader,
+    path: &ProtoPath,
+    sizek: usize,
+    widths: Widths,
+) -> Result<Vec<Constant>, Diagnostic> {
+    let sizeof_sizet = widths.size_t;
+    let mut constants = Vec::with_capacity(reader.safe_capacity(sizek, 2));
+    for idx in 0..sizek {
+        let const_pos = reader.position();
+        let const_cursor = reader.cursor_offset();
+        let tag = reader.read_u8()?;
+
+        let val = match tag {
+            0 => ConstantValue::Nil,
+            1 => {
+                let b = reader.read_u8()?;
+                ConstantValue::Boolean(b != 0)
+            }
+            3 => reader.read_float_constant(widths.number)?,
+            19 => reader.read_integer_constant(widths.integer)?,
+            4 => ConstantValue::ShortString(load_constant_string_53(
+                reader,
+                sizeof_sizet,
+                path,
+                idx,
+            )?),
+            20 => {
+                ConstantValue::LongString(load_constant_string_53(reader, sizeof_sizet, path, idx)?)
+            }
+            other => {
+                let diag = Diagnostic::error(
+                    "L53-CONST-001",
+                    DiagnosticCategory::Parse,
+                    StableId::constant(path.clone(), idx),
+                    format!("Invalid constant tag {other}"),
+                )
+                .with_source(SourceLocation::new(const_pos, &[other]));
+                reader.record_diagnostic(diag.clone())?;
+                return Err(diag);
+            }
+        };
+
+        let source = reader.source_of::<Constant>(const_cursor)?;
+        constants.push(Constant {
+            id: StableId::constant(path.clone(), idx),
+            index: idx,
+            value: val,
+            source,
+        });
+    }
+    Ok(constants)
 }
 
 fn load_proto_53(
@@ -238,13 +293,13 @@ fn load_proto_53(
     for pc in 0..sizecode {
         let inst_cursor = reader.cursor_offset();
         let word = reader.read_u32()?;
-        let source = reader.source_since(inst_cursor)?;
+        let source = reader.source_of::<InstructionWord>(inst_cursor)?;
         instructions.push(InstructionWord {
             id: StableId::instruction(path.clone(), pc),
             pc,
             raw_word: word,
             standard_opcode: None,
-            raw_hex: hex::encode(word.to_le_bytes()),
+            raw_hex: reader.hex(&word.to_le_bytes())?,
             source,
         });
     }
@@ -266,50 +321,7 @@ fn load_proto_53(
         reader.record_diagnostic(diag.clone())?;
         return Err(diag);
     }
-    let mut constants = Vec::with_capacity(reader.safe_capacity(sizek, 2));
-    for idx in 0..sizek {
-        let const_pos = reader.position();
-        let const_cursor = reader.cursor_offset();
-        let tag = reader.read_u8()?;
-
-        let val = match tag {
-            0 => ConstantValue::Nil,
-            1 => {
-                let b = reader.read_u8()?;
-                ConstantValue::Boolean(b != 0)
-            }
-            3 => reader.read_float_constant(widths.number)?,
-            19 => reader.read_integer_constant(widths.integer)?,
-            4 => ConstantValue::ShortString(load_constant_string_53(
-                reader,
-                sizeof_sizet,
-                path,
-                idx,
-            )?),
-            20 => {
-                ConstantValue::LongString(load_constant_string_53(reader, sizeof_sizet, path, idx)?)
-            }
-            other => {
-                let diag = Diagnostic::error(
-                    "L53-CONST-001",
-                    DiagnosticCategory::Parse,
-                    StableId::constant(path.clone(), idx),
-                    format!("Invalid constant tag {other}"),
-                )
-                .with_source(SourceLocation::new(const_pos, &[other]));
-                reader.record_diagnostic(diag.clone())?;
-                return Err(diag);
-            }
-        };
-
-        let source = reader.source_since(const_cursor)?;
-        constants.push(Constant {
-            id: StableId::constant(path.clone(), idx),
-            index: idx,
-            value: val,
-            source,
-        });
-    }
+    let constants = load_constants(reader, path, sizek, widths)?;
 
     // 5. Upvalues
     let sizeupvalues_pos = reader.position();
@@ -333,7 +345,7 @@ fn load_proto_53(
         let u_cursor = reader.cursor_offset();
         let instack = reader.read_u8()?;
         let u_idx = reader.read_u8()?;
-        let source = reader.source_since(u_cursor)?;
+        let source = reader.source_of::<UpvalueDesc>(u_cursor)?;
 
         upvalues.push(UpvalueDesc {
             id: StableId::upvalue(path.clone(), idx),
@@ -379,8 +391,9 @@ fn load_proto_53(
     for pc in 0..sizelineinfo {
         let line_cursor = reader.cursor_offset();
         let line = reader.read_i32()? as usize;
+        reader.charge_memory(size_of::<u32>())?;
         line_info.extend_from_slice(&(line as u32).to_le_bytes());
-        let source = reader.source_since(line_cursor)?;
+        let source = reader.source_of::<AbsLineInfo>(line_cursor)?;
         abs_line_info.push(AbsLineInfo { pc, line, source });
     }
 
@@ -389,11 +402,13 @@ fn load_proto_53(
     let mut loc_vars = Vec::with_capacity(reader.safe_capacity(sizelocvars, 8));
     for idx in 0..sizelocvars {
         let loc_cursor = reader.cursor_offset();
-        let varname =
-            load_string_53(reader, sizeof_sizet)?.unwrap_or_else(|| LuaString::from_bytes(b"?"));
+        let varname = match load_string_53(reader, sizeof_sizet)? {
+            Some(name) => name,
+            None => reader.lua_string(b"?")?,
+        };
         let startpc = reader.read_i32()? as usize;
         let endpc = reader.read_i32()? as usize;
-        let source = reader.source_since(loc_cursor)?;
+        let source = reader.source_of::<LocalVar>(loc_cursor)?;
 
         loc_vars.push(LocalVar {
             id: StableId::local(path.clone(), idx),
@@ -414,10 +429,11 @@ fn load_proto_53(
         if let Some(upval) = upvalues.get_mut(idx) {
             upval.name = name.clone();
         }
+        reader.charge_memory(size_of::<Option<LuaString>>())?;
         upvalue_names.push(name);
     }
 
-    let source = reader.source_since(start_cursor)?;
+    let source = reader.source_of::<Prototype>(start_cursor)?;
 
     Ok(Prototype {
         id: StableId::proto(path.clone()),

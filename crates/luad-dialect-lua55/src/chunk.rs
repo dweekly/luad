@@ -159,73 +159,20 @@ fn load_string_55(
         let len = payload_len - 1;
         let bytes_with_null = reader.read_exact(payload_len)?;
         let content_bytes = &bytes_with_null[..len];
-        let lua_str = LuaString::from_bytes(content_bytes);
+        let lua_str = reader.lua_string(content_bytes)?;
+        reader.charge_memory(size_of::<LuaString>())?;
         table.push(lua_str.clone());
         Ok(Some(lua_str))
     }
 }
 
-fn load_proto_55(
+/// Read `k_len` constants. Apart from the functions, so that nested ones need less stack.
+fn load_constants(
     reader: &mut SafeReader,
-    table: &mut StringReuseTable,
     path: &ProtoPath,
-) -> Result<Prototype, Diagnostic> {
-    let start_cursor = reader.cursor_offset();
-
-    // 1. Function definition lines
-    let (linedefined, _) = reader.read_varint_lua55()?;
-    let (lastlinedefined, _) = reader.read_varint_lua55()?;
-    let numparams = reader.read_u8()?;
-    let is_vararg = reader.read_u8()?;
-    let maxstacksize = reader.read_u8()?;
-
-    // 2. Instructions
-    let (sizecode, sizecode_loc) = reader.read_varint_lua55()?;
-    let code_len = sizecode as usize;
-    if code_len > reader.limits().max_instructions_per_proto {
-        let diag = Diagnostic::error(
-            "L55-CODE-001",
-            DiagnosticCategory::Parse,
-            StableId::proto(path.clone()),
-            format!("Instruction count {code_len} exceeds safety limit"),
-        )
-        .with_source(sizecode_loc);
-        reader.record_diagnostic(diag.clone())?;
-        return Err(diag);
-    }
-    reader.charge_instructions(code_len, path, sizecode_loc.clone())?;
-    reader.align_to(4)?;
-
-    let mut instructions = Vec::with_capacity(reader.safe_capacity(code_len, 4));
-    for pc in 0..code_len {
-        let inst_cursor = reader.cursor_offset();
-        let raw_word = reader.read_u32()?;
-        let raw_hex = hex::encode(raw_word.to_le_bytes());
-        let source = reader.source_since(inst_cursor)?;
-        instructions.push(InstructionWord {
-            id: StableId::instruction(path.clone(), pc),
-            pc,
-            raw_word,
-            standard_opcode: None,
-            raw_hex,
-            source,
-        });
-    }
-
-    // 3. Constants
-    let (sizek, sizek_loc) = reader.read_varint_lua55()?;
-    let k_len = sizek as usize;
-    if k_len > reader.limits().max_constants_per_proto {
-        let diag = Diagnostic::error(
-            "L55-CONST-001",
-            DiagnosticCategory::Parse,
-            StableId::proto(path.clone()),
-            format!("Constant count {k_len} exceeds safety limit"),
-        )
-        .with_source(sizek_loc);
-        reader.record_diagnostic(diag.clone())?;
-        return Err(diag);
-    }
+    k_len: usize,
+    table: &mut StringReuseTable,
+) -> Result<Vec<Constant>, Diagnostic> {
     let mut constants = Vec::with_capacity(reader.safe_capacity(k_len, 1));
     for idx in 0..k_len {
         let const_pos = reader.position();
@@ -240,7 +187,7 @@ fn load_proto_55(
                 let f_val = reader.read_f64()?;
                 ConstantValue::Float {
                     val: f_val,
-                    raw_hex: hex::encode(f_val.to_le_bytes()),
+                    raw_hex: reader.hex(&f_val.to_le_bytes())?,
                     is_nan: f_val.is_nan(),
                     is_inf: f_val.is_infinite(),
                 }
@@ -254,7 +201,7 @@ fn load_proto_55(
                 };
                 ConstantValue::Integer {
                     val: ival,
-                    raw_hex: hex::encode(ival.to_le_bytes()),
+                    raw_hex: reader.hex(&ival.to_le_bytes())?,
                 }
             }
             4 | 20 => {
@@ -293,7 +240,7 @@ fn load_proto_55(
             }
         };
 
-        let source = reader.source_since(const_cursor)?;
+        let source = reader.source_of::<Constant>(const_cursor)?;
         constants.push(Constant {
             id: StableId::constant(path.clone(), idx),
             index: idx,
@@ -301,6 +248,71 @@ fn load_proto_55(
             source,
         });
     }
+    Ok(constants)
+}
+
+fn load_proto_55(
+    reader: &mut SafeReader,
+    table: &mut StringReuseTable,
+    path: &ProtoPath,
+) -> Result<Prototype, Diagnostic> {
+    let start_cursor = reader.cursor_offset();
+
+    // 1. Function definition lines
+    let (linedefined, _) = reader.read_varint_lua55()?;
+    let (lastlinedefined, _) = reader.read_varint_lua55()?;
+    let numparams = reader.read_u8()?;
+    let is_vararg = reader.read_u8()?;
+    let maxstacksize = reader.read_u8()?;
+
+    // 2. Instructions
+    let (sizecode, sizecode_loc) = reader.read_varint_lua55()?;
+    let code_len = sizecode as usize;
+    if code_len > reader.limits().max_instructions_per_proto {
+        let diag = Diagnostic::error(
+            "L55-CODE-001",
+            DiagnosticCategory::Parse,
+            StableId::proto(path.clone()),
+            format!("Instruction count {code_len} exceeds safety limit"),
+        )
+        .with_source(sizecode_loc);
+        reader.record_diagnostic(diag.clone())?;
+        return Err(diag);
+    }
+    reader.charge_instructions(code_len, path, sizecode_loc.clone())?;
+    reader.align_to(4)?;
+
+    let mut instructions = Vec::with_capacity(reader.safe_capacity(code_len, 4));
+    for pc in 0..code_len {
+        let inst_cursor = reader.cursor_offset();
+        let raw_word = reader.read_u32()?;
+        let raw_hex = reader.hex(&raw_word.to_le_bytes())?;
+        let source = reader.source_of::<InstructionWord>(inst_cursor)?;
+        instructions.push(InstructionWord {
+            id: StableId::instruction(path.clone(), pc),
+            pc,
+            raw_word,
+            standard_opcode: None,
+            raw_hex,
+            source,
+        });
+    }
+
+    // 3. Constants
+    let (sizek, sizek_loc) = reader.read_varint_lua55()?;
+    let k_len = sizek as usize;
+    if k_len > reader.limits().max_constants_per_proto {
+        let diag = Diagnostic::error(
+            "L55-CONST-001",
+            DiagnosticCategory::Parse,
+            StableId::proto(path.clone()),
+            format!("Constant count {k_len} exceeds safety limit"),
+        )
+        .with_source(sizek_loc);
+        reader.record_diagnostic(diag.clone())?;
+        return Err(diag);
+    }
+    let constants = load_constants(reader, path, k_len, table)?;
 
     // 4. Upvalues
     let (sizeupvalues, sizeupvalues_loc) = reader.read_varint_lua55()?;
@@ -322,7 +334,7 @@ fn load_proto_55(
         let instack = reader.read_u8()?;
         let u_idx = reader.read_u8()?;
         let kind = reader.read_u8()?;
-        let source = reader.source_since(u_cursor)?;
+        let source = reader.source_of::<UpvalueDesc>(u_cursor)?;
 
         upvalues.push(UpvalueDesc {
             id: StableId::upvalue(path.clone(), idx),
@@ -363,6 +375,7 @@ fn load_proto_55(
     // 7. Debug line info
     let (sizelineinfo, _) = reader.read_varint_lua55()?;
     let lineinfo_bytes = reader.read_exact(sizelineinfo as usize)?;
+    reader.charge_memory(lineinfo_bytes.len())?;
     let line_info: Vec<u8> = lineinfo_bytes.to_vec();
 
     // 8. Absolute line info
@@ -375,7 +388,7 @@ fn load_proto_55(
             let abs_cursor = reader.cursor_offset();
             let pc = reader.read_i32()? as usize;
             let line = reader.read_i32()? as usize;
-            let source = reader.source_since(abs_cursor)?;
+            let source = reader.source_of::<AbsLineInfo>(abs_cursor)?;
             abs_line_info.push(AbsLineInfo { pc, line, source });
         }
     }
@@ -386,10 +399,13 @@ fn load_proto_55(
     let mut loc_vars = Vec::with_capacity(reader.safe_capacity(loc_len, 2));
     for idx in 0..loc_len {
         let loc_cursor = reader.cursor_offset();
-        let varname = load_string_55(reader, table)?.unwrap_or_else(|| LuaString::from_bytes(b"?"));
+        let varname = match load_string_55(reader, table)? {
+            Some(name) => name,
+            None => reader.lua_string(b"?")?,
+        };
         let (startpc, _) = reader.read_varint_lua55()?;
         let (endpc, _) = reader.read_varint_lua55()?;
-        let source = reader.source_since(loc_cursor)?;
+        let source = reader.source_of::<LocalVar>(loc_cursor)?;
 
         loc_vars.push(LocalVar {
             id: StableId::local(path.clone(), idx),
@@ -409,10 +425,11 @@ fn load_proto_55(
         if let Some(upval) = upvalues.get_mut(idx) {
             upval.name = name.clone();
         }
+        reader.charge_memory(size_of::<Option<LuaString>>())?;
         upvalue_names.push(name);
     }
 
-    let source = reader.source_since(start_cursor)?;
+    let source = reader.source_of::<Prototype>(start_cursor)?;
 
     Ok(Prototype {
         id: StableId::proto(path.clone()),
