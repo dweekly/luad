@@ -671,13 +671,14 @@ A name matches whole parts from the end, so `exec` finds `luci.sys.exec` but not
   is one of the values a branch can pass on.
 - `unnamed`: the function has no known name. Listed only with `--unnamed`. Either
   way, `unnamed` in the file record counts these calls by what is known about the function,
-  such as `parameter`, `call-result` or `numbered-field` for `t[1](...)`. Each could be a
-  call to the name.
+  such as `parameter`, `call-result`, `loop-variable` or `numbered-field` for `t[1](...)`.
+  Each could be a call to the name.
 
 `expression` joins the callee with its `origins`, so results of other calls appear in
 place. It looks like Lua but is not source: `param[0]` is the first parameter of the
 calling function, `0/1:param[0]` belongs to another function, `<a | b>` means either value
-can arrive, and `<dynamic-key>` and similar are the reasons `origins` gives for an unknown
+can arrive, `<item 2 of ipairs(t)>` is the second variable of a `for` loop, `<number from 1.0
+to #t>` is the variable of a numeric one, and `<dynamic-key>` and similar are the reasons `origins` gives for an unknown
 value. After 2,000 bytes it is cut and ends in `…`. `argument_window` has the full tree.
 `constant_arguments` is true when every argument is a constant; `--computed` leaves those
 calls out.
@@ -770,7 +771,16 @@ were, but luad does not check whether it could reach a table inside one, so it f
 hold. A list that no other register, table, closure or variable refers to keeps its entries
 across a call, except entries that are tables. A list such as `{a, f()}` ends in an
 `open-result-window` entry, which stands for every value of the call or `...` named in its
-evidence. When bounded definitions reach a control-flow join, `alternatives`
+evidence.
+
+A `loop-variable` names the loop by the ID of its `FORPREP` or `TFORLOOP`. For `loop_kind:
+numeric`, `over` holds the start, limit and step. For `generic` it holds the iterator and its
+state, or only the iterator when one call such as `pairs(t)` returned both, and
+`variable_index` counts the declared variables from 0. Registers that are neither parameters
+nor written yet are `nil`, as Lua sets them, except the one that holds the `arg` table in a
+vararg function built for Lua 5.0's `arg`.
+
+When bounded definitions reach a control-flow join, `alternatives`
 emits a deduplicated, deterministically ordered list of candidate origin expressions
 with reaching evidence. Structurally equal options are deduplicated with their evidence
 unioned. An option may itself be `unknown` carrying its own reason: a join with one bounded
