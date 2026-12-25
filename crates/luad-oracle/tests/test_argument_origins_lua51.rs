@@ -2954,3 +2954,45 @@ fn a_list_that_reached_a_limit_keeps_the_reason() {
         );
     }
 }
+
+#[test]
+fn branches_that_leave_beside_large_tables_cost_little_or_reach_a_limit() {
+    let source = |body: &str| {
+        format!(
+            "local a = {{1, 2}} local b = {{a, a}} local c = {{b, b}} local d = {{c, c}}
+            local e = {{d, d}} local f = {{e, e}} local g = {{f, f}} local h = {{g, g}}
+            local {} = {} {} sink(h)",
+            (0..100)
+                .map(|i| format!("r{i}"))
+                .collect::<Vec<_>>()
+                .join(","),
+            vec!["h"; 100].join(","),
+            format!("if q then {body} return end ").repeat(1_000)
+        )
+    };
+    // Each of these reads or forgets the same tables, and then the function returns.
+    for body in [
+        "if h == g then x = 1 end",
+        "f1()",
+        "global.x = 1",
+        "x = function() return h, g end",
+    ] {
+        assert_eq!(kinds_at_sinks(&source(body)), ["table"], "{body}");
+    }
+    // The result is too large to describe, but reading its parts is work all the same.
+    let joined = format!(
+        "x = {}",
+        (0..100)
+            .map(|i| format!("r{i}"))
+            .collect::<Vec<_>>()
+            .join("..")
+    );
+    let chunk = luad_oracle::compile_and_parse_lua51(&source(&joined), false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    assert!(matches!(
+        fixed_origins(&analysis)[0].kind,
+        OriginExpressionKind::Unknown {
+            reason: OriginUnknownReason::AnalysisLimit
+        }
+    ));
+}
