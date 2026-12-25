@@ -8,7 +8,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - `calls` lists every call to a function you name, such as `os.execute`, across files and
   whole folders of Lua 5.1 and 5.4 bytecode. Each line shows the arguments in Lua terms, following
   local variables, string building and the results of other calls. It says how many calls
-  have a function it couldn't name. `luad schema calls` prints the schema of its JSONL.
+  have a function it couldn't name, how many an analysis limit may have affected, and how many
+  LuaJIT files it skipped. `luad schema calls` prints the schema of its JSONL.
 - `origins`, `callers` and `export` keep the contents of a list built inside a call's
   arguments when a later entry is itself a call, as in `f({a, g(b), c})`. They used to
   report `unsupported-value`, or `open-argument-window` when the last entry was a call. That
