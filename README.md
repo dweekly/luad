@@ -173,14 +173,14 @@ Decompilers can drop code without saying so. To check one, compile its source an
 calls and arguments in both files:
 
 ```bash
-calls() { luad calls "$1" | sed -nE 's/function 0[/0-9]*/function/g; s/^[^ ]+ proto:[^ ]+ //p' | sort; }
-luac5.1 -s -o rebuilt.luac decompiled.lua &&
-  diff <(calls original.luac) <(calls rebuilt.luac)
+luac5.1 -s -o rebuilt.luac decompiled.lua && luad diff --calls original.luac rebuilt.luac
 ```
 
+It lists the calls that only one of the files makes, but not harmless rewriting such as one call
+written in both branches of an `if`.
 [This recipe](docs/examples/RECIPES.md#14-check-a-decompilers-source-against-the-original) has
-an example, says what the check misses, and has a version for 0.6.0, which doesn't have `calls`.
-No output isn't proof. If `luad` reports an error, ignore the result.
+an example, says what the check misses, and has a version for 0.6.0, which doesn't have
+`diff --calls`. No difference isn't proof that the source is right.
 
 ### Decompile a router's Lua
 

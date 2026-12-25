@@ -398,6 +398,11 @@ pub struct DiffArgs {
     /// Path to second (new) Lua bytecode file.
     pub new_file: String,
 
+    /// Compare only which calls the files make, with their arguments, as after decompiling and
+    /// compiling again. Ignores order, place and how often a call is written. Lua 5.1 and 5.4.
+    #[arg(long, conflicts_with_all = ["semantic", "ignore"])]
+    pub calls: bool,
+
     /// Show decoded instruction fields and roles; retains physical bits, not behavioral equivalence.
     #[arg(long)]
     pub semantic: bool,

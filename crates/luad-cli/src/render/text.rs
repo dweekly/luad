@@ -1146,6 +1146,72 @@ pub fn render_query(
     Ok(())
 }
 
+/// Render the calls that only one of two files makes.
+pub fn render_call_comparison(
+    comparison: &luad_analysis::CallComparison,
+    old: &str,
+    new: &str,
+    writer: &mut impl Write,
+) -> io::Result<()> {
+    let mut section = |mark: &str, title: String, calls: &[luad_analysis::UnmatchedCall]| {
+        if !calls.is_empty() {
+            writeln!(writer, "{title}:")?;
+        }
+        for call in calls {
+            writeln!(writer, "{mark} {} {}", call.call_id, call.expression)?;
+            for form in &call.missing_forms {
+                writeln!(writer, "{mark}   missing: {form}")?;
+            }
+        }
+        io::Result::Ok(())
+    };
+    section("-", format!("Only in {old}"), &comparison.only_old)?;
+    section("+", format!("Only in {new}"), &comparison.only_new)?;
+    section(
+        "?",
+        format!("In {old}, perhaps not in {new}"),
+        &comparison.unsure_old,
+    )?;
+    section(
+        "?",
+        format!("In {new}, perhaps not in {old}"),
+        &comparison.unsure_new,
+    )?;
+    if !comparison.fewer_places.is_empty() {
+        writeln!(writer, "In fewer places in {new}:")?;
+    }
+    for call in &comparison.fewer_places {
+        writeln!(
+            writer,
+            "< {} {} [{} places, now {}]",
+            call.call_id, call.expression, call.old_places, call.new_places
+        )?;
+    }
+    writeln!(
+        writer,
+        "Compared {} calls with {}. Only in the first file: {}. Only in the second: {}. \
+         Not certain: {}. In fewer places: {}.",
+        comparison.old_calls,
+        comparison.new_calls,
+        comparison.only_old.len(),
+        comparison.only_new.len(),
+        comparison.unsure_old.len() + comparison.unsure_new.len(),
+        comparison.fewer_places.len(),
+    )?;
+    if comparison.partly_known > 0 {
+        writeln!(
+            writer,
+            "{} calls look the same but have a part that luad can't tell.",
+            comparison.partly_known
+        )?;
+    }
+    writeln!(
+        writer,
+        "Only calls and what is known of their arguments were compared. Other code can still differ."
+    )?;
+    Ok(())
+}
+
 /// Render diff comparison.
 pub fn render_diff(diff: &luad_analysis::ChunkDiff, writer: &mut impl Write) -> io::Result<()> {
     writeln!(writer, "{}", "=== Chunk Comparison ===".bold())?;

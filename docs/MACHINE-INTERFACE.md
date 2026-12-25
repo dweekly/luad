@@ -478,6 +478,29 @@ with a `Chunk: ` prefix, including when the header is the only difference. An eq
 JSONL comparison has no `diff_prototype` records and `summary.total_records == 0`.
 Per-field descriptions and constant previews are bounded; previews use length, a short
 escaped byte preview and SHA-256, while equality always compares complete original content.
+
+`diff --calls OLD NEW` compares only the calls of two Lua 5.1 or two Lua 5.4 files, as the
+`calls` command describes them, for example an original and its decompiled and recompiled
+source. Formats are `text` and `json`, and `luad schema diff-calls` has the schema. It exits 0
+whether calls differ or not.
+
+A branch can choose the function or an argument of a call. Such a call has one form for each
+value, up to 64, and matches when the other file has calls with all its forms. Calls are compared
+without their place, order or count, and without debug names or the numbers of functions and
+upvalues. `a:f(x)` equals `a.f(a, x)`, the result of `require("m")` equals a global `m`, and `+`,
+`-`, `*` and `/` on constants are worked out. Calls that can't run are left out.
+
+- `only_old` and `only_new`: at least one form is in only one of the files. `missing_forms` lists
+  those forms when the other file has the rest. In them `<unknown>` is any value that luad can't
+  follow, and `1 out:param[0]` is a parameter of the enclosing function.
+- `unsure_old` and `unsure_new`: the only match depends on such an unknown value.
+- `fewer_places`: a form is in both files, but fewer calls of the new one have it.
+- `partly_known`: how many calls of the old file read the same in the new one, unknown values
+  included.
+
+Empty lists mean that both files make the same calls with the same described arguments. They
+don't mean that the files do the same. With `is_limited`, the files were too large to compare,
+the lists can't be relied on, and the exit code is 5.
 The ordinary [library](../crates/luad-oracle/tests/test_analysis.rs) and
 [required-compiler CLI](../crates/luad-oracle/tests/test_diff_cli.rs) regressions
 exercise equal controls and isolated changes in both modes and every output format.

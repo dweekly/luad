@@ -9,6 +9,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
   whole folders of Lua 5.1 and 5.4 bytecode. Each line shows the arguments in Lua terms, following
   local variables, string building and the results of other calls. It says how many calls
   have a function it couldn't name. `luad schema calls` prints the schema of its JSONL.
+- `diff --calls` lists the calls that only one of two files makes, with their arguments. Use it
+  to see what a decompiler lost: compile its source again and compare that with the original. One
+  call written in both branches of an `if`, or another number for a function, is no difference.
 - `origins`, `callers` and `export` keep the contents of a list built inside a call's
   arguments when a later entry is itself a call, as in `f({a, g(b), c})`. They used to
   report `unsupported-value`, or `open-argument-window` when the last entry was a call. That
