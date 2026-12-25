@@ -30,11 +30,34 @@ pub(crate) struct OtherFiles {
     pub(crate) count: usize,
     /// How many are named `.lua`, and so may be source text or another format.
     pub(crate) named_lua: usize,
+    pub(crate) luajit: usize,
 }
 
-/// Whether a file starts like a compiled chunk, with or without a `#!` line before it. A line
-/// that reaches the size limit counts too, so that reading the file reports the limit.
-fn starts_like_bytecode(path: &Path) -> io::Result<bool> {
+pub(crate) fn file_count(files: usize) -> String {
+    match files {
+        1 => "1 file".to_string(),
+        _ => format!("{files} files"),
+    }
+}
+
+pub(crate) fn luajit_count(files: usize) -> String {
+    let verb = if files == 1 { "is" } else { "are" };
+    format!(
+        "{} {verb} LuaJIT bytecode, which luad doesn't read",
+        file_count(files)
+    )
+}
+
+/// What the start of a file says it is.
+enum Kind {
+    Bytecode,
+    LuaJit,
+    Other,
+}
+
+/// What a file starts like, with or without a `#!` line before it. A line that reaches the
+/// size limit counts as bytecode, so that reading the file reports the limit.
+fn kind_of(path: &Path) -> io::Result<Kind> {
     let limit = luad_core::limits::ResourceLimits::default().max_input_bytes as u64;
     let mut file = io::BufReader::new(fs::File::open(path)?.take(limit));
     if file.fill_buf()?.first() == Some(&b'#') {
@@ -43,7 +66,13 @@ fn starts_like_bytecode(path: &Path) -> io::Result<bool> {
     let mut start = Vec::new();
     file.by_ref().take(4).read_to_end(&mut start)?;
     let at_limit = start.len() < 4 && file.get_ref().limit() == 0;
-    Ok(start == b"\x1bLua" || at_limit)
+    Ok(if start == b"\x1bLua" || at_limit {
+        Kind::Bytecode
+    } else if start.starts_with(b"\x1bLJ") {
+        Kind::LuaJit
+    } else {
+        Kind::Other
+    })
 }
 
 /// What a folder holds, in reverse name order. Takes as many entries as there is `room` for,
@@ -91,12 +120,16 @@ pub(crate) fn collect(
                 let inside = entries(&path, *room)?;
                 added = inside.len();
                 pending.extend(inside);
-            } else if kind.is_file() && starts_like_bytecode(&path)? {
-                inputs.push(Input::Found(path.clone()));
             } else if kind.is_file() {
+                let kind = kind_of(&path)?;
+                if matches!(kind, Kind::Bytecode) {
+                    inputs.push(Input::Found(path.clone()));
+                    return Ok(());
+                }
                 others.count += 1;
                 others.named_lua +=
                     usize::from(path.extension().is_some_and(|extension| extension == "lua"));
+                others.luajit += usize::from(matches!(kind, Kind::LuaJit));
             }
             Ok(())
         });
@@ -125,7 +158,9 @@ pub(crate) fn read(path: &Path, dialect: Option<&str>, command: &str) -> Result<
             let message = match (diagnostic, code) {
                 (Some(diagnostic), _) => diagnostic.message,
                 (None, ExitCode::LimitExceeded) => "is too large".to_string(),
-                (None, _) => "not a compiled Lua file luad can read".to_string(),
+                (None, _) => super::unread_reason(&bytes)
+                    .unwrap_or("not a compiled Lua file luad can read")
+                    .to_string(),
             };
             (code, message)
         },

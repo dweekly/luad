@@ -1172,6 +1172,10 @@
             "$ref": "#/definitions/StableId"
           }
         },
+        "evidence_incomplete": {
+          "description": "True when a limit left only the evidence from the calling site. The status is certain.",
+          "type": "boolean"
+        },
         "label_segments": {
           "description": "Symbolic path segments (e.g. `[\"luci\", \"sys\", \"exec\"]`).",
           "type": "array",

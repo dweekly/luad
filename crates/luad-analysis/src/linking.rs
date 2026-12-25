@@ -123,6 +123,9 @@ pub struct CrossChunkLinkFact {
     pub target_proto: Option<ProtoPath>,
     /// Evidence IDs from both defining export and calling site.
     pub evidence: Vec<StableId>,
+    /// True when a limit left only the evidence from the calling site. The status is certain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evidence_incomplete: bool,
     /// Assumptions this answer rests on (`trusted-init`); omitted when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assumptions: Vec<String>,
@@ -157,21 +160,64 @@ pub struct ModuleExportIndex {
 }
 
 impl ModuleExportIndex {
-    /// Evidence for the dynamic prefixes covering `segments`, if any covers it.
+    /// Evidence for each dynamic prefix covering `segments`; none when no prefix covers it.
     #[must_use]
-    pub fn dynamic_label_evidence(&self, segments: &[Arc<str>]) -> Option<Vec<StableId>> {
-        let mut evidence = Vec::new();
-        for end in 1..=segments.len() {
-            if let Some(found) = self.dynamic_labels.get(&segments[..end]) {
-                evidence.extend(found.iter().cloned());
-            }
+    pub fn dynamic_label_evidence(&self, segments: &[Arc<str>]) -> Vec<&[StableId]> {
+        (1..=segments.len())
+            .filter_map(|end| self.dynamic_labels.get(&segments[..end]))
+            .filter(|evidence| !evidence.is_empty())
+            .map(Vec::as_slice)
+            .collect()
+    }
+
+    /// What the index says of a call to `segments`: the status, the one definition if it is
+    /// certain, and the evidence for both.
+    fn judge(
+        &self,
+        segments: &[Arc<str>],
+        escaped_selector: bool,
+    ) -> (LinkStatus, Option<&ExportDefinition>, Vec<&[StableId]>) {
+        if escaped_selector {
+            return (LinkStatus::Dynamic, None, Vec::new());
         }
-        (!evidence.is_empty()).then_some(evidence)
+        let marked = self.dynamic_label_evidence(segments);
+        if !marked.is_empty() {
+            return (LinkStatus::Dynamic, None, marked);
+        }
+        let candidates = self.exports.get(segments).map_or(&[][..], Vec::as_slice);
+        let mut evidence: Vec<_> = candidates.iter().map(|c| c.evidence.as_slice()).collect();
+        if candidates.len() > 1 {
+            return (LinkStatus::Duplicate, None, evidence);
+        }
+        // An export that was not indexed may be another definition, or the missing one.
+        let uncertain = if !self.dynamic_artifacts.is_empty() {
+            Some(LinkStatus::Dynamic)
+        } else if self.export_limit_exceeded {
+            Some(LinkStatus::LimitExceeded)
+        } else {
+            None
+        };
+        match (uncertain, candidates.first()) {
+            (Some(status), candidate) => {
+                if candidate.is_some() || status == LinkStatus::Dynamic {
+                    evidence.push(&self.dynamic_evidence);
+                }
+                (status, None, evidence)
+            }
+            (None, Some(candidate)) => (LinkStatus::Resolved, Some(candidate), evidence),
+            (None, None) => (LinkStatus::Absent, None, evidence),
+        }
     }
 }
 
 pub const MAX_INDEXED_EXPORTS: usize = 10_000;
 pub const MAX_LINK_FACTS: usize = 100_000;
+
+/// Most evidence IDs the links of one chunk copy from the index.
+///
+/// A link repeats all the evidence for the definition it names, or for every reason it cannot
+/// name one, so many calls of one name cost the product of the two.
+const MAX_LINK_EVIDENCE: usize = 500_000;
 
 /// Physical words admitted before allocating semantic instructions.
 pub const MAX_MODULE_INIT_WORDS: usize = 16_384;
@@ -829,6 +875,7 @@ fn resolve_links(
                 target_artifact: None,
                 target_proto: None,
                 evidence: Vec::new(),
+                evidence_incomplete: false,
                 assumptions: Vec::new(),
             }],
             diagnostics: Vec::new(),
@@ -852,331 +899,82 @@ fn resolve_links(
     // A call that has no target because of a limit has no link fact to say so.
     diagnostics.extend(callee_analysis.limit_diagnostic());
 
-    'outer: for proto_callees in &callee_analysis.prototypes {
-        for call in &proto_callees.calls {
-            match &call.resolution {
-                CalleeResolution::ResolvedPath {
-                    segments, evidence, ..
-                } => {
-                    let escaped_selector =
-                        segments.iter().any(|s| !admitted_selector(s.as_bytes()));
-                    let marked = index.dynamic_label_evidence(segments);
-                    // Check if this path targets the module namespace. Escaped
-                    // paths cannot be compared to admitted raw selectors.
-                    if segments.first().is_some_and(|s| &**s == "luci")
-                        || index.exports.contains_key(segments)
-                        || escaped_selector
-                        || marked.is_some()
-                        || ((!index.dynamic_artifacts.is_empty() || index.export_limit_exceeded)
-                            && segments.len() > 1)
-                    {
-                        if links.len() >= max_links {
-                            diagnostics.push(Diagnostic::error(
-                                "ANA-LIMIT-002",
-                                DiagnosticCategory::Analysis,
-                                call.call_id.clone(),
-                                format!(
-                                    "Cross-chunk link facts safety limit ({max_links}) exceeded; linking fact generation terminated early"
-                                ),
-                            ));
-                            let mut sorted_evidence = evidence.clone();
-                            sorted_evidence.sort();
-                            sorted_evidence.dedup();
-                            links.push(CrossChunkLinkFact {
-                                call_id: call.call_id.clone(),
-                                caller_path: identity.path.clone(),
-                                caller_proto: call.proto_path.clone(),
-                                call_pc: call.pc,
-                                label_segments: segments.clone(),
-                                status: LinkStatus::LimitExceeded,
-                                target_artifact: None,
-                                target_proto: None,
-                                evidence: sorted_evidence,
-                                assumptions: Vec::new(),
-                            });
-                            break 'outer;
-                        }
-
-                        let link = match index.exports.get(segments) {
-                            _ if escaped_selector => CrossChunkLinkFact {
-                                call_id: call.call_id.clone(),
-                                caller_path: identity.path.clone(),
-                                caller_proto: call.proto_path.clone(),
-                                call_pc: call.pc,
-                                label_segments: segments.clone(),
-                                status: LinkStatus::Dynamic,
-                                target_artifact: None,
-                                target_proto: None,
-                                evidence: evidence.clone(),
-                                assumptions: Vec::new(),
-                            },
-                            _ if marked.is_some() => {
-                                let mut combined_evidence = evidence.clone();
-                                combined_evidence.extend(marked.clone().unwrap_or_default());
-                                combined_evidence.sort();
-                                combined_evidence.dedup();
-                                CrossChunkLinkFact {
-                                    call_id: call.call_id.clone(),
-                                    caller_path: identity.path.clone(),
-                                    caller_proto: call.proto_path.clone(),
-                                    call_pc: call.pc,
-                                    label_segments: segments.clone(),
-                                    status: LinkStatus::Dynamic,
-                                    target_artifact: None,
-                                    target_proto: None,
-                                    evidence: combined_evidence,
-                                    assumptions: Vec::new(),
-                                }
-                            }
-                            Some(candidates) if candidates.len() == 1 => {
-                                let candidate = &candidates[0];
-                                let mut combined_evidence = evidence.clone();
-                                combined_evidence.extend(candidate.evidence.clone());
-                                combined_evidence.sort();
-                                combined_evidence.dedup();
-
-                                CrossChunkLinkFact {
-                                    call_id: call.call_id.clone(),
-                                    caller_path: identity.path.clone(),
-                                    caller_proto: call.proto_path.clone(),
-                                    call_pc: call.pc,
-                                    label_segments: segments.clone(),
-                                    status: LinkStatus::Resolved,
-                                    target_artifact: Some(candidate.defining_artifact.clone()),
-                                    target_proto: Some(candidate.defining_proto.clone()),
-                                    evidence: combined_evidence,
-                                    assumptions: Vec::new(),
-                                }
-                            }
-                            Some(candidates) if candidates.len() > 1 => {
-                                let mut sorted_evidence = evidence.clone();
-                                for candidate in candidates {
-                                    sorted_evidence.extend(candidate.evidence.clone());
-                                }
-                                sorted_evidence.sort();
-                                sorted_evidence.dedup();
-
-                                CrossChunkLinkFact {
-                                    call_id: call.call_id.clone(),
-                                    caller_path: identity.path.clone(),
-                                    caller_proto: call.proto_path.clone(),
-                                    call_pc: call.pc,
-                                    label_segments: segments.clone(),
-                                    status: LinkStatus::Duplicate,
-                                    target_artifact: None,
-                                    target_proto: None,
-                                    evidence: sorted_evidence,
-                                    assumptions: Vec::new(),
-                                }
-                            }
-                            _ => {
-                                if !index.dynamic_artifacts.is_empty() {
-                                    let mut combined_evidence = evidence.clone();
-                                    combined_evidence.extend(index.dynamic_evidence.clone());
-                                    combined_evidence.sort();
-                                    combined_evidence.dedup();
-
-                                    CrossChunkLinkFact {
-                                        call_id: call.call_id.clone(),
-                                        caller_path: identity.path.clone(),
-                                        caller_proto: call.proto_path.clone(),
-                                        call_pc: call.pc,
-                                        label_segments: segments.clone(),
-                                        status: LinkStatus::Dynamic,
-                                        target_artifact: None,
-                                        target_proto: None,
-                                        evidence: combined_evidence,
-                                        assumptions: Vec::new(),
-                                    }
-                                } else if index.export_limit_exceeded {
-                                    // When the export index cap was exceeded, unindexed exports cannot prove absence.
-                                    let mut sorted_evidence = evidence.clone();
-                                    sorted_evidence.sort();
-                                    sorted_evidence.dedup();
-
-                                    CrossChunkLinkFact {
-                                        call_id: call.call_id.clone(),
-                                        caller_path: identity.path.clone(),
-                                        caller_proto: call.proto_path.clone(),
-                                        call_pc: call.pc,
-                                        label_segments: segments.clone(),
-                                        status: LinkStatus::LimitExceeded,
-                                        target_artifact: None,
-                                        target_proto: None,
-                                        evidence: sorted_evidence,
-                                        assumptions: Vec::new(),
-                                    }
-                                } else {
-                                    let mut sorted_evidence = evidence.clone();
-                                    sorted_evidence.sort();
-                                    sorted_evidence.dedup();
-
-                                    CrossChunkLinkFact {
-                                        call_id: call.call_id.clone(),
-                                        caller_path: identity.path.clone(),
-                                        caller_proto: call.proto_path.clone(),
-                                        call_pc: call.pc,
-                                        label_segments: segments.clone(),
-                                        status: LinkStatus::Absent,
-                                        target_artifact: None,
-                                        target_proto: None,
-                                        evidence: sorted_evidence,
-                                        assumptions: Vec::new(),
-                                    }
-                                }
-                            }
-                        };
-                        links.push(link);
-                    }
+    let mut evidence_left = MAX_LINK_EVIDENCE;
+    for call in callee_analysis.prototypes.iter().flat_map(|p| &p.calls) {
+        let (segments, evidence, escaped_selector) = match &call.resolution {
+            CalleeResolution::ResolvedPath {
+                segments, evidence, ..
+            } => {
+                // Escaped paths cannot be compared to admitted raw selectors.
+                let escaped_selector = segments.iter().any(|s| !admitted_selector(s.as_bytes()));
+                let targets_a_module = segments.first().is_some_and(|s| &**s == "luci")
+                    || index.exports.contains_key(segments)
+                    || escaped_selector
+                    || !index.dynamic_label_evidence(segments).is_empty()
+                    || ((!index.dynamic_artifacts.is_empty() || index.export_limit_exceeded)
+                        && segments.len() > 1);
+                if !targets_a_module {
+                    continue;
                 }
-                CalleeResolution::LookupLabel {
-                    lookup_kind,
-                    key,
-                    evidence,
-                } => {
-                    // Constant lookup key that might match a top-level module export
-                    if let Some(name) = as_str_constant(key) {
-                        let segments = vec![name];
-                        if let Some(marked) = index.dynamic_label_evidence(&segments) {
-                            if links.len() >= max_links {
-                                diagnostics.push(Diagnostic::error(
-                                    "ANA-LIMIT-002",
-                                    DiagnosticCategory::Analysis,
-                                    call.call_id.clone(),
-                                    format!(
-                                        "Cross-chunk link facts safety limit ({max_links}) exceeded; linking fact generation terminated early"
-                                    ),
-                                ));
-                                let mut sorted_evidence = evidence.clone();
-                                sorted_evidence.sort();
-                                sorted_evidence.dedup();
-                                links.push(CrossChunkLinkFact {
-                                    call_id: call.call_id.clone(),
-                                    caller_path: identity.path.clone(),
-                                    caller_proto: call.proto_path.clone(),
-                                    call_pc: call.pc,
-                                    label_segments: segments,
-                                    status: LinkStatus::LimitExceeded,
-                                    target_artifact: None,
-                                    target_proto: None,
-                                    evidence: sorted_evidence,
-                                    assumptions: Vec::new(),
-                                });
-                                break 'outer;
-                            }
-                            let mut combined_evidence = evidence.clone();
-                            combined_evidence.extend(marked);
-                            combined_evidence.sort();
-                            combined_evidence.dedup();
-                            links.push(CrossChunkLinkFact {
-                                call_id: call.call_id.clone(),
-                                caller_path: identity.path.clone(),
-                                caller_proto: call.proto_path.clone(),
-                                call_pc: call.pc,
-                                label_segments: segments,
-                                status: LinkStatus::Dynamic,
-                                target_artifact: None,
-                                target_proto: None,
-                                evidence: combined_evidence,
-                                assumptions: Vec::new(),
-                            });
-                        } else if index.exports.contains_key(&segments) {
-                            if links.len() >= max_links {
-                                diagnostics.push(Diagnostic::error(
-                                    "ANA-LIMIT-002",
-                                    DiagnosticCategory::Analysis,
-                                    call.call_id.clone(),
-                                    format!(
-                                        "Cross-chunk link facts safety limit ({max_links}) exceeded; linking fact generation terminated early"
-                                    ),
-                                ));
-                                let mut sorted_evidence = evidence.clone();
-                                sorted_evidence.sort();
-                                sorted_evidence.dedup();
-                                links.push(CrossChunkLinkFact {
-                                    call_id: call.call_id.clone(),
-                                    caller_path: identity.path.clone(),
-                                    caller_proto: call.proto_path.clone(),
-                                    call_pc: call.pc,
-                                    label_segments: segments,
-                                    status: LinkStatus::LimitExceeded,
-                                    target_artifact: None,
-                                    target_proto: None,
-                                    evidence: sorted_evidence,
-                                    assumptions: Vec::new(),
-                                });
-                                break 'outer;
-                            }
-
-                            let candidates = &index.exports[&segments];
-                            if candidates.len() == 1 {
-                                let candidate = &candidates[0];
-                                let mut combined_evidence = evidence.clone();
-                                combined_evidence.extend(candidate.evidence.clone());
-                                combined_evidence.sort();
-                                combined_evidence.dedup();
-
-                                links.push(CrossChunkLinkFact {
-                                    call_id: call.call_id.clone(),
-                                    caller_path: identity.path.clone(),
-                                    caller_proto: call.proto_path.clone(),
-                                    call_pc: call.pc,
-                                    label_segments: segments,
-                                    status: LinkStatus::Resolved,
-                                    target_artifact: Some(candidate.defining_artifact.clone()),
-                                    target_proto: Some(candidate.defining_proto.clone()),
-                                    evidence: combined_evidence,
-                                    assumptions: Vec::new(),
-                                });
-                            } else {
-                                let mut sorted_evidence = evidence.clone();
-                                for candidate in candidates {
-                                    sorted_evidence.extend(candidate.evidence.clone());
-                                }
-                                sorted_evidence.sort();
-                                sorted_evidence.dedup();
-
-                                links.push(CrossChunkLinkFact {
-                                    call_id: call.call_id.clone(),
-                                    caller_path: identity.path.clone(),
-                                    caller_proto: call.proto_path.clone(),
-                                    call_pc: call.pc,
-                                    label_segments: segments,
-                                    status: LinkStatus::Duplicate,
-                                    target_artifact: None,
-                                    target_proto: None,
-                                    evidence: sorted_evidence,
-                                    assumptions: Vec::new(),
-                                });
-                            }
-                        }
-                    }
-                    let _ = lookup_kind;
-                }
-                _ => {}
+                (segments.clone(), evidence, escaped_selector)
             }
+            CalleeResolution::LookupLabel { key, evidence, .. } => {
+                // Constant lookup key that might match a top-level module export
+                let Some(name) = as_str_constant(key) else {
+                    continue;
+                };
+                let segments = vec![name];
+                if index.dynamic_label_evidence(&segments).is_empty()
+                    && !index.exports.contains_key(&segments)
+                {
+                    continue;
+                }
+                (segments, evidence, false)
+            }
+            _ => continue,
+        };
+
+        let full = links.len() >= max_links;
+        let (status, target, from_index) = if full {
+            diagnostics.push(Diagnostic::error(
+                "ANA-LIMIT-002",
+                DiagnosticCategory::Analysis,
+                call.call_id.clone(),
+                format!(
+                    "Cross-chunk link facts safety limit ({max_links}) exceeded; linking fact generation terminated early"
+                ),
+            ));
+            (LinkStatus::LimitExceeded, None, Vec::new())
+        } else {
+            index.judge(&segments, escaped_selector)
+        };
+        let copied = from_index.iter().map(|evidence| evidence.len()).sum();
+        let left = evidence_left.checked_sub(copied);
+        evidence_left = left.unwrap_or(0);
+        let mut evidence = evidence.clone();
+        if left.is_some() {
+            evidence.extend(from_index.into_iter().flatten().cloned());
+        }
+        evidence.sort();
+        evidence.dedup();
+        links.push(CrossChunkLinkFact {
+            call_id: call.call_id.clone(),
+            caller_path: identity.path.clone(),
+            caller_proto: call.proto_path.clone(),
+            call_pc: call.pc,
+            label_segments: segments,
+            status,
+            target_artifact: target.map(|definition| definition.defining_artifact.clone()),
+            target_proto: target.map(|definition| definition.defining_proto.clone()),
+            evidence,
+            evidence_incomplete: left.is_none(),
+            assumptions: Vec::new(),
+        });
+        if full {
+            break;
         }
     }
 
-    for link in &mut links {
-        if matches!(link.status, LinkStatus::Resolved | LinkStatus::Absent) {
-            let uncertain = if !index.dynamic_artifacts.is_empty() {
-                Some(LinkStatus::Dynamic)
-            } else if index.export_limit_exceeded {
-                Some(LinkStatus::LimitExceeded)
-            } else {
-                None
-            };
-            if let Some(status) = uncertain {
-                link.status = status;
-                link.target_artifact = None;
-                link.target_proto = None;
-                link.evidence.extend(index.dynamic_evidence.iter().cloned());
-                link.evidence.sort();
-                link.evidence.dedup();
-            }
-        }
-    }
     if !index.assumed_artifacts.is_empty() {
         // Index completeness, and so every definite answer, rests on the assumption.
         for link in &mut links {

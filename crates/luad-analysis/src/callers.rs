@@ -35,6 +35,9 @@ pub enum CallerBasis {
         convention: String,
         label_segments: Vec<Arc<str>>,
         evidence: Vec<StableId>,
+        /// True when a limit left only the evidence from the calling site. The callee is certain.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        evidence_incomplete: bool,
         /// Assumptions the link rests on (`trusted-init`); omitted when none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         assumptions: Vec<String>,
@@ -265,6 +268,7 @@ fn classify_site(
                 convention: convention.map_or("", LinkConvention::as_str).to_string(),
                 label_segments: link.label_segments.clone(),
                 evidence: link.evidence.clone(),
+                evidence_incomplete: link.evidence_incomplete,
                 assumptions: link.assumptions.clone(),
             });
         } else {
