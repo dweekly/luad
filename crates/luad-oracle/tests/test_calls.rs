@@ -64,6 +64,21 @@ fn operators_that_lua_54_added_are_written_as_in_lua() {
     }
 }
 
+/// Stripped files don't keep the name, but `_ENV` is always the first upvalue.
+#[test]
+fn the_table_of_globals_keeps_its_name_in_a_stripped_file() {
+    let source = "sink(_ENV); local other = {}; function f(x) sink(x or _ENV, other) end";
+    for stripped in [false, true] {
+        let chunk = compile_and_parse_lua54(source, stripped).expect("required official Lua 5.4");
+        let found = descriptions(list_calls(&chunk, &["sink".to_string()], false));
+        assert_eq!(found[0], "sink(_ENV)");
+        assert!(
+            found[1].starts_with("sink(<param[0] | _ENV>, "),
+            "{found:?}"
+        );
+    }
+}
+
 #[test]
 fn arguments_are_described_in_lua_terms() {
     for (source, expected) in [

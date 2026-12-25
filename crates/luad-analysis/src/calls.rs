@@ -385,6 +385,8 @@ fn kebab(reason: impl std::fmt::Debug) -> String {
 struct Describer<'a> {
     calls: &'a Calls<'a>,
     shapes: &'a Shapes,
+    /// Whether the main function's first upvalue is `_ENV`.
+    has_env: bool,
     /// Prototype the described call is in.
     caller: &'a ProtoPath,
     out: String,
@@ -483,6 +485,7 @@ impl Describer<'_> {
             Kind::Parameter { owner, index } => self.owned(owner, &format!("param[{index}]")),
             Kind::Upvalue { owner, index, name } => match name {
                 Some(name) => self.push(name),
+                None if self.has_env && owner.depth() == 0 && *index == 0 => self.push("_ENV"),
                 None => self.owned(owner, &format!("upvalue[{index}]")),
             },
             Kind::Prototype { prototype } => self.push(&format!("function {prototype}")),
@@ -883,6 +886,7 @@ pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallLis
         let mut describer = Describer {
             calls: &calls,
             shapes: &shapes,
+            has_env: crate::value_view::globals_are_an_upvalue(&chunk.dialect),
             caller: &fact.proto_path,
             out: String::new(),
             full: false,
