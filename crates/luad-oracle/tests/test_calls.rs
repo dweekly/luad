@@ -10,7 +10,8 @@ use luad_core::diagnostic::Verdict;
 use luad_core::model::{Chunk, ConstantValue};
 use luad_dialect_lua51::{validate_chunk_lua51, Opcode51 as Op, RawInstruction51 as Raw};
 use luad_oracle::{
-    compile_and_parse_lua51, compile_source_lua51, find_workspace_root, luad_binary_path,
+    compile_and_parse_lua51, compile_and_parse_lua54, compile_source_lua51, find_workspace_root,
+    luad_binary_path,
 };
 use serde_json::Value;
 
@@ -20,10 +21,62 @@ fn list(source: &str, names: &[&str]) -> CallListing {
     list_calls(&chunk, &names, false)
 }
 
-/// Descriptions of the calls to `sink`, in file order.
+fn descriptions(listing: CallListing) -> Vec<String> {
+    let calls = listing.calls.into_iter();
+    calls.map(|call| call.expression).collect()
+}
+
+/// [`sinks`], for what Lua 5.4 does differently.
+fn sinks_lua51(source: &str) -> Vec<String> {
+    descriptions(list(source, &["sink"]))
+}
+
+/// Descriptions of the calls to `sink`, in file order. The same script compiled for Lua 5.4
+/// has to give the same ones.
 fn sinks(source: &str) -> Vec<String> {
-    let calls = list(source, &["sink"]).calls;
-    calls.into_iter().map(|call| call.expression).collect()
+    let found = sinks_lua51(source);
+    let newer = compile_and_parse_lua54(source, true).expect("required official Lua 5.4");
+    let newer = descriptions(list_calls(&newer, &["sink".to_string()], false));
+    assert_eq!(newer, found, "Lua 5.4 differs on {source}");
+    found
+}
+
+#[test]
+fn operators_that_lua_54_added_are_written_as_in_lua() {
+    for (argument, expected) in [
+        ("x | y", "(x | y)"),
+        ("x & 7", "(x & 7)"),
+        ("7 & x", "(7 & x)"),
+        ("x ~ y", "(x ~ y)"),
+        ("~x", "~x"),
+        ("x << 3", "(x << 3)"),
+        ("3 << x", "(3 << x)"),
+        ("x >> 3", "(x >> 3)"),
+        ("3 >> x", "(3 >> x)"),
+        ("x // 2", "(x // 2)"),
+        ("2 // x", "(2 // x)"),
+        ("x | 1 << 12", "(x | 4096)"),
+    ] {
+        let source = format!("sink({argument})");
+        let chunk = compile_and_parse_lua54(&source, true).expect("required official Lua 5.4");
+        let found = descriptions(list_calls(&chunk, &["sink".to_string()], false));
+        assert_eq!(found, [format!("sink({expected})")], "{source}");
+    }
+}
+
+/// Stripped files don't keep the name, but `_ENV` is always the first upvalue.
+#[test]
+fn the_table_of_globals_keeps_its_name_in_a_stripped_file() {
+    let source = "sink(_ENV); local other = {}; function f(x) sink(x or _ENV, other) end";
+    for stripped in [false, true] {
+        let chunk = compile_and_parse_lua54(source, stripped).expect("required official Lua 5.4");
+        let found = descriptions(list_calls(&chunk, &["sink".to_string()], false));
+        assert_eq!(found[0], "sink(_ENV)");
+        assert!(
+            found[1].starts_with("sink(<_ENV | param[0]>, "),
+            "{found:?}"
+        );
+    }
 }
 
 #[test]
@@ -34,18 +87,19 @@ fn arguments_are_described_in_lua_terms() {
             "sink('a\\n', 1.5, true, nil)",
             r#"sink("a\n", 1.5, true, nil)"#,
         ),
-        ("sink(x.y['a b'][2])", r#"sink(x.y["a b"][2.0])"#),
-        ("sink(-x + #y * 2, not z)", "sink((-x + (#y * 2.0)), not z)"),
+        ("sink(x.y['a b'][2])", r#"sink(x.y["a b"][2])"#),
+        ("sink(-x + #y * 2, not z)", "sink((-x + (#y * 2)), not z)"),
         ("sink('rm ' .. x .. ' -f')", r#"sink("rm " .. x .. " -f")"#),
-        ("sink(('ls %s'):format(x))", r#"sink("ls %s":format(x))"#),
-        ("sink(x:y(1))", "sink(x:y(1.0))"),
-        ("sink(f(1), g(h(2)))", "sink(f(1.0), g(h(2.0)))"),
-        ("sink(1, f())", "sink(1.0, f())"),
+        ("sink(('ls %s'):format(x))", r#"sink(("ls %s"):format(x))"#),
+        ("sink('a' .. 'b' .. x .. 'c')", r#"sink("ab" .. x .. "c")"#),
+        ("sink(x:y(1))", "sink(x:y(1))"),
+        ("sink(f(1), g(h(2)))", "sink(f(1), g(h(2)))"),
+        ("sink(1, f())", "sink(1, f())"),
         ("local a, b = f() sink(b)", "sink(f()<result 2>)"),
         ("sink(...)", "sink(...)"),
-        ("sink(1, ...)", "sink(1.0, ...)"),
-        ("sink({x, 'b', f(1)})", r#"sink({x, "b", f(1.0)})"#),
-        ("sink({f(1), g(2), ...})", "sink({f(1.0), g(2.0), ...})"),
+        ("sink(1, ...)", "sink(1, ...)"),
+        ("sink({x, 'b', f(1)})", r#"sink({x, "b", f(1)})"#),
+        ("sink({f(1), g(2), ...})", "sink({f(1), g(2), ...})"),
         ("sink({}, {'a'})", r#"sink({}, {"a"})"#),
         ("sink({{'a'}, {'b'}})", r#"sink({{"a"}, {"b"}})"#),
         ("sink({cmd = x})", "sink({cmd = x})"),
@@ -54,10 +108,7 @@ fn arguments_are_described_in_lua_terms() {
             "sink(require(\"os\").execute)",
         ),
         ("sink(function() end)", "sink(function 0/0)"),
-        (
-            "local a = 1 if x then a = 2 end sink(a)",
-            "sink(<1.0 | 2.0>)",
-        ),
+        ("local a = 1 if x then a = 2 end sink(a)", "sink(<1 | 2>)"),
     ] {
         assert_eq!(sinks(source), [expected], "{source}");
     }
@@ -71,6 +122,332 @@ fn arguments_are_described_in_lua_terms() {
     );
 }
 
+/// Two programs that do different things must not look the same.
+#[test]
+fn an_expression_keeps_the_parentheses_it_needs() {
+    for source in [
+        "sink((a .. b):gsub(c, d))",
+        "sink(a .. b:gsub(c, d))",
+        "sink((a .. b).c)",
+        "sink((a .. b)(c))",
+        "sink(((a .. b) + c))",
+        "sink(#(a .. b))",
+        "sink(#a .. b)",
+        "sink((#a).b)",
+        "sink(#a.b)",
+        "sink(-(a .. b))",
+        "sink(-(-a))",
+        "sink(not not a)",
+        "sink(((-a) ^ b))",
+        "sink(-(a ^ b))",
+        "sink((-a + b))",
+        "sink(({a})[1])",
+        "sink((nil).a)",
+        "sink((a + (b .. c)))",
+        "sink(((-2) ^ a))",
+        "sink((2 ^ -a))",
+        "sink((a .. b) .. c)",
+        "sink(((a .. b) .. c) .. d)",
+        "sink(a .. b .. c)",
+    ] {
+        let older = compile_and_parse_lua51(source, true).expect("required official Lua 5.1");
+        let newer = compile_and_parse_lua54(source, true).expect("required official Lua 5.4");
+        for chunk in [older, newer] {
+            assert_eq!(expressions(&chunk).last().unwrap(), source);
+        }
+    }
+    // Both branches give the same text, so it stands for one value.
+    let joined = r#"local s if a then s = "a" .. "b" .. x else s = "ab" .. x end "#;
+    let counted = "local n if a then n = #a else n = #a end ";
+    let negative = "local n if a then n = -1 else n = -1 end ";
+    let cases = [
+        (
+            joined,
+            "sink(s:gsub(c, d))",
+            r#"sink(("ab" .. x):gsub(c, d))"#,
+        ),
+        (joined, "sink(#s)", r#"sink(#("ab" .. x))"#),
+        (joined, "sink(s + 1)", r#"sink((("ab" .. x) + 1))"#),
+        (joined, "sink(s .. c)", r#"sink(("ab" .. x) .. c)"#),
+        (joined, "sink(s)", r#"sink("ab" .. x)"#),
+        (counted, "sink(n ^ b)", "sink(((#a) ^ b))"),
+        (counted, "sink(n:c())", "sink((#a):c())"),
+        (negative, "sink(-n)", "sink(-(-1))"),
+        (negative, "sink(n ^ b)", "sink(((-1) ^ b))"),
+        ("local n = -1 ", "sink(-n, b)", "sink(-(-1), b)"),
+        (
+            "local function f() end ",
+            "sink(f.a)",
+            "sink((function 0/0).a)",
+        ),
+    ];
+    for (setup, call, expected) in cases {
+        let source = format!("{setup}{call}");
+        let older = compile_and_parse_lua51(&source, true).expect("required official Lua 5.1");
+        let newer = compile_and_parse_lua54(&source, true).expect("required official Lua 5.4");
+        for chunk in [older, newer] {
+            assert_eq!(expressions(&chunk).last().unwrap(), expected, "{source}");
+        }
+    }
+}
+
+/// Choices inside choices have more texts than anyone can read, so a description looks at only
+/// so many values.
+#[test]
+fn many_choices_inside_operators_are_cut_short() {
+    let step = "if a then t = t - 1 end t = g(t + t, 7) ";
+    let source = format!("local t = f(a) {} sink(t)", step.repeat(12));
+    let start = std::time::Instant::now();
+    let chunk = compile_and_parse_lua51(&source, true).expect("required official Lua 5.1");
+    assert!(!expressions(&chunk).is_empty());
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+}
+
+/// A `__newindex`, `__index` or operator of another value may change a table that it is given.
+#[test]
+fn tables_that_a_metamethod_was_given_are_not_described() {
+    let kept = r#"sink({"a"})"#;
+    let assert_unknown = |source: &str| {
+        for chunk in [
+            compile_and_parse_lua51(source, true).expect("required official Lua 5.1"),
+            compile_and_parse_lua54(source, true).expect("required official Lua 5.4"),
+        ] {
+            let shown = expressions(&chunk).pop().unwrap();
+            assert!(shown.starts_with("sink("), "{source}: {shown}");
+            assert_ne!(shown, kept, "{source}");
+        }
+    };
+    let assert_unknown_inside = |source: &str| {
+        for shown in sinks(source) {
+            assert!(!shown.contains(r#""a""#), "{source}: {shown}");
+        }
+    };
+    let given = [
+        "o.k = t",
+        "o[t] = 1",
+        "local x = o[t]",
+        "local x = o + t",
+        "local x = o .. t",
+        "local x = o < t",
+        "G = t",
+        "local u = {} f(u) u.k = t",
+        "local u = {} G = u u.k = t",
+        "local u, v = {}, {} v.u = u f(v) u.k = t",
+        "local u, v = {}, {} v.u = u f(v.u) u.k = t",
+        "local u = {} local function g() return u end g() u.k = t",
+        "local u = {k = t} o.u = u",
+        "local u = f() u.k = t",
+        "local u = ... u.k = t",
+        "for _, u in f() do u.k = t end",
+        "local u = {} u:init() u.k = t",
+        "local v = {k = t} local x = o + v.k",
+        "local v = {t} local x = o + v[1]",
+        "local v = {k = t} o.k = v.k",
+        "local u = t if b then u = b end local x = o + u",
+        "local u = t u = b or u local x = o + u",
+        "local u = t u = b and u local x = o[u]",
+        "local x = t < 1",
+        "local x = 1 >= t",
+        // The metamethod finds the table by itself.
+        "local function g() return t end local x = o + 1",
+        "local function g() return t end local x = o.k",
+        "local function g() return t end local x = global",
+        "local g = {function() return t end} local x = -o",
+        "local u = {t} local w = {u} o.k = w local x = #o",
+    ];
+    // Reading the global `sink` can run a metamethod too, so the call is also made without.
+    for code in given {
+        for (named, sink) in [("local o = o", "sink"), ("local o, s = o, sink", "s")] {
+            assert_unknown(&format!("{named} local t = {{'a'}} {code} {sink}(t)"));
+        }
+    }
+    // What the table goes into was there before, and may be one of several things.
+    for (before, code) in [
+        ("local u = o or {}", "u.k = t"),
+        ("local u = {} if b then u = o end", "u.k = t"),
+        ("local u if b then u = {} else u = o end", "u.k = t"),
+        ("local u = {} for i = 1, 2 do u.k = 1 u = o end", "u.k = t"),
+        ("local u = {} f(u)", "u.k = t"),
+        ("local u = {} f(u) local v = u", "v.k = t"),
+        ("local u = {} local x = o + u", "u.k = t"),
+        ("local u = {} local v = b or u", "u.k = t local x = o + v"),
+        ("local u = {} local v = u or b", "u.k = t local x = o + v"),
+        ("local u = {} local v = b and u", "u.k = t local x = o[v]"),
+        ("local u = {{}} local v = u[1]", "v.k = t local x = o + u"),
+        ("local u = {{}} local v = u[1] f(u)", "v.k = t"),
+        ("local u = {m = f} u:m()", "u.k = t"),
+        (
+            "local u = {} local g = function() return u end g()",
+            "u.k = t",
+        ),
+        (
+            "local u local g = function() return u end g()",
+            "u = t local x = #o",
+        ),
+        (
+            "",
+            "do local u local g = function() return u end g(g) u = t end local x = -o",
+        ),
+    ] {
+        assert_unknown(&format!(
+            "local o, s = o, sink {before} local t = {{'a'}} {code} s(t)"
+        ));
+    }
+    // The same for a table inside the one that is shown.
+    for (setup, code) in [
+        ("local u = {t}", "local x = o + t"),
+        ("local u = {k = t}", "local x = o[t]"),
+        ("local u = {k = t}", "o.k = t"),
+        ("local v = {t} local u = {v}", "local x = o .. t"),
+        ("local u = {t}", "local x = o + u[1]"),
+        // Another table has it too.
+        ("local u, w = {t}, {t}", "local x = o + w"),
+        ("local u, w = {t}, {} local x = o + w", "w.k = t"),
+        (
+            "local u, w = {t}, {} for i = 1, 2 do w = {w, t} end",
+            "local x = o + w",
+        ),
+        // In a table, its own `SELF` gives it out.
+        ("local u = {t, m = f}", "local x = o + u:m()"),
+    ] {
+        let source = format!("local o = o local t = {{'a'}} {setup} {code} sink(u)");
+        for chunk in [
+            compile_and_parse_lua51(&source, true).expect("required official Lua 5.1"),
+            compile_and_parse_lua54(&source, true).expect("required official Lua 5.4"),
+        ] {
+            let shown = expressions(&chunk).pop().unwrap();
+            assert!(!shown.contains(r#""a""#), "{source}: {shown}");
+        }
+    }
+    // The register that gets a table from inside another one had that other one.
+    for from in ["u[1]", "u.k"] {
+        assert_unknown_inside(&format!(
+            "local v function F() local o, s, u = o, sink
+            do local t = {{'a'}} u = {{t, k = t}} v = t end
+            local x, y, z = 1, 2, 3 u = {from} local w = o + 1 s(u) end"
+        ));
+    }
+    // By way of a variable of an outer function.
+    for code in [
+        "v = {k = t} local x = o + v.k",
+        "v = t local x = o + 1",
+        "v.k = t local x = o + v.k",
+    ] {
+        let source =
+            format!("local v = {{}} function F() local t = {{'a'}} {code} sink(t) end F()");
+        for found in sinks(&source) {
+            assert_ne!(found, kept, "{source}");
+        }
+    }
+    // A table without a metatable, and what looks at the table alone.
+    let kept_by = [
+        "local u = {} u.k = t",
+        "local u = {} f() u.k = t",
+        "local u = {{}, t}",
+        "local u, v = {}, {} v.u = u u.k = t",
+        "local x = #t",
+        "local x = not t",
+        "o.k = 1",
+        "local x = o + 1 local y = global",
+        "local u = {t} local v = u[1] local x = o + 1",
+        "local u = {} u.k = t local x = o.k",
+        "do local v = 1 f(function() return v end) end local x = o + 1",
+    ];
+    for code in kept_by {
+        let source = format!("local o = o local t = {{'a'}} {code} sink(t)");
+        assert_eq!(sinks(&source), [kept], "{source}");
+    }
+    for source in [
+        // A closure had a variable in the register that the table gets.
+        "local o = o do local v = 1 f(function() return v end) end local t = {'a'} local x = o + 1 sink(t)",
+        "local o = o local u if b then u = {} else u = {1} end local t = {'a'} u.k = t local x = o + 1 sink(t)",
+    ] {
+        assert_eq!(sinks(source), [kept], "{source}");
+    }
+}
+
+/// Bytecode that `luac` would not write can use a register that held a new table before.
+#[test]
+fn a_register_that_held_a_new_table_may_hold_another_value() {
+    type Code = fn(&dyn Fn(&str) -> u32) -> Vec<u32>;
+    let cases: [Code; 4] = [
+        // A register copied to itself, whose table a global has.
+        |k| {
+            vec![
+                Raw::encode_iabc(Op::NewTable, 1, 0, 0),
+                Raw::encode_iabx(Op::SetGlobal, 1, k("o")),
+                Raw::encode_iabc(Op::Move, 1, 1, 0),
+            ]
+        },
+        // The test leaves `o` in R(1).
+        |k| {
+            vec![
+                Raw::encode_iabc(Op::NewTable, 2, 0, 0),
+                Raw::encode_iabx(Op::GetGlobal, 1, k("o")),
+                Raw::encode_iabc(Op::TestSet, 1, 2, 0),
+                Raw::encode_iasbx(Op::Jmp, 0, 0),
+            ]
+        },
+        // `__concat` returns something that stays in R(1).
+        |k| {
+            vec![
+                Raw::encode_iabc(Op::NewTable, 1, 0, 0),
+                Raw::encode_iabx(Op::GetGlobal, 2, k("o")),
+                Raw::encode_iabc(Op::Concat, 3, 1, 2),
+            ]
+        },
+        // The function called uses R(1) for its own values.
+        |k| {
+            vec![
+                Raw::encode_iabx(Op::GetGlobal, 0, k("f")),
+                Raw::encode_iabc(Op::NewTable, 1, 0, 0),
+                Raw::encode_iabc(Op::Call, 0, 1, 1),
+            ]
+        },
+    ];
+    for (case, setup) in cases.into_iter().enumerate() {
+        let chunk = chunk_with(&["a", "o", "f", "sink", "k"], |k| {
+            let mut code = setup(k);
+            code.extend([
+                Raw::encode_iabx(Op::GetGlobal, 4, k("sink")),
+                Raw::encode_iabc(Op::NewTable, 5, 1, 0),
+                Raw::encode_iabx(Op::LoadK, 6, k("a")),
+                Raw::encode_iabc(Op::SetList, 5, 1, 1),
+                Raw::encode_iabc(Op::SetTable, 1, 256 + k("k") as u16, 5),
+                Raw::encode_iabc(Op::Call, 4, 2, 1),
+                Raw::encode_iabc(Op::Return, 0, 1, 0),
+            ]);
+            code
+        });
+        let shown = expressions(&chunk).pop().unwrap();
+        assert!(
+            shown.starts_with("sink(") && !shown.contains(r#""a""#),
+            "{case}: {shown}"
+        );
+    }
+}
+
+/// Lua 5.4 tells whole numbers apart that are the same as a float.
+#[test]
+fn large_whole_keys_are_not_the_same() {
+    let keys = |source: &str| {
+        let chunk = compile_and_parse_lua54(source, true).expect("required official Lua 5.4");
+        expressions(&chunk).pop().unwrap()
+    };
+    assert_eq!(
+        keys("sink({[9007199254740992] = 'a', [9007199254740993] = 'b'})"),
+        r#"sink({[9007199254740992] = "a", [9007199254740993] = "b"})"#
+    );
+    assert_eq!(
+        keys("sink({[9007199254740993] = 'a', [9007199254740992.0] = 'b'})"),
+        r#"sink({[9007199254740993] = "a", [9007199254740992.0] = "b"})"#
+    );
+    assert_eq!(
+        keys("sink({[2] = 'a', [2.0] = 'b'})"),
+        r#"sink({[2.0] = "b"})"#
+    );
+}
+
 /// A call may change any table it can reach, so only a table nobody else holds keeps its
 /// contents.
 #[test]
@@ -81,11 +458,13 @@ fn tables_that_a_call_could_change_are_not_described() {
     assert_eq!(sinks("local t = {'a', (f())} sink(t)"), [kept]);
     let kept = r#"sink({"a"})"#;
     assert_eq!(sinks("local t = {'a'} G.x = 1 sink(t)"), [kept]);
+    // Nothing but this function's own registers holds the table.
+    assert_eq!(sinks("local t = {'a'} local u = t f() sink(t)"), [kept]);
+    assert_eq!(sinks("local t = {'a'} local n = t.x f() sink(t)"), [kept]);
     for source in [
         "local t = {'a'} g(t) sink(t)",
         "local t = {'a'} G = t f() sink(t)",
         "local t = {'a'} G.t = t f() sink(t)",
-        "local t = {'a'} local u = t f() sink(t)",
         "local t = {'a'} local u = {t} f() sink(t)",
         "local t = {'a'} local function g() t[1] = 'b' end g() sink(t)",
         "local t = {'a'} up = function() return t end f() sink(t)",
@@ -96,7 +475,6 @@ fn tables_that_a_call_could_change_are_not_described() {
         "local t = {'a'} for _, v in pairs(t) do end f() sink(t)",
         "local t = {'a'} t[1] = 'b' f() sink(t)",
         "local t = {'a'} t[x] = t f() sink(t)",
-        "local t = {'a'} local n = t.x f() sink(t)",
         "local t = {'a'} local o = {t} o[1][1] = 'b' sink(t)",
         "local t = {'a'} local o = {k = t} o.k[1] = 'b' sink(t)",
         "local t = {'a'} G = t G[1] = 'b' sink(t)",
@@ -138,13 +516,13 @@ fn tables_that_a_call_could_change_are_not_described() {
     let [kept] = &sinks(&format!("sink({{'a', {rest} (f())}})"))[..] else {
         panic!()
     };
-    assert!(kept.starts_with(r#"sink({"a", 1.0"#) && kept.ends_with("f()})"));
+    assert!(kept.starts_with(r#"sink({"a", 1"#) && kept.ends_with("f()})"));
     let source = format!("local i = {{'a'}} G = i sink({{i, {rest} (f())}})");
     let [changed] = &sinks(&source)[..] else {
         panic!()
     };
     assert!(
-        changed.starts_with("sink({<unsupported-value>, 1.0"),
+        changed.starts_with("sink({<unsupported-value>, 1"),
         "{changed}"
     );
 }
@@ -203,56 +581,56 @@ fn functions_without_a_name_are_described() {
     for (source, expected, reason, matched) in [
         (
             "function f(a) a(1) end",
-            "param[0](1.0)",
+            "param[0](1)",
             Some("parameter"),
             None,
         ),
         (
             "function f(a) return function() a(1) end end",
-            "0/0:param[0](1.0)",
+            "0/0:param[0](1)",
             Some("parameter"),
             None,
         ),
-        ("g()(1)", "g()(1.0)", Some("call-result"), None),
+        ("g()(1)", "g()(1)", Some("call-result"), None),
         (
             "local r = x and os.execute or io.popen r(1)",
-            "<io.popen | os.execute>(1.0)",
+            "<io.popen | os.execute>(1)",
             None,
             Some(OneOf),
         ),
         (
             "local r = x and y or io.popen r(1)",
-            "<y | io.popen>(1.0)",
+            "<io.popen | y>(1)",
             None,
             None,
         ),
         (
             "function f(a) local r = x and a or os.execute r(1) end",
-            "<param[0] | os.execute>(1.0)",
+            "<os.execute | param[0]>(1)",
             Some("parameter"),
             Some(OneOf),
         ),
         (
             "function f(a) local r = x and a.execute or y r(1) end",
-            "<y | param[0].execute>(1.0)",
+            "<param[0].execute | y>(1)",
             None,
             Some(LastPart),
         ),
         (
             "local r = x and os or io r.execute(1)",
-            "<io | os>.execute(1.0)",
+            "<io | os>.execute(1)",
             None,
             Some(OneOf),
         ),
         (
             "local r = x and io or nixio r.execute(1)",
-            "<io | nixio>.execute(1.0)",
+            "<io | nixio>.execute(1)",
             None,
             None,
         ),
         (
             "function f(a) a.b.execute(1) end",
-            "param[0].b.execute(1.0)",
+            "param[0].b.execute(1)",
             None,
             Some(LastPart),
         ),
@@ -285,6 +663,16 @@ fn functions_without_a_name_are_described() {
 /// A valid chunk with these strings as constants and this code. `code` gets each string's
 /// constant number.
 fn chunk_with(strings: &[&str], code: impl Fn(&dyn Fn(&str) -> u32) -> Vec<u32>) -> Chunk {
+    let chunk = unchecked_chunk_with(strings, code);
+    let (verdict, problems) = validate_chunk_lua51(&chunk);
+    assert_eq!(verdict, Verdict::ValidForParser, "{problems:?}");
+    chunk
+}
+
+fn unchecked_chunk_with(
+    strings: &[&str],
+    code: impl Fn(&dyn Fn(&str) -> u32) -> Vec<u32>,
+) -> Chunk {
     // The nested function captures R(0), for the test that needs a closure.
     let quoted: Vec<String> = strings.iter().map(|s| format!("{s:?}")).collect();
     let source = format!(
@@ -310,8 +698,6 @@ fn chunk_with(strings: &[&str], code: impl Fn(&dyn Fn(&str) -> u32) -> Vec<u32>)
             word
         })
         .collect();
-    let (verdict, problems) = validate_chunk_lua51(&chunk);
-    assert_eq!(verdict, Verdict::ValidForParser, "{problems:?}");
     chunk
 }
 
@@ -390,7 +776,7 @@ fn an_argument_is_hidden_only_when_the_method_lookup_supplied_it() {
                 let method = abc(Op::SelfOp, 0, 0, 256 + k("a b") as u16);
                 vec![object, method, call, ret]
             },
-            r#"nil["a b"](nil)"#,
+            r#"(nil)["a b"](nil)"#,
         ),
         (
             &|k| {
@@ -404,7 +790,7 @@ fn an_argument_is_hidden_only_when_the_method_lookup_supplied_it() {
                 ];
                 [&[object, method][..], &copied].concat()
             },
-            r#"nil.execute("id")"#,
+            r#"(nil).execute("id")"#,
         ),
     ];
     for (code, expected) in cases {
@@ -430,23 +816,28 @@ fn loop_variables_are_described_by_what_the_loop_goes_over() {
         ),
         (
             "for i = 1, #t do sink(i) end",
-            "sink(<number from 1.0 to #t>)",
+            "sink(<number from 1 to #t>)",
         ),
         (
             "for i = 9, x, -2 do g() sink(i) end",
-            "sink(<number from 9.0 to x by -2.0>)",
+            "sink(<number from 9 to x by -2>)",
         ),
         (
             "for i = 1, 2 do for j = i, 3 do g() end sink(i) end",
-            "sink(<number from 1.0 to 2.0>)",
+            "sink(<number from 1 to 2>)",
+        ),
+        // The outer loop changes where the inner one starts.
+        (
+            "local s = 1 while x do for i = s, 9 do sink(i) end s = 2 end",
+            "sink(<number from <1 | 2> to 9>)",
         ),
         (
             "local v for _, w in ipairs(t) do v = w end sink(v)",
-            "sink(<nil | <item 2 of ipairs(t)>>)",
+            "sink(<<item 2 of ipairs(t)> | nil>)",
         ),
         (
             "local s = 1 while x do for i = s, 9 do sink(i) end s = 2 end",
-            "sink(<number from <1.0 | 2.0> to 9.0>)",
+            "sink(<number from <1 | 2> to 9>)",
         ),
         // The iterator is called each time round and could change the table.
         (
@@ -455,16 +846,16 @@ fn loop_variables_are_described_by_what_the_loop_goes_over() {
         ),
         (
             "local x if y then x = 'a' end sink(x)",
-            r#"sink(<nil | "a">)"#,
-        ),
-        // Lua 5.1 puts a table called `arg` after the parameters.
-        (
-            "function f(...) sink(arg) end",
-            "sink(<missing-definition>)",
+            r#"sink(<"a" | nil>)"#,
         ),
     ] {
         assert_eq!(sinks(source), [expected], "{source}");
     }
+    // Lua 5.1 puts a table called `arg` after the parameters. In 5.4 it is a global.
+    assert_eq!(
+        sinks_lua51("function f(...) sink(arg) end"),
+        ["sink(<missing-definition>)"]
+    );
     let listing = list("for _, f in ipairs(t) do f(x) end", &["os.execute"]);
     let unnamed: Vec<_> = listing.unnamed.into_iter().collect();
     assert_eq!(unnamed, [("loop-variable".to_string(), 1)]);
@@ -502,7 +893,7 @@ fn a_numeric_loop_that_never_runs_leaves_its_variable_alone() {
 fn loops_that_a_compiler_would_not_write_are_not_misdescribed() {
     let strings = ["sink", "x", "y", "1"];
     type Code = fn(&dyn Fn(&str) -> u32) -> Vec<u32>;
-    let cases: [(Code, &str); 9] = [
+    let cases: [(Code, &str); 11] = [
         // `FORPREP` leaves the start minus the step in the counter.
         (
             |k| {
@@ -588,6 +979,32 @@ fn loops_that_a_compiler_would_not_write_are_not_misdescribed() {
                 ]
             },
             "sink(<overwritten>)",
+        ),
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("x")),
+                    Raw::encode_iabx(Op::LoadK, 1, k("1")),
+                    Raw::encode_iabc(Op::Concat, 2, 0, 1),
+                    Raw::encode_iabc(Op::Call, 0, 1, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            "<overwritten>()",
+        ),
+        // `SELF` copies the table over its key.
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("sink")),
+                    Raw::encode_iabx(Op::GetGlobal, 4, k("x")),
+                    Raw::encode_iabx(Op::LoadK, 2, k("y")),
+                    Raw::encode_iabc(Op::SelfOp, 1, 4, 2),
+                    Raw::encode_iabc(Op::Call, 0, 2, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            "sink(<dynamic-key>)",
         ),
         // `SELF` copies the mark that `FORPREP` left in R(1) over the step in R(2).
         (
@@ -677,7 +1094,7 @@ fn a_captured_variable_changed_in_place_is_not_known() {
         );
         let mut chunk = compile_and_parse_lua51(&source, true).unwrap();
         let known = expressions(&chunk);
-        assert_eq!(known, ["sink(1.0)"], "{source}");
+        assert_eq!(known, ["sink(1)"], "{source}");
         let is_concat = |word: u32| word & 0x3f == Raw::encode_iabc(Op::Concat, 0, 0, 0);
         let words = &mut chunk.main_proto.instructions;
         let concat = words.iter_mut().find(|word| is_concat(word.raw_word));
@@ -756,6 +1173,80 @@ fn registers_outside_the_result_are_not_kept_after_they_change() {
     }
 }
 
+/// Lua 5.4 returns after a tail call, and keeps its counts in other bits than Lua 5.1.
+#[test]
+fn a_tail_call_of_lua54_hides_nothing() {
+    let source = "local x = 'a' sink(x) return f(x, 1, 2, 3)";
+    let chunk = compile_and_parse_lua54(source, true).expect("required official Lua 5.4");
+    assert_eq!(expressions(&chunk), [r#"sink("a")"#, r#"f("a", 1, 2, 3)"#]);
+}
+
+/// After a generic loop ends, its variables hold what the iterator left there.
+#[test]
+fn loop_variables_are_unknown_after_the_loop() {
+    let strings = ["pairs", "x", "sink"];
+    let after = |body: &[u32], back: i32| {
+        let chunk = chunk_with(&strings, |k| {
+            let mut code = vec![
+                Raw::encode_iabx(Op::GetGlobal, 0, k("pairs")),
+                Raw::encode_iabx(Op::GetGlobal, 1, k("x")),
+                Raw::encode_iabc(Op::Call, 0, 2, 4),
+                Raw::encode_iasbx(Op::Jmp, 0, body.len() as i32),
+            ];
+            code.extend(body);
+            code.extend([
+                Raw::encode_iabc(Op::TForLoop, 0, 0, 2),
+                Raw::encode_iasbx(Op::Jmp, 0, back),
+                Raw::encode_iabx(Op::GetGlobal, 5, k("sink")),
+                Raw::encode_iabc(Op::Move, 6, 4, 0),
+                Raw::encode_iabc(Op::Call, 5, 2, 1),
+                Raw::encode_iabc(Op::Return, 0, 1, 0),
+            ]);
+            code
+        });
+        expressions(&chunk).pop().unwrap()
+    };
+    assert_eq!(after(&[], -2), "sink(<overwritten>)");
+    // The body is a `break`, which leaves the loop with the variables set.
+    let leave = Raw::encode_iasbx(Op::Jmp, 0, 2);
+    assert_eq!(after(&[leave], -3), "sink(<overwritten>)");
+}
+
+/// `CONCAT` joins its operands where they are, so a function or method there is gone.
+#[test]
+fn a_function_that_was_joined_over_has_no_name() {
+    let strings = ["f", "a", "m"];
+    let joined = Raw::encode_iabc(Op::Concat, 5, 0, 1);
+    let kept = Raw::encode_iabc(Op::Concat, 5, 3, 4);
+    type Lookup = fn(&dyn Fn(&str) -> u32) -> Vec<u32>;
+    let called = |lookup: Lookup, concat: u32, args: u16| {
+        let chunk = chunk_with(&strings, |k| {
+            let mut code = lookup(k);
+            code.extend([
+                Raw::encode_iabx(Op::LoadK, 3, k("a")),
+                Raw::encode_iabx(Op::LoadK, 4, k("a")),
+                concat,
+                Raw::encode_iabc(Op::Call, 0, args, 1),
+                Raw::encode_iabc(Op::Return, 0, 1, 0),
+            ]);
+            code
+        });
+        expressions(&chunk).pop().unwrap()
+    };
+    let function: Lookup = |k| vec![Raw::encode_iabx(Op::GetGlobal, 0, k("f"))];
+    assert_eq!(called(function, kept, 1), "f()");
+    assert_eq!(called(function, joined, 1), "<overwritten>()");
+    let method: Lookup = |k| {
+        vec![
+            Raw::encode_iabx(Op::GetGlobal, 0, k("a")),
+            Raw::encode_iabc(Op::SelfOp, 0, 0, 256 + k("m") as u16),
+        ]
+    };
+    assert_eq!(called(method, kept, 2), "a:m()");
+    let shown = called(method, joined, 2);
+    assert!(!shown.contains(":m"), "{shown}");
+}
+
 /// A C function called with `TAILCALL` can leave Lua too little stack, whatever number of results
 /// the instruction asks for. The next open call or metamethod then overwrites registers in use.
 #[test]
@@ -830,8 +1321,8 @@ fn an_open_argument_list_keeps_its_fixed_arguments() {
     });
     assert_eq!(expressions(&chunk), ["f()", r#"sink("x", <overwritten>)"#]);
 
-    // A jump reaches the call without running the instruction before it.
-    let chunk = chunk_with(&["sink", "f"], |k| {
+    // A jump reaches the call without running the instruction before it, which `validate` refuses.
+    let chunk = unchecked_chunk_with(&["sink", "f"], |k| {
         vec![
             Raw::encode_iabx(Op::GetGlobal, 0, k("sink")),
             Raw::encode_iabx(Op::GetGlobal, 1, k("f")),
@@ -928,7 +1419,7 @@ fn a_table_stored_by_unusual_code_is_not_private() {
             abc(Op::Return, 0, 1, 0),
         ]
     });
-    // A second register holds the list while it is written, and then changes it.
+    // A second register holds the list while it is written, and then adds to it.
     let held = chunk_with(&["a", "b", "sink"], |k| {
         vec![
             abc(Op::NewTable, 0, 1, 0),
@@ -948,10 +1439,10 @@ fn a_table_stored_by_unusual_code_is_not_private() {
             abc(Op::NewTable, 0, 1, 0),
             abx(Op::LoadK, 1, k("a")),
             abc(Op::SetList, 0, 1, 1),
+            abc(Op::NewTable, 1, 0, 0),
             abx(Op::GetGlobal, 2, k("f")),
             abc(Op::Move, 3, 0, 0),
             abc(Op::TailCall, 2, 2, 0),
-            abc(Op::NewTable, 1, 0, 0),
             abc(Op::SetList, 1, 0, 1),
             abx(Op::GetGlobal, 1, k("sink")),
             abc(Op::Move, 2, 0, 0),
@@ -959,7 +1450,8 @@ fn a_table_stored_by_unusual_code_is_not_private() {
             abc(Op::Return, 0, 1, 0),
         ]
     });
-    for chunk in [stored, captured, copied, rewritten, late, held, tail] {
+    assert_eq!(expressions(&held).pop().unwrap(), r#"sink({"a", a = "b"})"#);
+    for chunk in [stored, captured, copied, rewritten, late, tail] {
         let last = expressions(&chunk).pop().unwrap();
         assert!(
             last.starts_with("sink(") && !last.contains("\"a\""),
@@ -973,21 +1465,151 @@ fn a_table_stored_by_unusual_code_is_not_private() {
 fn a_table_that_holds_itself_is_not_described_inside() {
     assert_eq!(
         sinks("local t = {} local o = {t} t.k = o t.x = 'a' sink(t)"),
-        [r#"sink({k = {<unsupported-value>}, x = "a", <more>})"#]
+        [r#"sink({k = {<unsupported-value>}, x = "a"})"#]
     );
     assert_eq!(
         sinks("local i = {} local t = {i, 'a'} local function g() return t end i.k = 1 sink(t)"),
-        [r#"sink({<unsupported-value>, "a"})"#]
+        // Reading the global `sink` can run a metamethod, which can call `g`.
+        ["sink(<unsupported-value>)"]
     );
     assert_eq!(
         sinks("local i = {} local t = {i, x and 'v' or 'q', 'a'} i.k = 1 sink(t)"),
-        [r#"sink({<unsupported-value>, <"v" | "q">, "a"})"#]
+        [r#"sink({<unsupported-value>, <"q" | "v">, "a"})"#]
     );
     // Writing one table leaves another that nothing else refers to as it was.
     assert_eq!(
         sinks("local t = {'a', x or y} local o = {} o.k = 1 o.l = 2 sink(t, o)"),
-        [r#"sink({"a", <x | y>}, {k = 1.0, l = 2.0})"#]
+        [r#"sink({"a", <x | y>}, {k = 1, l = 2})"#]
     );
+}
+
+/// A list with named fields, and tables inside tables, on both versions.
+#[test]
+fn a_table_with_every_kind_of_field_is_described() {
+    for (source, expected) in [
+        ("sink({'a', nil, k = x})", r#"sink({"a", nil, k = x})"#),
+        ("sink({k = 1, 'a', f()})", r#"sink({"a", k = 1, <more>})"#),
+        // What the call returns may replace the third entry.
+        ("sink({[3] = 1, 'a', f()})", r#"sink({"a", <more>})"#),
+        ("local t = {'a'} t.k = 1 sink(t)", r#"sink({"a", k = 1})"#),
+        (
+            "sink({opts = {{'x', v = 1}, {}}, {n = {}}})",
+            r#"sink({{n = {}}, opts = {{"x", v = 1}, {}}})"#,
+        ),
+        // The table inside changes after it was stored.
+        (
+            "local u = {a = 1} local t = {k = u} u.a = 2 sink(t)",
+            "sink({k = <unsupported-value>})",
+        ),
+        (
+            "local t = {k = {a = 1}} t.k.a = 2 sink(t)",
+            "sink({k = <unsupported-value>})",
+        ),
+        (
+            "local t = {k = {a = 1}, 'a'} f() sink(t)",
+            r#"sink({"a", k = <unsupported-value>})"#,
+        ),
+        (
+            "local t = {'a', k = 1} f(t) sink(t)",
+            "sink(<unsupported-value>)",
+        ),
+    ] {
+        let older = compile_and_parse_lua51(source, true).expect("required official Lua 5.1");
+        let newer = compile_and_parse_lua54(source, true).expect("required official Lua 5.4");
+        for chunk in [older, newer] {
+            let found = expressions(&chunk);
+            assert!(
+                found.iter().any(|call| call == expected),
+                "{source}: {found:?}"
+            );
+        }
+    }
+    // The fifty entries of a batch come after the fields written before it.
+    let entries = vec!["'a'"; 52].join(", ");
+    let shown = vec![r#""a""#; 52].join(", ");
+    assert_eq!(
+        sinks(&format!("sink({{{entries}, k = 1}})")),
+        [format!("sink({{{shown}, k = 1}})")]
+    );
+}
+
+/// The same code has to look the same wherever it is and however its branches are laid out, so
+/// that the calls of a decompiled file can be compared with those of the original.
+#[test]
+fn a_call_is_described_the_same_way_in_equivalent_code() {
+    for (one, other, expected) in [
+        // The second closure captures a later variable in the register of the first call.
+        (
+            "local c = new() c:each(1) do local z = 1 g(function() return z end) end sink(c)",
+            "local c = new() c:each(1) do local z = 1 g(z) end sink(c)",
+            "new():each(1)",
+        ),
+        (
+            "local n if x then n = 'b' else n = 'a' end sink(n)",
+            "local n if not x then n = 'a' else n = 'b' end sink(n)",
+            r#"sink(<"a" | "b">)"#,
+        ),
+        (
+            "local n = 'a' while x do n = f(n) end sink(n)",
+            "g() local n = 'a' while x do n = f(n) end sink(n)",
+            r#"sink(<"a" | f(<"a" | f(…)>)>)"#,
+        ),
+        (
+            "sink({'a', 'b', k = 1})",
+            "local t = {} t[2] = 'b' t[1] = 'a' t.k = 1 sink(t)",
+            r#"sink({"a", "b", k = 1})"#,
+        ),
+        (
+            "sink({[10] = 'x', [9] = 'y', [-1] = 'z', k = 1})",
+            "local t = {k = 1} t[9] = 'y' t[-1] = 'z' t[10] = 'x' sink(t)",
+            r#"sink({[-1] = "z", [9] = "y", [10] = "x", k = 1})"#,
+        ),
+        (
+            "local s = f(...) local p = 1 while x do p = s:find('/', p) end sink(p)",
+            "local s, p = f(...), 1 while x do p = s:find('/', p) end sink(p)",
+            r#"sink(<1 | f(...):find("/", <1 | …:find(…)>)>)"#,
+        ),
+        (
+            "local p = 1 while x do p = s:find('/', p) end sink(p)",
+            "local p = 1 while x do local q = s:find('/', p) p = q end sink(p)",
+            r#"sink(<1 | s:find("/", <1 | s:find(…)>)>)"#,
+        ),
+    ] {
+        for source in [one, other] {
+            let older = compile_and_parse_lua51(source, true).expect("required official Lua 5.1");
+            let newer = compile_and_parse_lua54(source, true).expect("required official Lua 5.4");
+            for chunk in [older, newer] {
+                let found = expressions(&chunk);
+                assert!(found.iter().any(|call| call == expected), "{found:?}");
+            }
+        }
+    }
+}
+
+/// A closure that runs between the lookup and the call may have changed the object.
+#[test]
+fn a_method_call_needs_its_object_to_be_the_one_looked_up() {
+    let abc = Raw::encode_iabc;
+    let abx = Raw::encode_iabx;
+    // The nested function captures R(0).
+    let last_call = |register: u8| {
+        let chunk = chunk_with(&["x", "m"], |k| {
+            let wide = u16::from(register);
+            vec![
+                abx(Op::Closure, 4, 0),
+                abc(Op::Move, 0, 0, 0),
+                abx(Op::GetGlobal, register, k("x")),
+                abc(Op::SelfOp, register, wide, 256 + k("m") as u16),
+                abc(Op::Move, 5, 4, 0),
+                abc(Op::Call, 5, 1, 1),
+                abc(Op::Call, register, 2, 1),
+                abc(Op::Return, 0, 1, 0),
+            ]
+        });
+        expressions(&chunk).pop().unwrap()
+    };
+    assert_eq!(last_call(2), "x:m()");
+    assert!(!last_call(0).contains(":m("), "{}", last_call(0));
 }
 
 /// `0` and `-0` are the same key, so the second write replaces the first.
@@ -1019,7 +1641,7 @@ fn both_zeros_are_one_key() {
             is_inf: false,
         };
     }
-    assert_eq!(expressions(&chunk), [r#"sink({[0.0] = "b", <more>})"#]);
+    assert_eq!(expressions(&chunk), [r#"sink({[0] = "b"})"#]);
 }
 
 /// `{k = x, f()}` leaves its results in registers, where each is one value.
@@ -1094,12 +1716,12 @@ fn no_call_without_a_name_goes_uncounted() {
     let key = r#"x["a\nb\""](1)"#;
     assert_eq!(
         expressions(&compile_and_parse_lua51(key, true).unwrap()),
-        [r#"x["a\nb\""](1.0)"#]
+        [r#"x["a\nb\""](1)"#]
     );
     let both = "local m = c and a.exec or b.exec m(1)";
     assert_eq!(
         expressions(&compile_and_parse_lua51(both, true).unwrap()),
-        ["<a.exec | b.exec>(1.0)"]
+        ["<a.exec | b.exec>(1)"]
     );
 }
 
@@ -1137,10 +1759,10 @@ fn descriptions_are_bounded() {
     assert!(holds_text(&last[0]));
     let nested = format!("sink({}x{})", "f(".repeat(100), ")".repeat(100));
     let [one] = &sinks(&nested)[..] else { panic!() };
-    assert!(one.contains("<result of proto:0:pc:"), "{one}");
+    assert!(one.contains("f(f(f(…)))"), "{one}");
     // Each result feeds the next call twice, so a full description would have 2^40 parts.
     let doubling = "local a = x ".to_string() + &"a = f(a, a) ".repeat(40) + "sink(a)";
-    let [one] = &sinks(&doubling)[..] else {
+    let [one] = &sinks_lua51(&doubling)[..] else {
         panic!()
     };
     assert!(one.ends_with('…'), "{}", one.len());
@@ -1332,7 +1954,7 @@ fn unreadable_files_are_named_and_counted() {
     assert!(String::from_utf8(vague.stderr)
         .unwrap()
         .contains("Ambiguous"));
-    let other = run(&["calls", good, "--dialect", "lua5.4"]);
+    let other = run(&["calls", good, "--dialect", "lua5.3"]);
     assert_eq!(other.status.code(), Some(4));
 
     let schema = run(&["schema", "calls", "--schema-version", "2"]);
@@ -1442,6 +2064,29 @@ fn a_list_put_into_itself_is_not_described_inside() {
         ]
     });
     assert_eq!(expressions(&chunk), ["sink({<unsupported-value>})"]);
+}
+
+/// Two values stay two when only their ends differ, past where a description is cut.
+#[test]
+fn long_values_that_differ_at_the_end_are_two() {
+    let long = "a".repeat(2_100);
+    let found = sinks(&format!(
+        "local s if x then s = '{long}b' else s = '{long}c' end sink(s)"
+    ));
+    assert!(found[0].starts_with(r#"sink(<"aaa"#), "{}", &found[0][..20]);
+}
+
+/// A step of 1.0 makes a loop over whole numbers count in floats.
+#[test]
+fn a_float_step_of_a_lua54_loop_is_shown() {
+    for (step, expected) in [
+        (", 1", "sink(<number from 1 to 9>)"),
+        (", 1.0", "sink(<number from 1 to 9 by 1.0>)"),
+    ] {
+        let source = format!("for i = 1, 9{step} do sink(i) end");
+        let chunk = compile_and_parse_lua54(&source, true).expect("required official Lua 5.4");
+        assert_eq!(expressions(&chunk), [expected]);
+    }
 }
 
 #[test]

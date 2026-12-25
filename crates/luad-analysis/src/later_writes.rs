@@ -1,17 +1,22 @@
-//! Whether a register or upvalue may be written after a closure captures it.
+//! What may be written to a register after a closure captures it.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use luad_core::{EffectTarget, SemanticInstruction};
+use luad_core::{EffectTarget, SemanticInstruction, TypedOperand};
 
 use crate::call_frame::{changed_in_place, invalidation_start};
+use crate::closure_writes::ClosureWrites;
+use crate::value_view::{is_close, is_closure_binding};
 use crate::ControlFlowGraph;
 
-/// A set of `u8` register or upvalue indices.
+/// A set of `u8` register indices.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexSet([u128; 2]);
 
 impl IndexSet {
+    pub(crate) const EMPTY: Self = Self([0; 2]);
+    pub(crate) const ALL: Self = Self([u128::MAX; 2]);
+
     pub(crate) fn range(start: u8, end: u8) -> Self {
         // The bits below `end`, of the 128 from `first` on.
         let upto = |end: usize, first: usize| match end.saturating_sub(first) {
@@ -62,98 +67,125 @@ impl IndexSet {
     pub(crate) fn union(self, other: Self) -> Self {
         Self([self.0[0] | other.0[0], self.0[1] | other.0[1]])
     }
-}
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct WriteSet {
-    registers: IndexSet,
-    upvalues: IndexSet,
-}
-
-impl WriteSet {
-    fn of(instruction: &SemanticInstruction) -> Self {
-        let mut set = Self::default();
-        for write in &instruction.writes {
-            match write {
-                EffectTarget::Register { index } => set.add_registers(*index, *index),
-                EffectTarget::RegisterRange { start, end } => set.add_registers(*start, *end),
-                EffectTarget::RegisterRangeToTop { start } => set.add_registers(*start, u8::MAX),
-                EffectTarget::Upvalue { index, .. } => {
-                    set.upvalues = set.upvalues.union(IndexSet::range(*index, *index));
-                }
-                _ => {}
-            }
-        }
-        if let Some(start) = invalidation_start(instruction) {
-            set.add_registers(start, u8::MAX);
-        }
-        if let Some((start, end)) = changed_in_place(instruction) {
-            set.add_registers(start, end);
-        }
-        set
+    pub(crate) fn intersection(self, other: Self) -> Self {
+        Self([self.0[0] & other.0[0], self.0[1] & other.0[1]])
     }
 
-    fn add_registers(&mut self, start: u8, end: u8) {
-        self.registers = self.registers.union(IndexSet::range(start, end));
-    }
-
-    fn union(self, other: Self) -> Self {
-        Self {
-            registers: self.registers.union(other.registers),
-            upvalues: self.upvalues.union(other.upvalues),
-        }
+    pub(crate) fn complement(self) -> Self {
+        Self([!self.0[0], !self.0[1]])
     }
 }
 
-/// For every `CLOSURE` of one function, what any path from it may write.
+/// The registers that an instruction writes. A `CLOSURE` counts as writing what running the
+/// closure may assign to.
+fn registers_written(instruction: &SemanticInstruction, closures: &ClosureWrites) -> IndexSet {
+    let ranges = instruction.writes.iter().filter_map(|write| match write {
+        EffectTarget::Register { index } => Some((*index, *index)),
+        EffectTarget::RegisterRange { start, end } => Some((*start, *end)),
+        EffectTarget::RegisterRangeToTop { start } => Some((*start, u8::MAX)),
+        _ => None,
+    });
+    let cleared = invalidation_start(instruction).map(|start| (start, u8::MAX));
+    let changed = changed_in_place(instruction);
+    ranges.chain(cleared).chain(changed).fold(
+        closures.registers_written_by(instruction.pc),
+        |set, (start, end)| set.union(IndexSet::range(start, end)),
+    )
+}
+
+/// What a stretch of code may write, seen from a closure made before it.
+#[derive(Clone, Copy, Default)]
+struct Stretch {
+    writes: IndexSet,
+    /// The lowest register from which a `CLOSE` in the stretch ends captures.
+    closes_from: Option<u8>,
+}
+
+impl Stretch {
+    /// Put one more instruction in front of the stretch.
+    fn prepend(&mut self, instruction: &SemanticInstruction, closures: &ClosureWrites) {
+        if let (true, Some(TypedOperand::Register { index })) =
+            (is_close(instruction), instruction.operands.first())
+        {
+            self.writes = self.writes.below(*index);
+            let lowest = self.closes_from.map_or(*index, |from| from.min(*index));
+            self.closes_from = Some(lowest);
+        }
+        self.writes = self.writes.union(registers_written(instruction, closures));
+    }
+
+    /// The same, when code that may write `after` follows the stretch.
+    fn then(self, after: IndexSet) -> IndexSet {
+        let after = match self.closes_from {
+            Some(from) => after.below(from),
+            None => after,
+        };
+        self.writes.union(after)
+    }
+}
+
+/// For every `CLOSURE` of one function, what any path from it may write while the closure
+/// still shares the function's registers.
+///
+/// A `CLOSE` gives the closure its own copy of the variables from a register on, so what is
+/// written to those registers later belongs to other variables: the next ones in the register,
+/// or those of the next pass of a loop.
 ///
 /// Built once per function, so a capture costs a lookup instead of a scan of the function.
 pub(crate) struct LaterWrites {
-    after_closure: BTreeMap<usize, WriteSet>,
+    after_closure: BTreeMap<usize, IndexSet>,
 }
 
 impl LaterWrites {
-    /// `is_capture_descriptor` selects the pseudo-instructions after a `CLOSURE`, which write
-    /// nothing.
     pub(crate) fn new(
         instructions: &[SemanticInstruction],
         cfg: &ControlFlowGraph,
-        is_capture_descriptor: impl Fn(&SemanticInstruction) -> bool,
+        closures: &ClosureWrites,
     ) -> Self {
         let mut after_closure = BTreeMap::new();
         if !instructions.iter().any(is_closure) {
             return Self { after_closure };
         }
-        let writes = |pc: usize| match instructions.get(pc) {
-            Some(instruction) if !is_capture_descriptor(instruction) => WriteSet::of(instruction),
-            _ => WriteSet::default(),
+        let runs = |pc: usize| {
+            let instruction = instructions.get(pc)?;
+            // The words after a `CLOSURE` that name its captures write nothing.
+            (!is_closure_binding(instruction)).then_some(instruction)
         };
 
         let mut in_a_block = vec![false; instructions.len()];
-        let mut within: Vec<WriteSet> = Vec::with_capacity(cfg.blocks.len());
+        let mut within: Vec<Stretch> = Vec::with_capacity(cfg.blocks.len());
         for block in &cfg.blocks {
-            let mut set = WriteSet::default();
-            for &pc in &block.instruction_pcs {
-                set = set.union(writes(pc));
+            let mut stretch = Stretch::default();
+            for &pc in block.instruction_pcs.iter().rev() {
+                if let Some(instruction) = runs(pc) {
+                    stretch.prepend(instruction, closures);
+                }
                 if let Some(placed) = in_a_block.get_mut(pc) {
                     *placed = true;
                 }
             }
-            within.push(set);
+            within.push(stretch);
         }
         // An instruction outside every block may run at any time as far as the graph can tell.
         let unplaced = (0..instructions.len())
             .filter(|&pc| !in_a_block[pc])
-            .fold(WriteSet::default(), |set, pc| set.union(writes(pc)));
+            .filter_map(runs)
+            .fold(IndexSet::default(), |set, instruction| {
+                set.union(registers_written(instruction, closures))
+            });
 
-        let after_block = writes_after_blocks(cfg, &within);
+        let after_block = after_blocks(cfg, |to, after: IndexSet| within[to].then(after));
         for block in &cfg.blocks {
-            let mut set = after_block[block.index].union(unplaced);
+            let after = after_block[block.index];
+            let mut stretch = Stretch::default();
             for &pc in block.instruction_pcs.iter().rev() {
                 if instructions.get(pc).is_some_and(is_closure) {
-                    after_closure.insert(pc, set);
+                    after_closure.insert(pc, stretch.then(after).union(unplaced));
                 }
-                set = set.union(writes(pc));
+                if let Some(instruction) = runs(pc) {
+                    stretch.prepend(instruction, closures);
+                }
             }
         }
         Self { after_closure }
@@ -163,36 +195,191 @@ impl LaterWrites {
     pub(crate) fn may_write_register(&self, closure_pc: usize, index: u8) -> bool {
         self.after_closure
             .get(&closure_pc)
-            .is_none_or(|set| set.registers.contains(index))
+            .is_none_or(|set| set.contains(index))
+    }
+}
+
+/// The instructions that write one register after a point in the code, as far as they matter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Writers {
+    #[default]
+    None,
+    One(usize),
+    Several,
+}
+
+impl Writers {
+    fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::None, set) | (set, Self::None) => set,
+            (Self::One(left), Self::One(right)) if left == right => self,
+            _ => Self::Several,
+        }
+    }
+}
+
+/// What one instruction does to the registers that closures share.
+#[derive(Clone, Copy, Default)]
+struct Effect {
+    writes: IndexSet,
+    /// What running the closure that the instruction makes may assign to.
+    closure_writes: IndexSet,
+    closes_from: Option<u8>,
+}
+
+impl Effect {
+    fn of(instruction: &SemanticInstruction, closures: &ClosureWrites) -> Self {
+        // The words after a `CLOSURE` that name its captures do nothing.
+        if is_closure_binding(instruction) {
+            return Self::default();
+        }
+        Self {
+            writes: registers_written(instruction, closures),
+            closure_writes: closures.registers_written_by(instruction.pc),
+            closes_from: match instruction.operands.first() {
+                Some(TypedOperand::Register { index }) if is_close(instruction) => Some(*index),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// What a stretch of code does to one register, seen from a closure made before it.
+#[derive(Clone, Copy, Default)]
+struct RegisterStretch {
+    writers: Writers,
+    /// Whether a `CLOSE` in the stretch ends captures of the register.
+    closes: bool,
+}
+
+impl RegisterStretch {
+    fn prepend(&mut self, pc: usize, effect: &Effect, register: u8) {
+        if effect.closes_from.is_some_and(|from| from <= register) {
+            *self = Self {
+                writers: Writers::None,
+                closes: true,
+            };
+        }
+        if effect.closure_writes.contains(register) {
+            self.writers = Writers::Several;
+        } else if effect.writes.contains(register) {
+            self.writers = self.writers.union(Writers::One(pc));
+        }
     }
 
-    /// True as well for a `CLOSURE` that is in no block, because nothing is known about it.
-    pub(crate) fn may_write_upvalue(&self, closure_pc: usize, index: u8) -> bool {
-        self.after_closure
-            .get(&closure_pc)
-            .is_none_or(|set| set.upvalues.contains(index))
+    fn then(self, after: Writers) -> Writers {
+        if self.closes {
+            self.writers
+        } else {
+            self.writers.union(after)
+        }
     }
+}
+
+/// For each of these closures and registers, what any path from the closure writes to the
+/// register while the closure still shares it. [`LaterWrites`] says whether anything does.
+pub(crate) fn later_writers(
+    instructions: &[SemanticInstruction],
+    cfg: &ControlFlowGraph,
+    closures: &ClosureWrites,
+    captures: &BTreeSet<(usize, u8)>,
+) -> BTreeMap<(usize, u8), Writers> {
+    let mut asked: BTreeMap<u8, BTreeSet<usize>> = BTreeMap::new();
+    for &(closure, register) in captures {
+        asked.entry(register).or_default().insert(closure);
+    }
+    let mut found = BTreeMap::new();
+    if asked.is_empty() {
+        return found;
+    }
+    let effects: Vec<_> = instructions
+        .iter()
+        .map(|instruction| Effect::of(instruction, closures))
+        .collect();
+    let mut unplaced = vec![true; instructions.len()];
+    for &pc in cfg.blocks.iter().flat_map(|block| &block.instruction_pcs) {
+        if let Some(unplaced) = unplaced.get_mut(pc) {
+            *unplaced = false;
+        }
+    }
+    // Where an instruction outside every block runs, and with what, is not known.
+    let written_anywhere = effects
+        .iter()
+        .zip(&unplaced)
+        .filter(|(_, unplaced)| **unplaced)
+        .fold(IndexSet::default(), |set, (effect, _)| {
+            set.union(effect.writes)
+        });
+
+    for (register, asked) in asked {
+        let prepend = |mut stretch: RegisterStretch, pc: usize| {
+            if let Some(effect) = effects.get(pc) {
+                stretch.prepend(pc, effect, register);
+            }
+            stretch
+        };
+        let within: Vec<_> = cfg
+            .blocks
+            .iter()
+            .map(|block| {
+                let pcs = block.instruction_pcs.iter().rev();
+                pcs.fold(RegisterStretch::default(), |stretch, &pc| {
+                    prepend(stretch, pc)
+                })
+            })
+            .collect();
+        let after_block = after_blocks(cfg, |to, after: Writers| within[to].then(after));
+        for block in &cfg.blocks {
+            let mut stretch = RegisterStretch::default();
+            for &pc in block.instruction_pcs.iter().rev() {
+                if asked.contains(&pc) {
+                    let writers = if written_anywhere.contains(register) {
+                        Writers::Several
+                    } else {
+                        stretch.then(after_block[block.index])
+                    };
+                    found.insert((pc, register), writers);
+                }
+                stretch = prepend(stretch, pc);
+            }
+        }
+    }
+    found
 }
 
 fn is_closure(instruction: &SemanticInstruction) -> bool {
     instruction.mnemonic == "CLOSURE"
 }
 
+/// What a set of writes becomes as it is joined with another.
+trait Join: Copy + Default + PartialEq {
+    fn join(self, other: Self) -> Self;
+}
+
+impl Join for IndexSet {
+    fn join(self, other: Self) -> Self {
+        self.union(other)
+    }
+}
+
+impl Join for Writers {
+    fn join(self, other: Self) -> Self {
+        self.union(other)
+    }
+}
+
 /// What the blocks reachable from each block's successors write. A block in a loop reaches
-/// itself.
-fn writes_after_blocks(cfg: &ControlFlowGraph, within: &[WriteSet]) -> Vec<WriteSet> {
-    let mut after = vec![WriteSet::default(); cfg.blocks.len()];
+/// itself. `through` puts a block in front of what is written after it.
+fn after_blocks<T: Join>(cfg: &ControlFlowGraph, through: impl Fn(usize, T) -> T) -> Vec<T> {
+    let mut after = vec![T::default(); cfg.blocks.len()];
     let mut queued = vec![true; cfg.blocks.len()];
     let mut queue: VecDeque<usize> = (0..cfg.blocks.len()).rev().collect();
     while let Some(index) = queue.pop_front() {
         queued[index] = false;
         let block = &cfg.blocks[index];
-        let set = block
-            .successors
-            .iter()
-            .fold(WriteSet::default(), |set, edge| {
-                set.union(within[edge.to_block]).union(after[edge.to_block])
-            });
+        let set = block.successors.iter().fold(T::default(), |set, edge| {
+            set.join(through(edge.to_block, after[edge.to_block]))
+        });
         if set != after[index] {
             after[index] = set;
             for &predecessor in &block.predecessors {
@@ -208,10 +395,8 @@ fn writes_after_blocks(cfg: &ControlFlowGraph, within: &[WriteSet]) -> Vec<Write
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use luad_core::id::{ProtoPath, StableId};
-    use luad_core::{Confidence, SourceLocation, TypedOperand};
+    use luad_core::{Confidence, ImplicitEffect, SourceLocation, TypedOperand};
 
     use super::*;
 
@@ -287,31 +472,39 @@ mod tests {
     }
 
     /// The question straight from its definition: walk the graph from the closure and look at
-    /// every instruction that can still run.
-    fn may_run_a_write_after(
+    /// every instruction that can still run, up to a `CLOSE` that ends the capture.
+    fn writes_that_may_run_after(
         instructions: &[SemanticInstruction],
         cfg: &ControlFlowGraph,
         closure_pc: usize,
         target: &EffectTarget,
-    ) -> bool {
-        let start = &cfg.blocks[closure_pc / 2];
-        let mut later: BTreeSet<usize> = start
-            .instruction_pcs
-            .iter()
-            .copied()
-            .filter(|&pc| pc > closure_pc)
-            .collect();
+    ) -> BTreeSet<usize> {
+        let mut found = BTreeSet::new();
         let mut seen = BTreeSet::new();
-        let mut pending: Vec<_> = start.successors.iter().map(|edge| edge.to_block).collect();
-        while let Some(at) = pending.pop() {
-            if seen.insert(at) {
-                later.extend(&cfg.blocks[at].instruction_pcs);
-                pending.extend(cfg.blocks[at].successors.iter().map(|edge| edge.to_block));
+        let mut pending = vec![(closure_pc / 2, closure_pc + 1)];
+        while let Some((block, from)) = pending.pop() {
+            let block = &cfg.blocks[block];
+            let mut closed = false;
+            for &pc in block.instruction_pcs.iter().filter(|&&pc| pc >= from) {
+                let instruction = &instructions[pc];
+                if instruction.mnemonic != "BINDING" && writes(instruction, target) {
+                    found.insert(pc);
+                }
+                closed = matches!(
+                    (instruction.operands.first(), target),
+                    (Some(TypedOperand::Register { index: from }), EffectTarget::Register { index })
+                        if instruction.mnemonic == "CLOSE" && from <= index
+                );
+                if closed {
+                    break;
+                }
+            }
+            if !closed {
+                let next = block.successors.iter().map(|edge| edge.to_block);
+                pending.extend(next.filter(|&to| seen.insert(to)).map(|to| (to, 0)));
             }
         }
-        later
-            .iter()
-            .any(|&pc| instructions[pc].mnemonic != "MOVE" && writes(&instructions[pc], target))
+        found
     }
 
     #[test]
@@ -324,7 +517,7 @@ mod tests {
             (state % bound as u64) as usize
         };
         let indices = [0, 1, 126, 127, 128, 129, 254, 255];
-        let mut answers = [0, 0];
+        let mut answers = [0, 0, 0];
         for _ in 0..400 {
             let count = 1 + next(8);
             let edges: Vec<_> = (0..next(count * 2))
@@ -338,7 +531,7 @@ mod tests {
                 .map(|pc| {
                     let index = indices[next(indices.len())];
                     let end = indices[next(indices.len())];
-                    match next(8) {
+                    match next(10) {
                         0 => instruction(pc, "ADD", vec![EffectTarget::Register { index }]),
                         1 => instruction(
                             pc,
@@ -360,30 +553,54 @@ mod tests {
                             "SETUPVAL",
                             vec![EffectTarget::Upvalue { index, name: None }],
                         ),
-                        5 => instruction(pc, "MOVE", vec![EffectTarget::Register { index }]),
+                        5 | 6 => {
+                            let mut close = instruction(pc, "CLOSE", vec![]);
+                            close.operands = vec![TypedOperand::Register { index }];
+                            close
+                        }
+                        7 => {
+                            let mut binding =
+                                instruction(pc, "BINDING", vec![EffectTarget::Register { index }]);
+                            binding.implicit_effects = vec![ImplicitEffect::CompanionPair {
+                                companion_pc: pc,
+                                companion_role: "closure_binding".to_string(),
+                            }];
+                            binding
+                        }
                         _ => instruction(pc, "CLOSURE", vec![EffectTarget::Register { index }]),
                     }
                 })
                 .collect();
-            let found = LaterWrites::new(&instructions, &cfg, |i| i.mnemonic == "MOVE");
-            for closure in instructions.iter().filter(|i| i.mnemonic == "CLOSURE") {
-                for index in indices {
-                    let register = may_run_a_write_after(
-                        &instructions,
-                        &cfg,
-                        closure.pc,
-                        &EffectTarget::Register { index },
-                    );
-                    let upvalue = may_run_a_write_after(
-                        &instructions,
-                        &cfg,
-                        closure.pc,
-                        &EffectTarget::Upvalue { index, name: None },
-                    );
-                    assert_eq!(found.may_write_register(closure.pc, index), register);
-                    assert_eq!(found.may_write_upvalue(closure.pc, index), upvalue);
-                    answers[usize::from(register)] += 1;
-                }
+            let found = LaterWrites::new(&instructions, &cfg, &ClosureWrites::default());
+            let closures: Vec<_> = instructions
+                .iter()
+                .filter(|instruction| is_closure(instruction))
+                .map(|closure| closure.pc)
+                .collect();
+            let asked = closures
+                .iter()
+                .flat_map(|&pc| indices.map(|index| (pc, index)))
+                .collect();
+            let none = ClosureWrites::default();
+            let writers = later_writers(&instructions, &cfg, &none, &asked);
+            for (closure, index) in asked {
+                let expected = writes_that_may_run_after(
+                    &instructions,
+                    &cfg,
+                    closure,
+                    &EffectTarget::Register { index },
+                );
+                let writer = match expected.first() {
+                    None => Writers::None,
+                    Some(pc) if expected.len() == 1 => Writers::One(*pc),
+                    Some(_) => Writers::Several,
+                };
+                assert_eq!(writers[&(closure, index)], writer);
+                assert_eq!(
+                    found.may_write_register(closure, index),
+                    !expected.is_empty()
+                );
+                answers[expected.len().min(2)] += 1;
             }
         }
         assert!(answers.iter().all(|&count| count > 500), "{answers:?}");

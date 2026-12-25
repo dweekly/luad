@@ -366,7 +366,8 @@ const FIRST_WORD: usize = 12 + 12 + 4 + 4;
 fn missing_final_return_is_the_only_defect_in_a_two_word_function() {
     // The shape of the two Archer files that passed validation: a function whose only
     // instruction after renumbering still has in-range operands.
-    let last = |opcode| lnum32_chunk(function(&[OP_RETURN, (1 << 23) | opcode], &[]));
+    let word = |opcode| (1 << 23) | opcode;
+    let last = |opcode| lnum32_chunk(function(&[word(OP_RETURN), word(opcode)], &[]));
     assert_eq!(errors(&last(OP_RETURN)), []);
     assert_eq!(
         errors(&last(OP_CLOSE)),

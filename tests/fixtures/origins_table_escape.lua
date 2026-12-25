@@ -1,6 +1,6 @@
 -- Once something outside this prototype holds a table, it may write any key, so a field
--- written before that point is not a fact at a later call site. A field written after it
--- still is, and a table whose every field predates the escape has nothing left to report.
+-- written before that point is not a fact at a later call site. It may also give the table
+-- a `__newindex`, so neither is a field written after it.
 
 local function every_field_predates_the_escape()
   local t = { dir = "/etc" }
@@ -8,7 +8,7 @@ local function every_field_predates_the_escape()
   sink(t)
 end
 
-local function a_field_written_after_the_escape_survives()
+local function a_field_written_after_the_escape()
   local t = { dir = "/etc" }
   mutate(t)
   t.mode = "0755"
@@ -36,7 +36,7 @@ end
 
 return {
   every_field_predates_the_escape,
-  a_field_written_after_the_escape_survives,
+  a_field_written_after_the_escape,
   every_field_postdates_the_escape,
   a_call_that_never_receives_it_changes_nothing,
   reaching_a_global_is_also_an_escape,

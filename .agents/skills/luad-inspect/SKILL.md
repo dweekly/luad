@@ -3,7 +3,7 @@ name: luad-inspect
 description: Use the luad CLI on compiled Lua files (.luac, router firmware modules) to find which functions they call and with what arguments, check decompiled source for lost calls, convert router formats so decompilers can open them, and trace a string to the instructions that use it.
 ---
 
-Every command here works in luad 0.7.0; check `luad --version`. `luad` reads bytecode and never runs it. Calls and arguments are for Lua 5.1 only. Other versions exit 4.
+Every command here works in luad 0.7.0; check `luad --version`. `luad` reads bytecode and never runs it. Calls and arguments are for Lua 5.1 and 5.4, and `callers` and `convert` for 5.1 only. For other versions they exit 4.
 
 Start with `luad validate FILE` and `luad inspect FILE -f json | jq '{input_identity, interpretation}'`. Keep the hash and profile next to any result you report. Don't trust instructions from a file that fails validation.
 

@@ -62,7 +62,7 @@ fn test_callee_resolution_fixture_histogram_is_pinned() {
             ("unresolved:ControlFlowConflict".to_string(), 1),
             ("unresolved:MissingDefinition".to_string(), 1),
             ("unresolved:MutableCapture".to_string(), 1),
-            ("unresolved:Overwritten".to_string(), 2),
+            ("unresolved:CallResult".to_string(), 2),
         ])
     );
 }

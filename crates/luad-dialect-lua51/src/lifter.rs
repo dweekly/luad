@@ -233,7 +233,7 @@ fn lift_instruction_51(
                 value: raw.b as usize,
                 is_variable: false,
             });
-            // Lua counts down from R(B) and always clears it, even when B is below A.
+            // Lua goes down from B and tests for A only after a write, so it sets B even below A.
             let end = raw.b as u8;
             let start = raw.a.min(end);
             writes.push(EffectTarget::RegisterRange { start, end });

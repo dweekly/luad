@@ -352,6 +352,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         suggested_action: "Check dialect version or decompilation flags for modified opcode mappings.",
     },
     StaticDiagnosticDescriptor {
+        code: "L51-OPEN-001",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Instruction,
+        semantics: "A Lua 5.1 CALL, TAILCALL, RETURN or SETLIST takes every value up to the stack top, but no open call or VARARG right before it sets that top, or a jump goes past the one that does.",
+        suggested_action: "Compare the instruction's count operand with the instruction before it; compilers always write the two together.",
+    },
+    StaticDiagnosticDescriptor {
         code: "L51-PROFILE-001",
         severity: Severity::Warning,
         category: DiagnosticCategory::Structure,
@@ -460,7 +467,7 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L52-COMPANION-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "Lua 5.2 instruction pairing failed: LOADKX or an extended SETLIST without EXTRAARG, or EXTRAARG on its own.",
+        semantics: "Lua 5.2 instruction pairing failed: LOADKX or an extended SETLIST without EXTRAARG, EXTRAARG on its own, a test without its JMP, or TFORCALL without its TFORLOOP.",
         suggested_action: "Check for damaged code or a vendor opcode order that differs from stock Lua 5.2.",
     },
     StaticDiagnosticDescriptor {
@@ -576,6 +583,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         suggested_action: "Check dialect version or decompilation flags for non-standard Lua 5.2 opcodes.",
     },
     StaticDiagnosticDescriptor {
+        code: "L52-OPEN-001",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Instruction,
+        semantics: "A Lua 5.2 CALL, TAILCALL, RETURN or SETLIST takes every value up to the stack top, but no open call or VARARG right before it sets that top, or a jump goes past the one that does.",
+        suggested_action: "Compare the instruction's count operand with the instruction before it; compilers always write the two together.",
+    },
+    StaticDiagnosticDescriptor {
         code: "L52-PROTO-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Parse,
@@ -663,7 +677,7 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L53-COMPANION-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "Lua 5.3 instruction pairing failed: LOADKX or an extended SETLIST without EXTRAARG, or EXTRAARG on its own.",
+        semantics: "Lua 5.3 instruction pairing failed: LOADKX or an extended SETLIST without EXTRAARG, EXTRAARG on its own, a test without its JMP, or TFORCALL without its TFORLOOP.",
         suggested_action: "Check for damaged code or a vendor opcode order that differs from stock Lua 5.3.",
     },
     StaticDiagnosticDescriptor {
@@ -784,6 +798,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         category: DiagnosticCategory::Instruction,
         semantics: "Lua 5.3 instruction contains an invalid or unrecognized opcode number.",
         suggested_action: "Check dialect version or decompilation flags for non-standard Lua 5.3 opcodes.",
+    },
+    StaticDiagnosticDescriptor {
+        code: "L53-OPEN-001",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Instruction,
+        semantics: "A Lua 5.3 CALL, TAILCALL, RETURN or SETLIST takes every value up to the stack top, but no open call or VARARG right before it sets that top, or a jump goes past the one that does.",
+        suggested_action: "Compare the instruction's count operand with the instruction before it; compilers always write the two together.",
     },
     StaticDiagnosticDescriptor {
         code: "L53-PROTO-001",
@@ -999,7 +1020,7 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L54-VAL-COMPANION-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "Lua 5.4 instruction pairing failed: arithmetic without its MMBIN form, an extended operand without EXTRAARG, or either companion on its own.",
+        semantics: "Lua 5.4 instruction pairing failed: arithmetic without its MMBIN form or with other operands in it, an extended operand without EXTRAARG, either companion on its own, a jump to an MMBIN form, a test without its JMP, or TFORCALL without its TFORLOOP.",
         suggested_action: "Check for damaged code or a vendor opcode order that differs from stock Lua 5.4.",
     },
     StaticDiagnosticDescriptor {
@@ -1045,6 +1066,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         suggested_action: "Check dialect version or decompilation flags for non-standard Lua 5.4 opcodes.",
     },
     StaticDiagnosticDescriptor {
+        code: "L54-VAL-OPEN-001",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Instruction,
+        semantics: "A Lua 5.4 CALL, TAILCALL, RETURN or SETLIST takes every value up to the stack top, but no open call or VARARG right before it sets that top, or a jump goes past the one that does.",
+        suggested_action: "Compare the instruction's count operand with the instruction before it; compilers always write the two together.",
+    },
+    StaticDiagnosticDescriptor {
         code: "L54-VAL-PROTO-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
@@ -1080,6 +1108,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         suggested_action: "Verify that table upvalue operand references a valid upvalue in the prototype.",
     },
     StaticDiagnosticDescriptor {
+        code: "L54-VAL-VARARG-001",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Instruction,
+        semantics: "Lua 5.4 function prepares or reads variable arguments where it can't: VARARGPREP belongs only at the start of a function that has them, and VARARG only in such a function.",
+        suggested_action: "Compare the function's vararg flag and parameter count with its VARARGPREP and VARARG instructions.",
+    },
+    StaticDiagnosticDescriptor {
         code: "L54-VARINT-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Parse,
@@ -1104,7 +1139,7 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L55-COMPANION-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "Lua 5.5 instruction pairing failed: arithmetic without its MMBIN form, an extended operand without EXTRAARG, or either companion on its own.",
+        semantics: "Lua 5.5 instruction pairing failed: arithmetic without its MMBIN form or with other operands in it, an extended operand without EXTRAARG, either companion on its own, a jump to an MMBIN form, a test without its JMP, or TFORCALL without its TFORLOOP.",
         suggested_action: "Check for damaged code or a vendor opcode order that differs from stock Lua 5.5.",
     },
     StaticDiagnosticDescriptor {
@@ -1234,6 +1269,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         suggested_action: "Check dialect version or decompilation flags for non-standard Lua 5.5 opcodes.",
     },
     StaticDiagnosticDescriptor {
+        code: "L55-OPEN-001",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Instruction,
+        semantics: "A Lua 5.5 CALL, TAILCALL, RETURN or SETLIST takes every value up to the stack top, but no open call or VARARG right before it sets that top, or a jump goes past the one that does.",
+        suggested_action: "Compare the instruction's count operand with the instruction before it; compilers always write the two together.",
+    },
+    StaticDiagnosticDescriptor {
         code: "L55-PROTO-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Parse,
@@ -1309,6 +1351,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         category: DiagnosticCategory::Instruction,
         semantics: "A Lua 5.5 instruction, or a child function's capture, names a variable that does not exist.",
         suggested_action: "Compare the upvalue operand, or the child's upvalue descriptor, with the upvalues and registers the function declares.",
+    },
+    StaticDiagnosticDescriptor {
+        code: "L55-VARARG-001",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Instruction,
+        semantics: "Lua 5.5 function prepares or reads variable arguments where it can't: VARARGPREP belongs only at the start of a function that has them, and VARARG only in such a function.",
+        suggested_action: "Compare the function's vararg flag and parameter count with its VARARGPREP and VARARG instructions.",
     },
     StaticDiagnosticDescriptor {
         code: "L55-VARINT-001",

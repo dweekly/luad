@@ -509,21 +509,20 @@ fn validate_expr(expr: &QueryExpr, chunk: &Chunk) -> Result<(), QueryError> {
         }
         QueryExpr::MnemonicDirect(_) => Ok(()),
         QueryExpr::Comparison { field, op, value } => {
-            if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect)
-                && matches!(
-                    field,
-                    QueryField::CalleeStatus
-                        | QueryField::CalleePath
-                        | QueryField::CalleeLookupKind
-                        | QueryField::CalleeLookupKey
-                        | QueryField::CalleeReason
-                        | QueryField::CallReason
-                        | QueryField::CallTarget
-                        | QueryField::OriginKind
-                        | QueryField::OriginArgumentIndex
-                        | QueryField::PrototypeDigest
-                )
-            {
+            let available = match field {
+                QueryField::PrototypeDigest => luad_dialect_lua51::is_lua51_profile(&chunk.dialect),
+                QueryField::CalleeStatus
+                | QueryField::CalleePath
+                | QueryField::CalleeLookupKind
+                | QueryField::CalleeLookupKey
+                | QueryField::CalleeReason
+                | QueryField::CallReason
+                | QueryField::CallTarget
+                | QueryField::OriginKind
+                | QueryField::OriginArgumentIndex => crate::follows_values(&chunk.dialect),
+                _ => true,
+            };
+            if !available {
                 return Err(QueryError::InvalidOperand(
                     field.name().to_string(),
                     format!("unavailable for {}", chunk.dialect),
@@ -990,8 +989,8 @@ pub fn execute_query_with_total(
         _ => None,
     };
 
-    let is_lua51 = luad_dialect_lua51::is_lua51_profile(&chunk.dialect);
-    let callee_analysis = (is_lua51
+    let follows_values = crate::follows_values(&chunk.dialect);
+    let callee_analysis = (follows_values
         && expr_uses(parsed_ast.as_ref(), |field| {
             matches!(
                 field,
@@ -1003,12 +1002,12 @@ pub fn execute_query_with_total(
             )
         }))
     .then(|| crate::analyze_chunk_callees(chunk));
-    let call_relation_analysis = (is_lua51
+    let call_relation_analysis = (follows_values
         && expr_uses(parsed_ast.as_ref(), |field| {
             matches!(field, QueryField::CallReason | QueryField::CallTarget)
         }))
     .then(|| crate::analyze_chunk_call_relations(chunk));
-    let origin_analysis = (is_lua51
+    let origin_analysis = (follows_values
         && expr_uses(parsed_ast.as_ref(), |field| {
             matches!(
                 field,
@@ -1016,7 +1015,7 @@ pub fn execute_query_with_total(
             )
         }))
     .then(|| crate::analyze_chunk_origins(chunk));
-    let proto_identity_analysis = if is_lua51
+    let proto_identity_analysis = if luad_dialect_lua51::is_lua51_profile(&chunk.dialect)
         && expr_uses(parsed_ast.as_ref(), |field| {
             field == QueryField::PrototypeDigest
         }) {

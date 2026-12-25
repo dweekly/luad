@@ -277,6 +277,24 @@ impl Prototype {
         })
     }
 
+    /// Describe an instruction that prepares or reads variable arguments where it can't.
+    ///
+    /// Only for Lua 5.4 and later. There a function with variable arguments starts with
+    /// `VARARGPREP`, which moves the function to a new place on the stack. Anywhere else, the
+    /// function would lose its registers.
+    #[must_use]
+    pub fn vararg_fault(&self, pc: usize, mnemonic: &str) -> Option<String> {
+        let fault = match (pc, mnemonic, self.is_vararg != 0) {
+            (_, "VARARGPREP" | "VARARG", false) => "in a function without variable arguments",
+            (1.., "VARARGPREP", true) => "after the start of the function",
+            (0, other, true) if other != "VARARGPREP" => {
+                "where a function with variable arguments has to start with VARARGPREP"
+            }
+            _ => return None,
+        };
+        Some(format!("{mnemonic} {fault}"))
+    }
+
     /// Reconstruct the source line number for a specific instruction PC.
     #[must_use]
     pub fn get_line_for_pc(&self, pc: usize) -> usize {
