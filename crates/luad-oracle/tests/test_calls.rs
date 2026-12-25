@@ -587,7 +587,7 @@ fn a_numeric_loop_that_never_runs_leaves_its_variable_alone() {
 fn loops_that_a_compiler_would_not_write_are_not_misdescribed() {
     let strings = ["sink", "x", "y", "1"];
     type Code = fn(&dyn Fn(&str) -> u32) -> Vec<u32>;
-    let cases: [(Code, &str); 8] = [
+    let cases: [(Code, &str); 9] = [
         // `FORPREP` leaves the start minus the step in the counter.
         (
             |k| {
@@ -700,6 +700,24 @@ fn loops_that_a_compiler_would_not_write_are_not_misdescribed() {
             },
             "sink(<dynamic-key>)",
         ),
+        // `SELF` copies the mark that `FORPREP` left in R(1) over the step in R(2).
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("x")),
+                    Raw::encode_iabx(Op::GetGlobal, 1, k("x")),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("y")),
+                    Raw::encode_iasbx(Op::ForPrep, 0, 0),
+                    Raw::encode_iabc(Op::SelfOp, 1, 1, 256 + k("x") as u16),
+                    Raw::encode_iasbx(Op::ForLoop, 0, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("sink")),
+                    Raw::encode_iabc(Op::Call, 2, 2, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            "sink(<overwritten>)",
+        ),
         // The loop has ended, so its first variable is nil.
         (
             |k| {
@@ -718,6 +736,28 @@ fn loops_that_a_compiler_would_not_write_are_not_misdescribed() {
     ];
     for (code, expected) in cases {
         assert_eq!(expressions(&chunk_with(&strings, code)), [expected]);
+    }
+}
+
+/// `CONCAT` and `FORPREP` change registers in place, also ones that a closure holds.
+#[test]
+fn a_captured_variable_changed_in_place_is_not_known() {
+    let in_place = [
+        Raw::encode_iabc(Op::Concat, 2, 0, 1),
+        Raw::encode_iasbx(Op::ForPrep, 0, 0),
+    ];
+    for (captured, replacement) in [("a", in_place[0]), ("b", in_place[1])] {
+        let source = format!(
+            "local a, b, c = 1, 1, 1 local f = function() sink({captured}) end local s = x .. y"
+        );
+        let mut chunk = compile_and_parse_lua51(&source, true).unwrap();
+        let known = expressions(&chunk);
+        assert_eq!(known, ["sink(1)"], "{source}");
+        let is_concat = |word: u32| word & 0x3f == Raw::encode_iabc(Op::Concat, 0, 0, 0);
+        let words = &mut chunk.main_proto.instructions;
+        let concat = words.iter_mut().find(|word| is_concat(word.raw_word));
+        concat.unwrap().raw_word = replacement;
+        assert_eq!(expressions(&chunk), ["sink(<mutable-capture>)"], "{source}");
     }
 }
 

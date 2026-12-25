@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use luad_core::{EffectTarget, SemanticInstruction, TypedOperand};
 
-use crate::call_frame::invalidation_start;
+use crate::call_frame::{changed_in_place, invalidation_start};
 use crate::closure_writes::ClosureWrites;
 use crate::value_view::{is_close, is_closure_binding};
 use crate::ControlFlowGraph;
@@ -76,7 +76,8 @@ fn registers_written(instruction: &SemanticInstruction, closures: &ClosureWrites
         _ => None,
     });
     let cleared = invalidation_start(instruction).map(|start| (start, u8::MAX));
-    ranges.chain(cleared).fold(
+    let changed = changed_in_place(instruction);
+    ranges.chain(cleared).chain(changed).fold(
         closures.registers_written_by(instruction.pc),
         |set, (start, end)| set.union(IndexSet::range(start, end)),
     )
