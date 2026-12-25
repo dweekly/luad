@@ -433,6 +433,41 @@ fn an_open_count_needs_an_open_call_or_vararg_right_before_it() {
     }
 }
 
+/// Arithmetic of Lua 5.4 and 5.5 leaves its result to the metamethod word after it.
+#[test]
+fn no_jump_goes_past_arithmetic_to_its_metamethod_word() {
+    for (arithmetic, word) in [
+        ("a + a", "MMBIN"),
+        ("a + 1", "MMBINI"),
+        ("a * 1.5", "MMBINK"),
+    ] {
+        // The JMP after the test goes past `h()`, to the arithmetic.
+        let source = format!("local a = ... if a then h() end a = {arithmetic} f(a)");
+        for (version, compile, validate) in CHECKS {
+            if !matches!(version, "5.4" | "5.5") {
+                continue;
+            }
+            let chunk = compile(&source);
+            let is_refused = |chunk: &Chunk| {
+                let (_, diagnostics) = validate(chunk);
+                diagnostics.iter().any(|found| {
+                    found.code.ends_with("-COMPANION-001")
+                        && found.message.starts_with("JMP at PC")
+                        && found.message.contains(&format!("the {word} at"))
+                })
+            };
+            assert!(!is_refused(&chunk), "{version}");
+            let refused = (0..chunk.main_proto.instructions.len()).filter(|&pc| {
+                let mut changed = chunk.clone();
+                let word = &mut changed.main_proto.instructions[pc].raw_word;
+                *word = word.wrapping_add(1 << 7);
+                is_refused(&changed)
+            });
+            assert_eq!(refused.count(), 1, "{version}: {source}");
+        }
+    }
+}
+
 /// Every version refuses a jump that skips what sets the stack top for the next instruction.
 #[test]
 fn no_jump_goes_past_what_leaves_open_values() {

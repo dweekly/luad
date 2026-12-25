@@ -45,7 +45,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - `validate` refuses code that no compiler writes and that Lua runs differently from what luad
   said: in Lua 5.2 to 5.5, a test without a `JMP` after it or a `TFORCALL` without its
   `TFORLOOP`; in 5.4 and 5.5, also a `TFORPREP` that doesn't jump to its `TFORCALL`, and an
-  `MMBIN`, `MMBINI` or `MMBINK` with other operands than the arithmetic before it.
+  `MMBIN`, `MMBINI` or `MMBINK` with other operands than the arithmetic before it, or one that a
+  jump reaches past that arithmetic.
 - `validate` refuses a `CALL`, `TAILCALL`, `RETURN` or `SETLIST` that takes every value up to
   the stack top, as in `f(g())`, without an open call or `VARARG` right before it. Lua then
   counts to wherever an earlier call left the top, so luad can't tell which values are taken.

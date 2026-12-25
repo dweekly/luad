@@ -575,6 +575,26 @@ fn validate_proto_lua54(
         let target = raw.jump_target(pc);
         let reached = target.and_then(|target| proto.instructions.get(target));
         let reached = reached.map(|word| RawInstruction54::decode(word.raw_word));
+        let is_metamethod_word =
+            |op: &Opcode54| matches!(op, Opcode54::Mmbin | Opcode54::Mmbini | Opcode54::Mmbink);
+        let word = reached
+            .and_then(|word| word.opcode)
+            .filter(is_metamethod_word);
+        if let (Some(target), Some(word)) = (target, word) {
+            diagnostics.push(
+                Diagnostic::error(
+                    "L54-VAL-COMPANION-001",
+                    DiagnosticCategory::Instruction,
+                    inst_id.clone(),
+                    format!(
+                        "{} at PC {pc} goes to the {} at PC {target}, past the arithmetic instruction it completes",
+                        op.name(),
+                        word.name(),
+                    ),
+                )
+                .with_source(inst.source.clone()),
+            );
+        }
         if let (Some(target), Some(taker)) = (target, reached.filter(|r| r.takes_open_values())) {
             diagnostics.push(
                 Diagnostic::error(

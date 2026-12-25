@@ -134,6 +134,8 @@ impl Held {
         let mut runs_metamethod = false;
         // The register that gets what another one or a table in it holds.
         let mut moved = None;
+        // Whether it gets that only sometimes.
+        let mut is_conditional = name == "TESTSET";
         match name {
             "MOVE" | "TESTSET" => {
                 self.share(one(operands[1]));
@@ -144,6 +146,7 @@ impl Held {
                 let register = |offset| operands[0].and_then(|r| r.checked_add(offset));
                 self.share(one(register(4)));
                 moved = register(2).zip(register(4));
+                is_conditional = true;
             }
             // The object goes to the register after the method.
             "GETTABLE" | "SELF" => {
@@ -222,8 +225,8 @@ impl Held {
         if let Some(start) = runs_functions_from(instruction) {
             written = written.union(IndexSet::range(start, u8::MAX));
         }
-        if matches!(name, "TESTSET" | "TFORLOOP") {
-            // They may leave what the register held.
+        if is_conditional {
+            // It may leave what the register held.
             self.always = self.always.intersection(written.complement());
         } else {
             self.keep(written.complement());

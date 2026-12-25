@@ -268,6 +268,26 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
         let target = raw.jump_target(pc);
         let reached = target.and_then(|target| proto.instructions.get(target));
         let reached = reached.map(|word| RawInstruction55::decode(word.raw_word));
+        let is_metamethod_word =
+            |op: &Opcode55| matches!(op, Opcode55::Mmbin | Opcode55::Mmbini | Opcode55::Mmbink);
+        let word = reached
+            .and_then(|word| word.opcode)
+            .filter(is_metamethod_word);
+        if let (Some(target), Some(word)) = (target, word) {
+            diags.push(
+                Diagnostic::error(
+                    "L55-COMPANION-001",
+                    DiagnosticCategory::Instruction,
+                    inst_id.clone(),
+                    format!(
+                        "{} at PC {pc} goes to the {} at PC {target}, past the arithmetic instruction it completes",
+                        op.name(),
+                        word.name(),
+                    ),
+                )
+                .with_source(inst.source.clone()),
+            );
+        }
         if let (Some(target), Some(taker)) = (target, reached.filter(|r| r.takes_open_values())) {
             diags.push(
                 Diagnostic::error(
