@@ -22,6 +22,8 @@ const MAX_FORM_BYTES: usize = 128_000_000;
 const MAX_MATCHED_BYTES: usize = 4_000_000_000;
 /// Bytes that take about as long to compare as it takes to get to the next form.
 const BYTES_PER_FORM: usize = 64;
+/// Lists inside each other that are compared item by item.
+const MAX_DEPTH: usize = 8;
 
 /// A call that has no equal in the other file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -175,6 +177,101 @@ fn start_of(form: &str) -> Option<&str> {
     (!start.contains(UNKNOWN)).then_some(start)
 }
 
+/// Whether two descriptions can be of the same thing, with anything where one has an unknown part.
+///
+/// Parts inside each other are compared up to `depth`. Below that, more can be the same.
+fn can_be_same(a: &str, b: &str, depth: usize) -> bool {
+    let is_possible = match (a.contains(UNKNOWN), b.contains(UNKNOWN)) {
+        (false, false) => return a == b,
+        (true, false) => fits(a, b),
+        (false, true) => fits(b, a),
+        // An unknown part of each can be all that the other has between its first and its last, so
+        // only the ends have to agree.
+        (true, true) => {
+            let start = |form: &str| form.find(UNKNOWN).unwrap_or(form.len());
+            let end = |form: &str| form.rfind(UNKNOWN).map_or(0, |at| at + UNKNOWN.len_utf8());
+            let (a_start, b_start) = (&a[..start(a)], &b[..start(b)]);
+            let (a_end, b_end) = (&a[end(a)..], &b[end(b)..]);
+            (a_start.starts_with(b_start) || b_start.starts_with(a_start))
+                && (a_end.ends_with(b_end) || b_end.ends_with(a_end))
+        }
+    };
+    if !is_possible || depth == 0 {
+        return is_possible;
+    }
+    // What is unknown is a value or some values, so it has both brackets of a pair or neither.
+    // The last brackets of both are then the same pair.
+    match (last_list(a), last_list(b)) {
+        (Some((a_head, a_items)), Some((b_head, b_items))) => {
+            can_be_same(a_head, b_head, depth - 1)
+                && lists_can_be_same(a_items.iter(), b_items.iter(), depth - 1)
+                && lists_can_be_same(a_items.iter().rev(), b_items.iter().rev(), depth - 1)
+        }
+        _ => true,
+    }
+}
+
+/// Whether two lists can be the same up to the first item of either that is unknown. That one can
+/// also be several.
+fn lists_can_be_same<'a>(
+    mut a: impl Iterator<Item = &'a &'a str>,
+    mut b: impl Iterator<Item = &'a &'a str>,
+    depth: usize,
+) -> bool {
+    let is_unknown = |item: Option<&&str>| item.is_some_and(|item| item.chars().eq([UNKNOWN]));
+    loop {
+        let (a, b) = (a.next(), b.next());
+        if is_unknown(a) || is_unknown(b) {
+            return true;
+        }
+        match (a, b) {
+            (Some(a), Some(b)) if can_be_same(a, b, depth) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// For a description that ends in a list in brackets, all before the list, and its items.
+fn last_list(form: &str) -> Option<(&str, Vec<&str>)> {
+    if !form.ends_with([')', '}', ']']) {
+        return None;
+    }
+    // Start of the last list outside any other, and of each of its items.
+    let (mut list, mut items) = (0, Vec::new());
+    let (mut depth, mut is_text, mut is_escaped) = (0_usize, false, false);
+    for (at, byte) in form.bytes().enumerate() {
+        match byte {
+            _ if is_escaped => is_escaped = false,
+            b'\\' if is_text => is_escaped = true,
+            b'"' => is_text = !is_text,
+            _ if is_text => {}
+            b'(' | b'{' | b'[' => {
+                if depth == 0 {
+                    (list, items) = (at, vec![at + 1]);
+                }
+                depth += 1;
+            }
+            b')' | b'}' | b']' => depth = depth.checked_sub(1)?,
+            b',' if depth == 1 => items.push(at + 1),
+            _ => {}
+        }
+    }
+    if depth != 0 || is_text {
+        return None;
+    }
+    let end = form.len() - 1;
+    if form[list + 1..end].is_empty() {
+        items.clear();
+    }
+    let ends = items.iter().skip(1).map(|next| next - 1).chain([end]);
+    let items = items
+        .iter()
+        .zip(ends)
+        .map(|(&start, end)| form[start..end].trim_start());
+    Some((&form[..list], items.collect()))
+}
+
 /// Whether `text` is what `pattern` says, with anything where it has an unknown part.
 fn fits(pattern: &str, text: &str) -> bool {
     let mut known = pattern.split(UNKNOWN);
@@ -265,25 +362,21 @@ impl Index<'_> {
             };
         }
         let start = start_of(form);
-        let mut fits = |pattern: &str, text: &str| {
-            *left = left.saturating_sub(pattern.len() + text.len() + BYTES_PER_FORM);
+        let mut can_be_same = |other: &str| {
+            *left = left.saturating_sub(form.len() + other.len() + BYTES_PER_FORM);
             // Ends the search at the limit.
-            *left == 0 || fits(pattern, text)
+            *left == 0 || can_be_same(form, other, MAX_DEPTH)
         };
-        let same_start = self.by_start.get(&start);
-        // Without a known start, a call can be any other.
-        let mut patterns = [same_start, self.by_start.get(&None)]
-            .into_iter()
-            .flatten()
-            .flat_map(|(_, unknown)| unknown);
-        let mut found = patterns.any(|pattern| fits(pattern, form));
-        if has_unknown && !found {
-            let mut texts: Box<dyn Iterator<Item = &&str>> = match start {
-                Some(_) => Box::new(same_start.into_iter().flat_map(|(all, _)| all)),
-                None => Box::new(self.all.keys()),
-            };
-            found = texts.any(|text| fits(form, text));
-        }
+        let found = if has_unknown && start.is_none() {
+            self.all.keys().any(|other| can_be_same(other))
+        } else {
+            // Without a known start, a call can be any other.
+            [self.by_start.get(&start), self.by_start.get(&None)]
+                .into_iter()
+                .flatten()
+                .flat_map(|(all, unknown)| if has_unknown { all } else { unknown })
+                .any(|other| can_be_same(other))
+        };
         if found {
             Match::Unsure
         } else {
@@ -377,7 +470,7 @@ pub fn compare_calls(old: &Chunk, new: &Chunk) -> CallComparison {
 
 #[cfg(test)]
 mod tests {
-    use super::{fits, forms, UNKNOWN};
+    use super::{can_be_same, fits, forms, last_list, MAX_DEPTH, UNKNOWN};
 
     #[test]
     fn every_choice_gives_a_form() {
@@ -398,5 +491,44 @@ mod tests {
         assert!(!fits(&pattern, "f(1, 2)"));
         assert!(!fits(&pattern, "g(1, x)"));
         assert!(fits("f(x)", "f(x)") && !fits("f(x)", "f(x) "));
+    }
+
+    #[test]
+    fn unknown_parts_in_different_places_can_be_the_same_call() {
+        let same = |a: &str, b: &str| {
+            let [a, b] = [a, b].map(|form| form.replace('?', &UNKNOWN.to_string()));
+            let is_same = can_be_same(&a, &b, MAX_DEPTH);
+            assert_eq!(is_same, can_be_same(&b, &a, MAX_DEPTH));
+            is_same
+        };
+        assert!(same("f(?, 1)", "f(2, ?)"));
+        assert!(same("f(g(?), x, h(?))", "f(?, h(y))"));
+        assert!(!same("f(1, ?)", "f(2, ?)"));
+        assert!(!same("f(?, 1)", "f(?, 2)"));
+        assert!(!same("f(?).x(1)", "f(?).y(1)"));
+        assert!(same("f(?)", "f(1, 2)") && !same("f(?)", "g(1)"));
+        assert!(same("f(1)", "f(1)") && !same("f(1)", "f(2)"));
+        // One value or several, but not a part of the text around it.
+        assert!(!same("?.require(\"os\").tmpname()", "?.assert(?)"));
+        assert!(!same("f(1, ?.a(2))", "f(?, 3, g(?, 2))"));
+        assert!(!same("f(?.x, 1)", "f(?.y, 1)"));
+        assert!(!same("f(?.x)", "f(?.x, ?.x)") && same("f(?.x)", "f(?.x, ?)"));
+        assert!(!same("f(?, 1)", "f(1)") && !same("f(?, 1, 2)", "f(2)"));
+        assert!(same("f({a = ?, b = 1})", "f({a = g(?), b = ?})"));
+        assert!(same("f(\"(\", ?)", "f(?, \")\")"));
+        assert!(same("?(1)", "f(?.x)(?)"));
+        // Cut in the middle.
+        assert!(same("f(g(1, ?", "f(g(1, 2), ?)"));
+    }
+
+    #[test]
+    fn the_last_list_is_the_one_outside_all_others() {
+        let list = |form| last_list(form).map(|(head, items)| (head, items.join("|")));
+        assert_eq!(list("f(a)(b, {c, d})"), Some(("f(a)", "b|{c, d}".into())));
+        assert_eq!(list(r#"f("\"),(", x)"#), Some(("f", r#""\"),("|x"#.into())));
+        assert_eq!(list("f()"), Some(("f", String::new())));
+        assert_eq!(list("f(a).b"), None);
+        assert_eq!(list("f(a))"), None);
+        assert_eq!(list("f((a)"), None);
     }
 }
