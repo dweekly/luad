@@ -631,12 +631,12 @@ fn whole_numbers_stored_as_floats_are_mentioned() {
     for (name, expected) in [
         (
             "files/whole",
-            Some("Whole numbers stored as floats, like 1.0: 1."),
+            Some("Whole numbers stored as floats though they fit an integer, like 1.0: 1."),
         ),
         ("files/other", None),
         (
             "files",
-            Some("Whole numbers stored as floats, like 1.0, are in 1 file."),
+            Some("Whole numbers stored as floats though they fit an integer, like 1.0, are in 1 file."),
         ),
     ] {
         let to = dir.path().join(name.replace('/', "-") + ".out");

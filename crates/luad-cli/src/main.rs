@@ -2442,7 +2442,7 @@ fn handle_convert(args: &ConvertArgs, writer: &mut impl io::Write) -> io::Result
     if whole_floats > 0 {
         writeln!(
             writer,
-            "Whole numbers stored as floats, like 1.0: {whole_floats}. A decompiler can leave out the .0, because stock Lua 5.1 stores 1 and 1.0 alike."
+            "Whole numbers stored as floats though they fit an integer, like 1.0: {whole_floats}. A decompiler can leave out the .0, because stock Lua 5.1 stores 1 and 1.0 alike."
         )?;
     }
     Ok(ExitCode::Success)

@@ -553,7 +553,7 @@ and crashes on a loadable file that lists only some of them. Compilers don't wri
 
 Whole numbers that OpenWrt's compiler stored as integers become floating-point numbers of
 the same value. That compiler stores `1.0` as a float and `1` as an integer, unless one
-function has both, which then share the first form. The copy holds the same number for
+function has both, which then share whichever form the compiler stored first. The copy holds the same number for
 either, so a decompiler can show `1`. `convert` counts the whole numbers stored as floats that
 would have fit a 32-bit integer; larger ones can also lose their `.0` in decompiled source.
 A file has no faithful copy, and `convert` exits 4, when it holds an integer
