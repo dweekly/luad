@@ -11,7 +11,7 @@ use luad_core::{EffectTarget, ProtoPath, SemanticInstruction, StableId, TypedOpe
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::call_frame::{changed_in_place, runs_functions_from};
+use crate::call_frame::{can_lose_stack_top, changed_in_place, runs_functions_from};
 use crate::closure_writes::ClosureWrites;
 use crate::value_view::{self, is_closure_binding};
 use crate::{
@@ -191,6 +191,8 @@ fn find_shapes(dialect: &str, proto: &Prototype, shapes: &mut Shapes) {
     let instructions = value_view::lift(dialect, proto);
     let cfg = ControlFlowGraph::build(proto, &instructions);
     let closure_writes = ClosureWrites::new(&instructions, &cfg, |_, _| true);
+    let is_lua51 = luad_dialect_lua51::is_lua51_profile(dialect);
+    let keeps_registers = !can_lose_stack_top(is_lua51, &instructions, &cfg);
     let sources = jump_sources(&cfg, instructions.len());
     let mut lookups: Vec<Lookup> = Vec::new();
     for (pc, instruction) in instructions.iter().enumerate() {
@@ -207,6 +209,7 @@ fn find_shapes(dialect: &str, proto: &Prototype, shapes: &mut Shapes) {
         let is_call = matches!(instruction.mnemonic.as_str(), "CALL" | "TAILCALL");
         let base = register(instruction);
         let is_method = is_call
+            && keeps_registers
             && lookups
                 .iter()
                 .any(|lookup| Some(lookup.register) == base && lookup.last_source < pc);
