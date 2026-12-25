@@ -122,6 +122,37 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                     );
                 }
             }
+            // These run the next word as a jump or a loop, whatever opcode it has.
+            Opcode52::Eq
+            | Opcode52::Lt
+            | Opcode52::Le
+            | Opcode52::Test
+            | Opcode52::TestSet
+            | Opcode52::TForCall => {
+                let expected = if op == Opcode52::TForCall {
+                    Opcode52::TForLoop
+                } else {
+                    Opcode52::Jmp
+                };
+                let next = proto.instructions.get(pc + 1);
+                if next.and_then(|word| RawInstruction52::decode(word.raw_word).opcode)
+                    != Some(expected)
+                {
+                    diags.push(
+                        Diagnostic::error(
+                            "L52-COMPANION-001",
+                            DiagnosticCategory::Instruction,
+                            inst_id.clone(),
+                            format!(
+                                "{} at PC {pc} must be followed immediately by {}",
+                                op.name(),
+                                expected.name()
+                            ),
+                        )
+                        .with_source(inst.source.clone()),
+                    );
+                }
+            }
             Opcode52::ExtraArg => {
                 let preceded_by_kx = if pc > 0 {
                     let prev_raw = RawInstruction52::decode(proto.instructions[pc - 1].raw_word);

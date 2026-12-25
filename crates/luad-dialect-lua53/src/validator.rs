@@ -108,6 +108,37 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                     );
                 }
             }
+            // These run the next word as a jump or a loop, whatever opcode it has.
+            Opcode53::Eq
+            | Opcode53::Lt
+            | Opcode53::Le
+            | Opcode53::Test
+            | Opcode53::TestSet
+            | Opcode53::TForCall => {
+                let expected = if op == Opcode53::TForCall {
+                    Opcode53::TForLoop
+                } else {
+                    Opcode53::Jmp
+                };
+                let next = proto.instructions.get(pc + 1);
+                if next.and_then(|word| RawInstruction53::decode(word.raw_word).opcode)
+                    != Some(expected)
+                {
+                    diags.push(
+                        Diagnostic::error(
+                            "L53-COMPANION-001",
+                            DiagnosticCategory::Instruction,
+                            inst_id.clone(),
+                            format!(
+                                "{} at PC {pc} must be followed immediately by {}",
+                                op.name(),
+                                expected.name()
+                            ),
+                        )
+                        .with_source(inst.source.clone()),
+                    );
+                }
+            }
             Opcode53::ExtraArg => {
                 let preceded_by_kx = if pc > 0 {
                     let prev_raw = RawInstruction53::decode(proto.instructions[pc - 1].raw_word);

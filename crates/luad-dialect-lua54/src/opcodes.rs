@@ -329,6 +329,27 @@ impl Opcode54 {
         }
     }
 
+    /// The instruction that this one runs as its own second half, whatever opcode the next
+    /// word has: a test takes its jump from that word, and `TFORCALL` its loop.
+    #[must_use]
+    pub fn second_half(self) -> Option<Self> {
+        match self {
+            Self::Eq
+            | Self::Lt
+            | Self::Le
+            | Self::Eqk
+            | Self::Eqi
+            | Self::Lti
+            | Self::Lei
+            | Self::Gti
+            | Self::Gei
+            | Self::Test
+            | Self::Testset => Some(Self::Jmp),
+            Self::Tforcall => Some(Self::Tforloop),
+            _ => None,
+        }
+    }
+
     /// Primary instruction encoding format.
     #[must_use]
     pub fn mode(self) -> OpMode54 {

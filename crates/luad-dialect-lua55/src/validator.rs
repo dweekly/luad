@@ -57,11 +57,54 @@ fn uses_register_a(op: Opcode55) -> bool {
     )
 }
 
+/// Whether a metamethod word names the operands of the arithmetic instruction before it.
+///
+/// Otherwise the instruction computes one thing for numbers and another for the rest. The
+/// compiler writes `x - 1` as an `ADDI` of -1 completed by `__sub` with 1, and `x << 1` as a
+/// `SHRI` of -1 completed by `__shl` with 1, so an immediate may have its sign changed.
+fn completes(owner: &RawInstruction55, word: &RawInstruction55) -> bool {
+    let second = if word.opcode == Some(Opcode55::Mmbini) {
+        word.sb.abs() == owner.sc.abs()
+    } else {
+        word.b == owner.c
+    };
+    word.a == owner.b && second
+}
+
+/// Why the VM would not run a generic loop's instructions as one loop.
+///
+/// `TFORPREP` runs the word it jumps to as a `TFORCALL`, and that runs the next word as a
+/// `TFORLOOP`, each on the registers of the word before.
+fn generic_loop_fault(
+    op: Opcode55,
+    raw: &RawInstruction55,
+    pc: usize,
+    word_at: impl Fn(usize) -> Option<RawInstruction55>,
+) -> Option<String> {
+    let (place, expected, found) = match op {
+        Opcode55::Tforprep => {
+            let target = word_at(pc + 1 + raw.bx as usize);
+            ("jump to", Opcode55::Tforcall, target)
+        }
+        Opcode55::Tforcall => ("be followed by", Opcode55::Tforloop, word_at(pc + 1)),
+        _ => return None,
+    };
+    // A jump out of the function is reported as that.
+    let found = found?;
+    (found.opcode != Some(expected) || found.a != raw.a).then(|| {
+        format!(
+            "{} must {place} the {} of its own loop",
+            op.name(),
+            expected.name()
+        )
+    })
+}
+
 /// Explain why an instruction and its neighbors do not form the pair the VM expects.
 ///
 /// Arithmetic that computes its own result skips the next word, `NEWTABLE` always skips
-/// it, and `LOADKX` and `SETLIST` read it, so none of them has its usual meaning when that
-/// word is something else.
+/// it, and `LOADKX`, `SETLIST`, the tests and `TFORCALL` read it, so none of them has its
+/// usual meaning when that word is something else.
 fn companion_fault(
     op: Opcode55,
     raw: &RawInstruction55,
@@ -71,7 +114,7 @@ fn companion_fault(
     let expected = match op {
         Opcode55::Loadkx | Opcode55::Newtable => Some(Opcode55::Extraarg),
         Opcode55::Setlist if raw.k != 0 => Some(Opcode55::Extraarg),
-        _ => op.metamethod_companion(),
+        _ => op.metamethod_companion().or(op.second_half()),
     };
     if let Some(expected) = expected {
         if next.and_then(|word| word.opcode) != Some(expected) {
@@ -89,6 +132,14 @@ fn companion_fault(
         {
             Some(format!(
                 "{} must follow the arithmetic instruction it completes",
+                op.name()
+            ))
+        }
+        Opcode55::Mmbin | Opcode55::Mmbini | Opcode55::Mmbink
+            if previous.is_some_and(|owner| !completes(owner, raw)) =>
+        {
+            Some(format!(
+                "{} names other operands than the arithmetic instruction it completes",
                 op.name()
             ))
         }
@@ -186,7 +237,9 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
         let next = word_at(pc + 1);
 
         // Companion pairing validation
-        if let Some(fault) = companion_fault(op, &raw, previous.as_ref(), next.as_ref()) {
+        if let Some(fault) = companion_fault(op, &raw, previous.as_ref(), next.as_ref())
+            .or_else(|| generic_loop_fault(op, &raw, pc, word_at))
+        {
             diags.push(
                 Diagnostic::error(
                     "L55-COMPANION-001",

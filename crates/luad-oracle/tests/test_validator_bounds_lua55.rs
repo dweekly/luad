@@ -273,6 +273,58 @@ fn test_lua55_arithmetic_needs_its_own_metamethod_word() {
 }
 
 #[test]
+fn an_instruction_that_runs_the_next_word_needs_the_right_one() {
+    use Opcode55 as Op;
+    let abc = RawInstruction55::encode_iabc;
+    let abx = RawInstruction55::encode_iabx;
+    let ret = abc(Op::Return0, 0, 0, 0, 0);
+    let jump = RawInstruction55::encode_isj(Op::Jmp, 0);
+    let reported = |words: &[u32]| codes_for(words).contains(&"L55-COMPANION-001".to_string());
+    for op in [
+        Op::Eq,
+        Op::Lt,
+        Op::Le,
+        Op::Eqk,
+        Op::Eqi,
+        Op::Lti,
+        Op::Lei,
+        Op::Gti,
+        Op::Gei,
+        Op::Test,
+        Op::Testset,
+    ] {
+        assert!(!reported(&[abc(op, 0, 0, 0, 0), jump, ret]), "{op:?}");
+        assert!(reported(&[abc(op, 0, 0, 0, 0), ret, ret]), "{op:?}");
+    }
+
+    let call = |a| abc(Op::Tforcall, a, 0, 1, 0);
+    let back = |a| abx(Op::Tforloop, a, 2);
+    let enter = abx(Op::Tforprep, 0, 0);
+    assert!(!reported(&[enter, call(0), back(0), ret]));
+    for damaged in [
+        [enter, ret, ret, ret],
+        [enter, call(1), back(1), ret],
+        [enter, call(0), back(1), ret],
+        [enter, call(0), jump, ret],
+    ] {
+        assert!(reported(&damaged));
+    }
+
+    // `x - 1` is an ADDI of -1 completed by `__sub` with 1.
+    let immediate = |value: i32| (value + 127) as u8;
+    let addi = abc(Op::Addi, 0, 1, immediate(-1), 0);
+    let word = |a, value| abc(Op::Mmbini, a, immediate(value), 7, 0);
+    assert!(!reported(&[addi, word(1, 1), ret]));
+    assert!(!reported(&[addi, word(1, -1), ret]));
+    assert!(reported(&[addi, word(0, 1), ret]));
+    assert!(reported(&[addi, word(1, 2), ret]));
+    let add = abc(Op::Add, 0, 1, 2, 0);
+    assert!(!reported(&[add, abc(Op::Mmbin, 1, 2, 6, 0), ret]));
+    assert!(reported(&[add, abc(Op::Mmbin, 1, 1, 6, 0), ret]));
+    assert!(reported(&[add, abc(Op::Mmbin, 0, 2, 6, 0), ret]));
+}
+
+#[test]
 fn test_lua55_table_instructions_need_the_extension_they_declare() {
     let extra = RawInstruction55::encode_iax(Opcode55::Extraarg, 1);
     let table = |vb, k| RawInstruction55::encode_ivabc(Opcode55::Newtable, 0, vb, 0, k);

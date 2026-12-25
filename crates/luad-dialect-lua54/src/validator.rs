@@ -239,18 +239,61 @@ pub(crate) fn required_companion(raw: &RawInstruction54) -> Option<Opcode54> {
     }
 }
 
+/// Whether a metamethod word names the operands of the arithmetic instruction before it.
+///
+/// Otherwise the instruction computes one thing for numbers and another for the rest. The
+/// compiler writes `x - 1` as an `ADDI` of -1 completed by `__sub` with 1, and `x << 1` as a
+/// `SHRI` of -1 completed by `__shl` with 1, so an immediate may have its sign changed.
+fn completes(owner: &RawInstruction54, word: &RawInstruction54) -> bool {
+    let second = if word.opcode == Some(Opcode54::Mmbini) {
+        word.sb.abs() == owner.sc.abs()
+    } else {
+        word.b == owner.c
+    };
+    word.a == owner.b && second
+}
+
+/// Why the VM would not run a generic loop's instructions as one loop.
+///
+/// `TFORPREP` runs the word it jumps to as a `TFORCALL`, and that runs the next word as a
+/// `TFORLOOP`, each on the registers of the word before.
+fn generic_loop_fault(
+    op: Opcode54,
+    raw: &RawInstruction54,
+    pc: usize,
+    word_at: impl Fn(usize) -> Option<RawInstruction54>,
+) -> Option<String> {
+    let (place, expected, found) = match op {
+        Opcode54::Tforprep => {
+            let target = word_at(pc + 1 + raw.bx as usize);
+            ("jump to", Opcode54::Tforcall, target)
+        }
+        Opcode54::Tforcall => ("be followed by", Opcode54::Tforloop, word_at(pc + 1)),
+        _ => return None,
+    };
+    // A jump out of the function is reported as that.
+    let found = found?;
+    (found.opcode != Some(expected) || found.a != raw.a).then(|| {
+        format!(
+            "{} must {place} the {} of its own loop",
+            op.name(),
+            expected.name()
+        )
+    })
+}
+
 /// Explain why an instruction and its neighbors do not form the pair the VM expects.
 ///
 /// Arithmetic that computes its own result skips the next word, `NEWTABLE` always skips
-/// it, and `LOADKX` and `SETLIST` read it, so none of them has its usual meaning when that
-/// word is something else.
+/// it, and `LOADKX`, `SETLIST`, the tests and `TFORCALL` read it, so none of them has its
+/// usual meaning when that word is something else.
 fn companion_fault(
     op: Opcode54,
     raw: &RawInstruction54,
     previous: Option<&RawInstruction54>,
     next: Option<&RawInstruction54>,
 ) -> Option<String> {
-    if let Some(expected) = required_companion(raw) {
+    if let Some(expected) = required_companion(raw).or(op.second_half()) {
         if next.and_then(|word| word.opcode) != Some(expected) {
             return Some(format!(
                 "{} must be followed by {}",
@@ -265,6 +308,14 @@ fn companion_fault(
             "{} must follow the arithmetic instruction it completes",
             op.name()
         )),
+        Opcode54::Mmbin | Opcode54::Mmbini | Opcode54::Mmbink
+            if previous.is_some_and(|owner| !completes(owner, raw)) =>
+        {
+            Some(format!(
+                "{} names other operands than the arithmetic instruction it completes",
+                op.name()
+            ))
+        }
         // The compiler may pick another event than the instruction's own (`x - 1` is an ADDI
         // completed by `__sub`), but always a binary arithmetic or bitwise one.
         Opcode54::Mmbin | Opcode54::Mmbini | Opcode54::Mmbink
@@ -328,7 +379,9 @@ pub(crate) fn pairing_and_operand_fault(
     };
     let previous = pc.checked_sub(1).and_then(word_at);
     let next = word_at(pc + 1);
-    if let Some(fault) = companion_fault(op, raw, previous.as_ref(), next.as_ref()) {
+    if let Some(fault) = companion_fault(op, raw, previous.as_ref(), next.as_ref())
+        .or_else(|| generic_loop_fault(op, raw, pc, word_at))
+    {
         return Some(fault);
     }
     let long_index = match op {
@@ -491,6 +544,7 @@ fn validate_proto_lua54(
         };
         let previous = pc.checked_sub(1).and_then(word_at);
         if let Some(fault) = companion_fault(op, &raw, previous.as_ref(), word_at(pc + 1).as_ref())
+            .or_else(|| generic_loop_fault(op, &raw, pc, word_at))
         {
             diagnostics.push(
                 Diagnostic::error(

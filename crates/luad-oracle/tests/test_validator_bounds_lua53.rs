@@ -78,6 +78,33 @@ fn test_lua53_companion_pairing() {
 }
 
 #[test]
+fn test_lua53_tests_and_generic_loops_need_their_jump() {
+    use Opcode53 as Op;
+    let jump = RawInstruction53::encode_iasbx(Op::Jmp, 0, 0);
+    let loop_back = RawInstruction53::encode_iasbx(Op::TForLoop, 0, 0);
+    let ret = RawInstruction53::encode_iabc(Op::Return, 0, 1, 0);
+    let reported = |op, next| {
+        let mut chunk = create_valid_chunk_53();
+        chunk.main_proto.maxstacksize = 10;
+        let word = RawInstruction53::encode_iabc(op, 0, 1, 1);
+        chunk.main_proto.instructions = [word, next, ret]
+            .iter()
+            .enumerate()
+            .map(|(pc, word)| make_inst(pc, *word))
+            .collect();
+        let (_, diags) = validate_chunk_lua53(&chunk);
+        diags.iter().any(|d| d.code == "L53-COMPANION-001")
+    };
+    for op in [Op::Eq, Op::Lt, Op::Le, Op::Test, Op::TestSet] {
+        assert!(!reported(op, jump), "{op:?}");
+        assert!(reported(op, ret), "{op:?}");
+        assert!(reported(op, loop_back), "{op:?}");
+    }
+    assert!(!reported(Op::TForCall, loop_back));
+    assert!(reported(Op::TForCall, jump));
+}
+
+#[test]
 fn test_lua53_register_a_bounds() {
     let mut chunk = create_valid_chunk_53();
     chunk.main_proto.maxstacksize = 5;
