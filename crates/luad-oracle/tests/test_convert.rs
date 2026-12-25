@@ -450,12 +450,14 @@ fn a_folder_is_converted_file_by_file() {
     }
     std::fs::write(from.join("source.lua"), "print('a')").unwrap();
     std::fs::write(from.join("empty"), "").unwrap();
+    std::fs::write(from.join("jit.lua"), b"\x1bLJ\x02\x02\x00").unwrap();
     let result = convert(&from, &to, &[]);
     let text = String::from_utf8(result.stdout).unwrap();
     assert_eq!(result.status.code(), Some(0), "{text}");
     assert!(text.contains("Converted 2 files from lua5.1-lnum32-tplink"));
     assert!(text.contains("Converted 1 file from lua5.1-lnum32 "));
-    assert!(text.contains("Skipped 2 files without compiled Lua, 1 named .lua"));
+    assert!(text.contains("Skipped 3 files without compiled Lua, 2 named .lua"));
+    assert!(text.contains("1 file is LuaJIT bytecode, which luad doesn't read"));
     for (name, copy) in &stock {
         assert_eq!(std::fs::read(to.join(name)).unwrap(), *copy, "{name}");
     }
