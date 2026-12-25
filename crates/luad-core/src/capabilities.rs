@@ -167,6 +167,7 @@ pub fn get_canonical_capabilities(tool_version: &str) -> CapabilityManifest {
                 "gate-facts-lua54-8".to_string(),
                 "gate-public-disasm-lua54-8".to_string(),
                 "gate-analysis-r3".to_string(),
+                "gate-value-flow-lua54".to_string(),
                 "gate-lossless-lua54-8".to_string(),
                 "gate-release-lua54-8".to_string(),
             ],

@@ -738,7 +738,7 @@ fn test_version_three_specs_pin_committed_reference_output() {
         assert_eq!(spec.required_compiler_reproductions, expected, "{path:?}");
         checked += 1;
     }
-    assert_eq!(checked, 26, "version-3 gate count");
+    assert_eq!(checked, 27, "version-3 gate count");
 }
 
 #[test]
