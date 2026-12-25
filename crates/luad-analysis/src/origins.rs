@@ -25,6 +25,8 @@ const MAX_REGISTER_WINDOW: usize = 256;
 const MAX_TRANSFER_STEPS: usize = 1_000_000;
 /// Looking at a node costs much less than building one.
 const NODES_LOOKED_AT_PER_WORK: usize = 16;
+/// Most nodes and evidence IDs that the variables of one generic loop copy in all.
+const MAX_COPIED_FOR_LOOP_VARIABLES: usize = 20_000;
 const MAX_TABLE_SCAN_STEPS: usize = 64;
 const MAX_TABLE_FIELDS: usize = 64;
 const MAX_ALTERNATIVES: usize = 8;
@@ -1135,7 +1137,7 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
             }
             if let Some(merged) = merge_equal(left, right) {
                 if let (Some(counts), Some(other)) = (&left.counts, &right.counts) {
-                    if let Some(counts) = merge_equal(counts, other) {
+                    if let Some(counts) = meet_counts(counts, other) {
                         return FlowValue::counter(merged, Arc::new(counts));
                     }
                 }
@@ -1143,6 +1145,10 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
                     return FlowValue::Origin(Arc::clone(known));
                 }
                 return FlowValue::origin(merged);
+            }
+            // The variable of one loop, seen from its first round and from the others.
+            if let Some(variable) = meet_counts(left, right) {
+                return FlowValue::origin(variable);
             }
             if let Some(cutoff) = first_cutoff(left).or_else(|| first_cutoff(right)) {
                 return FlowValue::origin(unknown(
@@ -1558,8 +1564,13 @@ fn transfer_forprep(
         },
         [instruction.id.clone()],
     );
-    let counter = unknown(OriginUnknownReason::Overwritten, [instruction.id.clone()]);
-    set_register(state, base, FlowValue::counter(counter, Arc::new(counts)));
+    let hidden = unknown(OriginUnknownReason::Overwritten, [instruction.id.clone()]);
+    // Lua turns a limit or step that is a string into a number here. `FORLOOP` also tells by
+    // these marks that nothing has written the registers since.
+    for register in [1, 2].into_iter().filter_map(|n| base.checked_add(n)) {
+        set_register(state, register, FlowValue::origin(hidden.clone()));
+    }
+    set_register(state, base, FlowValue::counter(hidden, Arc::new(counts)));
 }
 
 /// Describe the loop's variable, and return what that copied.
@@ -1568,7 +1579,10 @@ fn transfer_forloop(
     before: &RegisterState,
     state: &mut RegisterState,
 ) -> usize {
-    let Some(base) = register_operand(instruction, 0) else {
+    let (Some(base), Some(variable)) = (
+        register_operand(instruction, 0),
+        loop_variable_register(instruction),
+    ) else {
         return 0;
     };
     let counter = get_register(before, base);
@@ -1578,33 +1592,20 @@ fn transfer_forloop(
     let Some(counts) = held.counts.as_deref() else {
         return 0;
     };
-    let mut copied = held.cost;
-    let mut counts = counts.clone();
-    if let OriginExpressionKind::LoopVariable { over, .. } = &mut counts.kind {
-        let current = |offset: u8| {
-            let register = base.checked_add(offset)?;
-            Some(origin_from_flow(get_register(before, register)))
-        };
-        let (Some(limit), Some(step), [_, first_limit, first_step]) =
-            (current(1), current(2), over.as_mut_slice())
-        else {
-            return copied;
-        };
-        copied += retained_nodes(&limit) + retained_nodes(&step);
-        // The first value is the start only if this step is the one that `FORPREP` took off.
-        if !same_shape(first_step, &step) {
-            return copied;
-        }
-        *first_limit = limit;
-        union_expression_evidence(first_step, &step);
-    }
-    set_register(state, base, counter);
-    let Some(register) = loop_variable_register(instruction) else {
-        return copied;
+    // A new limit or step makes the numbers something else than what `FORPREP` was given.
+    let is_unchanged = |offset: u8| {
+        let value = base.checked_add(offset).map(|n| get_register(before, n));
+        matches!(value, Some(FlowValue::Origin(value)) if value.expression == held.expression)
     };
+    if !is_unchanged(1) || !is_unchanged(2) {
+        return 0;
+    }
+    let mut counts = counts.clone();
+    let copied = held.cost;
     counts.evidence.push(instruction.id.clone());
-    let variable = bounded_expression(counts.kind, counts.evidence);
-    set_register(state, register, FlowValue::origin(variable));
+    let described = bounded_expression(counts.kind, counts.evidence);
+    set_register(state, base, counter);
+    set_register(state, variable, FlowValue::origin(described));
     copied
 }
 
@@ -1620,11 +1621,11 @@ fn transfer_tforloop(
     ) else {
         return 0;
     };
-    let value = |offset: u8| {
-        let register = base.checked_add(offset)?;
-        Some(origin_from_flow(get_register(before, register)))
+    let held = |offset: u8| match before.get(usize::from(base.checked_add(offset)?)) {
+        Some(FlowValue::Origin(held)) => Some(held),
+        _ => None,
     };
-    let (Some(iterator), Some(iterator_state)) = (value(0), value(1)) else {
+    let (Some(iterator), Some(iterator_state)) = (held(0), held(1)) else {
         return 0;
     };
     let from_one_call = matches!(
@@ -1636,24 +1637,36 @@ fn transfer_tforloop(
     );
     let mut over = vec![iterator];
     over.extend((!from_one_call).then_some(iterator_state));
-    let mut copied: usize = over.iter().map(retained_nodes).sum();
-    let per_variable = copied;
-    for index in 0..*count {
-        let register = u8::try_from(index)
-            .ok()
-            .and_then(|index| base.checked_add(3)?.checked_add(index));
-        let Some(register) = register else { break };
-        let variable = bounded_expression(
-            OriginExpressionKind::LoopVariable {
-                loop_id: instruction.id.clone(),
-                loop_kind: LoopKind::Generic,
-                variable_index: index,
-                over: over.clone(),
-            },
-            [instruction.id.clone()],
-        );
-        copied += per_variable;
+    let variables: Vec<_> = (0..*count)
+        .map_while(|index| {
+            let register = base
+                .checked_add(3)?
+                .checked_add(u8::try_from(index).ok()?)?;
+            Some((index, register))
+        })
+        .collect();
+    // Every variable holds its own copy, so the limit has to come before the copies.
+    let copied = over.iter().map(|value| value.cost).sum::<usize>() * variables.len();
+    let is_too_much = copied > MAX_COPIED_FOR_LOOP_VARIABLES;
+    for (variable_index, register) in variables {
+        let variable = if is_too_much {
+            unknown(OriginUnknownReason::AnalysisLimit, [instruction.id.clone()])
+        } else {
+            let over = over.iter().map(|held| OriginExpression::clone(held));
+            bounded_expression(
+                OriginExpressionKind::LoopVariable {
+                    loop_id: instruction.id.clone(),
+                    loop_kind: LoopKind::Generic,
+                    variable_index,
+                    over: over.collect(),
+                },
+                [instruction.id.clone()],
+            )
+        };
         set_register(state, register, FlowValue::origin(variable));
+    }
+    if is_too_much {
+        return 0;
     }
     copied
 }
@@ -1865,6 +1878,12 @@ fn transfer_concat(
         OriginExpressionKind::Concat { parts },
         [instruction.id.clone()],
     );
+    // Lua joins the values in place, so the operands' registers no longer hold them.
+    let overwritten = unknown(OriginUnknownReason::Overwritten, [instruction.id.clone()]);
+    let overwritten = FlowValue::origin(overwritten);
+    for register in *start..=*end {
+        set_register(state, register, overwritten.clone());
+    }
     set_register(state, *destination, FlowValue::origin(result));
 }
 
@@ -3827,6 +3846,42 @@ fn retained_nodes(expression: &OriginExpression) -> usize {
         _ => 0,
     };
     1 + expression.evidence.len() + children
+}
+
+/// What a loop goes over where two ways into it meet, as when an outer loop comes back to it.
+fn meet_counts(left: &OriginExpression, right: &OriginExpression) -> Option<OriginExpression> {
+    let (
+        OriginExpressionKind::LoopVariable {
+            loop_id,
+            loop_kind: LoopKind::Numeric,
+            variable_index,
+            over,
+        },
+        OriginExpressionKind::LoopVariable {
+            loop_id: other_id,
+            over: other,
+            ..
+        },
+    ) = (&left.kind, &right.kind)
+    else {
+        return None;
+    };
+    if loop_id != other_id || over.len() != other.len() {
+        return None;
+    }
+    let either = |(left, right): (&OriginExpression, &OriginExpression)| {
+        let [left, right] = [left, right].map(|value| FlowValue::origin(value.clone()));
+        origin_from_flow(meet_value(&left, &right))
+    };
+    Some(bounded_expression(
+        OriginExpressionKind::LoopVariable {
+            loop_id: loop_id.clone(),
+            loop_kind: LoopKind::Numeric,
+            variable_index: *variable_index,
+            over: over.iter().zip(other).map(either).collect(),
+        },
+        left.evidence.iter().chain(&right.evidence).cloned(),
+    ))
 }
 
 fn merge_equal(left: &OriginExpression, right: &OriginExpression) -> Option<OriginExpression> {
