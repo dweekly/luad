@@ -46,6 +46,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
   binary files, and now do about text with non-English characters near its start.
 - The guide's recipes for paging through results, checking output against a schema and
   searching a folder for callers now work as written.
+- `export` and `query --input-list` say when a file is empty or is LuaJIT bytecode, and tell
+  you to pass a list of files when you give them a folder. `convert` counts the LuaJIT files
+  in a folder.
 
 ## 0.6.0 — 2026-12-24
 

@@ -154,6 +154,13 @@ impl Summary {
                 self.others.named_lua
             )?;
         }
+        if self.others.luajit > 0 {
+            writeln!(
+                writer,
+                "LuaJIT bytecode, which luad doesn't read, was in {} of those.",
+                self.others.luajit
+            )?;
+        }
         writer.flush()
     }
 }

@@ -390,6 +390,27 @@ fn looks_like_text(bytes: &[u8]) -> bool {
     !start.starts_with(b"\x1b") && (start.starts_with(b"--") || is_text && !start.contains(&0))
 }
 
+/// Why luad doesn't read a file that is neither text nor any kind of official bytecode, to
+/// follow the file's name.
+fn unread_reason(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.is_empty() {
+        Some("is empty")
+    } else if bytes.starts_with(b"\x1bLJ") {
+        Some("is LuaJIT bytecode, which luad doesn't read")
+    } else {
+        None
+    }
+}
+
+/// Why a file could not be read, with what to do instead when it is a folder.
+fn unreadable_reason(path: &str) -> &'static str {
+    if std::path::Path::new(path).is_dir() {
+        "is a folder; pass its files, or a list of them with --input-list"
+    } else {
+        "failed to read input file"
+    }
+}
+
 /// What a file with no known Lua header most likely is, to follow an error about its format.
 fn unknown_format_hint(bytes: &[u8]) -> &'static str {
     if bytes.is_empty() {
@@ -2125,7 +2146,7 @@ fn handle_batch_query(
                     available_fact_count: 0,
                 };
                 render::print_json_line(&end_rec, writer)?;
-                eprintln!("error: {path_str}: failed to read input file");
+                eprintln!("error: {path_str}: {}", unreadable_reason(path_str));
                 continue;
             }
         };
@@ -2161,7 +2182,10 @@ fn handle_batch_query(
                     );
                     (diag, msg)
                 } else if parse_code == ExitCode::UnsupportedFormat {
-                    let msg = format!("Unknown or unsupported bytecode format: '{path_str}'");
+                    let msg = match unread_reason(&bytes) {
+                        Some(reason) => format!("'{path_str}' {reason}"),
+                        None => format!("Unknown or unsupported bytecode format: '{path_str}'"),
+                    };
                     let mut diag = Diagnostic::error(
                         "PARSE-UNKNOWN-001",
                         DiagnosticCategory::Parse,
@@ -2197,7 +2221,9 @@ fn handle_batch_query(
                     "PARSE-SOURCE-001" => {
                         "looks like plain text, such as Lua source, not compiled Lua"
                     }
-                    "PARSE-UNKNOWN-001" => "unknown or unsupported bytecode format",
+                    "PARSE-UNKNOWN-001" => {
+                        unread_reason(&bytes).unwrap_or("unknown or unsupported bytecode format")
+                    }
                     _ => "failed to parse Lua bytecode chunk",
                 };
                 let parse_identity = InputIdentity {
@@ -3065,7 +3091,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     available_fact_count: 0,
                 };
                 render::print_json_line(&end_rec, writer)?;
-                eprintln!("error: {path_str}: failed to read input file");
+                eprintln!("error: {path_str}: {}", unreadable_reason(path_str));
                 continue;
             }
         };
@@ -3101,7 +3127,10 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     );
                     (diag, msg)
                 } else if parse_code == ExitCode::UnsupportedFormat {
-                    let msg = format!("Unknown or unsupported bytecode format: '{path_str}'");
+                    let msg = match unread_reason(&bytes) {
+                        Some(reason) => format!("'{path_str}' {reason}"),
+                        None => format!("Unknown or unsupported bytecode format: '{path_str}'"),
+                    };
                     let mut diag = Diagnostic::error(
                         "PARSE-UNKNOWN-001",
                         DiagnosticCategory::Parse,
@@ -3137,7 +3166,9 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     "PARSE-SOURCE-001" => {
                         "looks like plain text, such as Lua source, not compiled Lua"
                     }
-                    "PARSE-UNKNOWN-001" => "unknown or unsupported bytecode format",
+                    "PARSE-UNKNOWN-001" => {
+                        unread_reason(&bytes).unwrap_or("unknown or unsupported bytecode format")
+                    }
                     _ => "failed to parse Lua bytecode chunk",
                 };
                 let parse_identity = InputIdentity {

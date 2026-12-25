@@ -736,6 +736,41 @@ fn test_batch_export_outcome_matrix_is_total_and_path_qualified() {
 }
 
 #[test]
+fn test_batches_say_why_they_cannot_read_a_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = |name: &str| dir.path().join(name).to_str().expect("path").to_string();
+    std::fs::write(path("jit"), b"\x1bLJ\x02\x02\x00").expect("write");
+    std::fs::write(path("empty"), b"").expect("write");
+    std::fs::create_dir(path("folder")).expect("folder");
+    let list = path("list.txt");
+    let names = ["jit", "empty", "folder"].map(path);
+    std::fs::write(&list, names.join("\n")).expect("write");
+    for command in [
+        vec!["export"],
+        vec!["query", "--where", "mnemonic == 'CALL'"],
+    ] {
+        let output = Command::new(get_luad_bin())
+            .args(command)
+            .args(["--input-list", &list])
+            .output()
+            .expect("run");
+        let stderr = String::from_utf8(output.stderr).expect("text");
+        let stdout = String::from_utf8(output.stdout).expect("text");
+        let reasons = [
+            "is LuaJIT bytecode, which luad doesn't read",
+            "is empty",
+            "is a folder; pass its files, or a list of them with --input-list",
+        ];
+        for (name, reason) in names.iter().zip(reasons) {
+            assert!(stderr.contains(&format!("{name}: {reason}")), "{stderr}");
+        }
+        for reason in &reasons[..2] {
+            assert!(stdout.contains(reason), "{stdout}");
+        }
+    }
+}
+
+#[test]
 fn test_batch_export_help_discovers_fact_families() {
     let luad = get_luad_bin();
     let output = Command::new(&luad)
