@@ -44,7 +44,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
   files had the same fault.
 - In bytecode that `luac` would not write, two kinds of old value are no longer reported: one
   that string joining (`CONCAT`) had replaced, such as the name passed to `require` or a method's
-  object, and one that `LOADNIL` had cleared in a register below its first.
+  object, and one that `LOADNIL` had cleared in a register below its first. A function with a
+  `TAILCALL` for a fixed number of results is not followed, and its values are `analysis-limit`:
+  what Lua calls after it can overwrite any register.
 - `origins` no longer shows what a table held before something else may have changed it: a call
   that can reach it through a closure or another table, a write through a value loaded from
   elsewhere, or a write under an unknown key. What was computed from the table earlier, such as

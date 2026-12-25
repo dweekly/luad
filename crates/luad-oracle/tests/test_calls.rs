@@ -769,6 +769,39 @@ fn registers_outside_the_result_are_not_kept_after_they_change() {
     }
 }
 
+/// A C function called with `TAILCALL` can leave Lua too little stack, whatever number of results
+/// the instruction asks for. The next metamethod then overwrites registers in use.
+#[test]
+fn nothing_is_known_where_a_tail_call_can_lower_the_stack() {
+    let strings = ["collectgarbage", "sink", "x", "meta", "key"];
+    let listed = |results: u16, is_reached: bool| {
+        let chunk = chunk_with(&strings, |k| {
+            let mut code = vec![
+                Raw::encode_iabx(Op::GetGlobal, 0, k("collectgarbage")),
+                Raw::encode_iabc(Op::TailCall, 0, 1, results),
+                Raw::encode_iabx(Op::LoadK, 2, k("x")),
+                Raw::encode_iabx(Op::GetGlobal, 3, k("meta")),
+                Raw::encode_iabc(Op::GetTable, 4, 3, 256 + k("key") as u16),
+                Raw::encode_iabx(Op::GetGlobal, 3, k("sink")),
+                Raw::encode_iabc(Op::Move, 4, 2, 0),
+                Raw::encode_iabc(Op::Call, 3, 2, 1),
+                Raw::encode_iabc(Op::Return, 0, 1, 0),
+            ];
+            if !is_reached {
+                let tail_call = code.remove(1);
+                code.push(tail_call);
+                code.push(Raw::encode_iabc(Op::Return, 0, 1, 0));
+            }
+            code
+        });
+        expressions(&chunk)
+    };
+    let unknown = ["<analysis-limit>()", "<analysis-limit>(<analysis-limit>)"];
+    assert_eq!(listed(1, true), unknown);
+    assert_eq!(listed(2, true), unknown);
+    assert_eq!(listed(1, false)[0], r#"sink("x")"#);
+}
+
 /// Arguments that could not be followed keep their place.
 #[test]
 fn an_open_argument_list_keeps_its_fixed_arguments() {

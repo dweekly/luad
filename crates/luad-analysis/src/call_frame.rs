@@ -2,6 +2,8 @@
 
 use luad_core::{SemanticInstruction, TypedOperand};
 
+use crate::ControlFlowGraph;
+
 /// First register whose pre-instruction value cannot be retained across this call.
 ///
 /// Lua/C callees reuse the stack starting at their caller's function slot. Fixed
@@ -47,4 +49,23 @@ pub(crate) fn changed_in_place(instruction: &SemanticInstruction) -> Option<(u8,
         }
         _ => None,
     }
+}
+
+/// Whether a function can go on with less stack than its registers need, so that anything it
+/// calls later, also a metamethod, overwrites registers that no instruction names.
+///
+/// Lua 5.1 always runs `TAILCALL` for all results, whatever its C operand says, and a C function
+/// that returns few of them leaves the top of the stack there. With C = 0 the bytecode check
+/// makes the next instruction restore it. The compiler never writes another value.
+pub(crate) fn can_lose_stack_top(
+    instructions: &[SemanticInstruction],
+    cfg: &ControlFlowGraph,
+) -> bool {
+    let reachable = cfg.blocks.iter().filter(|block| block.is_reachable);
+    reachable
+        .flat_map(|block| &block.instruction_pcs)
+        .filter_map(|&pc| instructions.get(pc))
+        .any(|instruction| {
+            instruction.mnemonic == "TAILCALL" && instruction.raw_word >> 14 & 0x1ff != 0
+        })
 }
