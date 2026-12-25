@@ -39,6 +39,9 @@ const MAX_FILE_VALUE_WORK: usize = 24_000_000;
 /// Registers compared where paths meet, for each unit of work.
 const REGISTERS_MET_PER_WORK: usize = 16;
 
+/// Nodes or evidence IDs compared for each unit of work.
+const COMPARED_PER_WORK: usize = 8;
+
 /// What the register values of the functions in one file may still cost.
 pub(crate) struct FileWork(Cell<usize>);
 
@@ -51,32 +54,40 @@ impl FileWork {
 /// What the register values of one function may still cost.
 pub(crate) struct ValueWork<'a> {
     file: &'a FileWork,
-    left: usize,
-    exceeded: bool,
+    left: Cell<usize>,
+    exceeded: Cell<bool>,
 }
 
 impl<'a> ValueWork<'a> {
     pub(crate) fn new(file: &'a FileWork) -> Self {
         Self {
             file,
-            left: MAX_VALUE_WORK,
-            exceeded: false,
+            left: Cell::new(MAX_VALUE_WORK),
+            exceeded: Cell::new(false),
         }
     }
 
-    pub(crate) fn charge(&mut self, cost: usize) {
-        self.exceeded |= cost > self.left || cost > self.file.0.get();
-        self.left = self.left.saturating_sub(cost);
-        self.file.0.set(self.file.0.get().saturating_sub(cost));
+    pub(crate) fn charge(&self, cost: usize) {
+        for remaining in [&self.left, &self.file.0] {
+            if cost > remaining.get() {
+                self.exceeded.set(true);
+            }
+            remaining.set(remaining.get().saturating_sub(cost));
+        }
+    }
+
+    /// Count nodes and evidence IDs that were compared, not built.
+    pub(crate) fn charge_compared(&self, count: usize) {
+        self.charge(count.div_ceil(COMPARED_PER_WORK));
     }
 
     /// Count the comparison of every register in each state that reaches a block.
-    pub(crate) fn charge_meet(&mut self, predecessors: usize, frame_size: usize) {
+    pub(crate) fn charge_meet(&self, predecessors: usize, frame_size: usize) {
         self.charge((predecessors * frame_size).div_ceil(REGISTERS_MET_PER_WORK));
     }
 
     pub(crate) fn exceeded(&self) -> bool {
-        self.exceeded
+        self.exceeded.get()
     }
 }
 
@@ -485,7 +496,7 @@ fn run_dataflow(
         .collect();
     let mut steps = 0usize;
     let mut exhausted = false;
-    let mut work = ValueWork::new(file_work);
+    let work = ValueWork::new(file_work);
 
     while let Some(block_idx) = worklist.pop_first() {
         let block = &cfg.blocks[block_idx];
@@ -497,8 +508,13 @@ fn run_dataflow(
             in_states[block_idx].clone()
         } else {
             work.charge_meet(block.predecessors.len(), frame_size);
-            meet_predecessors(block, &out_states, frame_size)
+            meet_predecessors(block, &out_states, frame_size, &work)
         };
+        work.charge_compared(states_comparison_cost(&incoming, &in_states[block_idx]));
+        if work.exceeded() {
+            exhausted = true;
+            break;
+        }
         if !register_states_equal(&incoming, &in_states[block_idx]) {
             work.charge(incoming.iter().map(value_cost).sum());
             in_states[block_idx] = incoming.clone();
@@ -528,6 +544,11 @@ fn run_dataflow(
             break;
         }
 
+        work.charge_compared(states_comparison_cost(&state, &out_states[block_idx]));
+        if work.exceeded() {
+            exhausted = true;
+            break;
+        }
         if !register_states_equal(&state, &out_states[block_idx]) {
             out_states[block_idx] = state;
             for edge in &block.successors {
@@ -562,11 +583,35 @@ fn value_cost(value: &FlowValue) -> usize {
     }
 }
 
+/// Most evidence IDs looked at to compare two values, or nothing if they are one value.
+fn comparison_cost(left: &FlowValue, right: &FlowValue) -> usize {
+    match (left, right) {
+        (FlowValue::Known(left), FlowValue::Known(right)) if !Arc::ptr_eq(left, right) => {
+            left.evidence.len() + right.evidence.len()
+        }
+        _ => 0,
+    }
+}
+
+fn states_comparison_cost(left: &RegisterState, right: &RegisterState) -> usize {
+    let slots = left.iter().zip(right);
+    slots
+        .map(|(left, right)| comparison_cost(left, right))
+        .sum()
+}
+
+/// Join the states of all predecessors. Stops early, with a result that means nothing, once
+/// `work` is used up.
 fn meet_predecessors(
     block: &crate::BasicBlock,
     out_states: &[RegisterState],
     frame_size: usize,
+    work: &ValueWork,
 ) -> RegisterState {
+    let meet = |left: &FlowValue, right: &FlowValue| {
+        work.charge_compared(comparison_cost(left, right));
+        meet_value(left, right)
+    };
     let mut result = vec![FlowValue::Bottom; frame_size];
     let states = || {
         let predecessors = block.predecessors.iter();
@@ -574,18 +619,27 @@ fn meet_predecessors(
     };
     if block.predecessors.len() >= MANY_PREDECESSORS {
         for (index, slot) in result.iter_mut().enumerate() {
+            if work.exceeded() {
+                break;
+            }
             let mut joined = MergeTree::default();
             for value in states().filter_map(|state| state.get(index)) {
-                joined.push(value.clone(), meet_value);
+                if work.exceeded() {
+                    break;
+                }
+                joined.push(value.clone(), meet);
             }
-            *slot = joined.finish(meet_value).unwrap_or(FlowValue::Bottom);
+            *slot = joined.finish(meet).unwrap_or(FlowValue::Bottom);
         }
         return result;
     }
     for predecessor in &block.predecessors {
         if let Some(state) = out_states.get(*predecessor) {
             for (slot, incoming) in result.iter_mut().zip(state) {
-                *slot = meet_value(slot, incoming);
+                if work.exceeded() {
+                    break;
+                }
+                *slot = meet(slot, incoming);
             }
         }
     }

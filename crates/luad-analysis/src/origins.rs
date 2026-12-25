@@ -440,8 +440,8 @@ impl ArgumentBudget {
         }
     }
 
-    fn look_back_one(&self) -> bool {
-        self.charge(&self.lookback_steps, 1)
+    fn look_back(&self, steps: usize) -> bool {
+        self.charge(&self.lookback_steps, steps)
     }
 
     fn keep(&self, expression: &OriginExpression) -> bool {
@@ -633,7 +633,7 @@ fn run_dataflow(
         .collect();
     let mut steps = 0usize;
     let mut exhausted = false;
-    let mut work = ValueWork::new(file_work);
+    let work = ValueWork::new(file_work);
     let mut changes_by_block: Vec<Option<Vec<SlotChanges>>> = vec![None; cfg.blocks.len()];
     while let Some(block_index) = worklist.pop_first() {
         let block = &cfg.blocks[block_index];
@@ -641,15 +641,25 @@ fn run_dataflow(
             continue;
         }
         work.charge_meet(block.predecessors.len(), frame_size);
-        let mut incoming =
-            meet_predecessors(block, &cfg.blocks, &out_states, &skip_states, frame_size);
+        let mut incoming = meet_predecessors(
+            block,
+            &cfg.blocks,
+            &out_states,
+            &skip_states,
+            frame_size,
+            &work,
+        );
         // A loop may lead back to the first instruction, so the call is one of several ways in.
         if block.is_entry {
             for (slot, initial) in incoming.iter_mut().zip(&entry) {
-                *slot = meet_value(slot, initial);
+                *slot = meet_value(slot, initial, &work);
             }
         }
         work.charge(incoming.iter().map(value_cost).sum());
+        if work.exceeded() {
+            exhausted = true;
+            break;
+        }
         in_states[block_index] = incoming.clone();
         let mut state = incoming;
         let mut skip_state: Option<RegisterState> = None;
@@ -681,7 +691,13 @@ fn run_dataflow(
         if exhausted {
             break;
         }
-        if state != out_states[block_index] || skip_state != skip_states[block_index] {
+        let kept = &out_states[block_index];
+        work.charge_compared(states_comparison_cost(&state, kept));
+        if work.exceeded() {
+            exhausted = true;
+            break;
+        }
+        if state != *kept || skip_state != skip_states[block_index] {
             let changes = changes_by_block[block_index]
                 .get_or_insert_with(|| vec![SlotChanges::default(); state.len()]);
             let mut circulating = Vec::new();
@@ -729,12 +745,7 @@ fn run_dataflow(
                 );
             }
             if !circulating.is_empty() {
-                pool_evidence(
-                    &mut state,
-                    &out_states[block_index],
-                    &circulating,
-                    &mut work,
-                );
+                pool_evidence(&mut state, &out_states[block_index], &circulating, &work);
             }
             // Widening can restore the state already stored, and then nothing has changed.
             if state == out_states[block_index] && skip_state == skip_states[block_index] {
@@ -771,7 +782,7 @@ fn pool_evidence(
     state: &mut RegisterState,
     previous: &RegisterState,
     registers: &[usize],
-    work: &mut ValueWork,
+    work: &ValueWork,
 ) {
     let held: Vec<(usize, Arc<HeldOrigin>, &HeldOrigin)> = registers
         .iter()
@@ -801,10 +812,7 @@ fn pool_evidence(
 /// Every instruction that copies a value adds itself to the evidence, so one register's value
 /// reached another when all of its evidence did. Two registers with equal values are not
 /// enough: each may have its own source.
-fn circles(
-    held: &[(usize, Arc<HeldOrigin>, &HeldOrigin)],
-    work: &mut ValueWork,
-) -> Vec<Vec<usize>> {
+fn circles(held: &[(usize, Arc<HeldOrigin>, &HeldOrigin)], work: &ValueWork) -> Vec<Vec<usize>> {
     let mut reached_by: Vec<Vec<usize>> = Vec::with_capacity(held.len());
     let mut reaches: Vec<Vec<usize>> = vec![Vec::new(); held.len()];
     for (to, (_, next, _)) in held.iter().enumerate() {
@@ -869,7 +877,8 @@ fn includes(all: &[StableId], part: &[StableId]) -> bool {
 ///
 /// A predecessor ending in an instruction whose write is conditional has two distinct
 /// out-states, and which one reaches this block is a property of the edge, not of the
-/// predecessor. `skip_states` holds the state for the `ConditionalSkip` outcome where one
+/// predecessor. Stops early, with a result that means nothing, once `work` is used up.
+/// `skip_states` holds the state for the `ConditionalSkip` outcome where one
 /// exists; every other edge takes the ordinary out-state.
 fn meet_predecessors(
     block: &crate::BasicBlock,
@@ -877,6 +886,7 @@ fn meet_predecessors(
     out_states: &[RegisterState],
     skip_states: &[Option<RegisterState>],
     frame_size: usize,
+    work: &ValueWork,
 ) -> RegisterState {
     let states = block.predecessors.iter().filter_map(|predecessor| {
         let skipped = blocks.get(*predecessor).is_some_and(|previous| {
@@ -893,13 +903,19 @@ fn meet_predecessors(
     if block.predecessors.len() >= MANY_PREDECESSORS {
         let states: Vec<_> = states.collect();
         for (index, slot) in result.iter_mut().enumerate() {
-            *slot = meet_many(states.iter().filter_map(|state| state.get(index)));
+            if work.exceeded() {
+                break;
+            }
+            *slot = meet_many(states.iter().filter_map(|state| state.get(index)), work);
         }
         return result;
     }
     for state in states {
         for (slot, incoming) in result.iter_mut().zip(state) {
-            *slot = meet_value(slot, incoming);
+            if work.exceeded() {
+                break;
+            }
+            *slot = meet_value(slot, incoming, work);
         }
     }
     result
@@ -911,25 +927,44 @@ fn meet_predecessors(
 /// The reason of a value that a limit left unknown, or else a conflict from a loop, decides the
 /// result wherever it comes. `meet_value` alone would keep the reason of a set that outgrew its
 /// alternatives before that value came.
-fn meet_many<'a>(values: impl Iterator<Item = &'a FlowValue>) -> FlowValue {
+fn meet_many<'a>(values: impl Iterator<Item = &'a FlowValue>, work: &ValueWork) -> FlowValue {
     /// Different values kept apart. A set of alternatives holds fewer, so with more than this
     /// the result is one unknown value.
     const MAX_KINDS: usize = 2 * MAX_ALTERNATIVES;
 
     let same = |left: &FlowValue, right: &FlowValue| match (left, right) {
         (FlowValue::Origin(left), FlowValue::Origin(right)) => {
-            Arc::ptr_eq(&left.expression, &right.expression) || same_shape(left, right)
+            let one = Arc::ptr_eq(&left.expression, &right.expression);
+            if !one {
+                work.charge_compared(left.cost.min(right.cost));
+            }
+            one || same_shape(left, right)
         }
         _ => false,
     };
+    let meet = |left: &FlowValue, right: &FlowValue| meet_value(left, right, work);
     let mut kinds: Vec<(&FlowValue, MergeTree<FlowValue>)> = Vec::new();
     let mut others = MergeTree::default();
+    let mut last_other: Option<&FlowValue> = None;
     let mut cutoff = None;
     let mut has_conflict = false;
     for value in values {
         let FlowValue::Origin(origin) = value else {
             continue;
         };
+        // Most branches leave a register alone, and the same value again changes nothing.
+        let mut seen = kinds.iter().map(|(first, _)| *first).chain(last_other);
+        let is_repeated = seen.any(|seen| match seen {
+            FlowValue::Origin(seen) => Arc::ptr_eq(seen, origin),
+            FlowValue::Bottom => false,
+        });
+        if is_repeated {
+            continue;
+        }
+        if work.exceeded() {
+            break;
+        }
+        work.charge_compared(origin.cost);
         cutoff = cutoff.or_else(|| first_cutoff(origin));
         has_conflict = has_conflict || has_control_flow_conflict(origin);
         let known = kinds.iter().position(|(first, _)| same(first, value));
@@ -939,16 +974,19 @@ fn meet_many<'a>(values: impl Iterator<Item = &'a FlowValue>) -> FlowValue {
                 kinds.push((value, MergeTree::default()));
                 &mut kinds.last_mut().expect("just added").1
             }
-            None => &mut others,
+            None => {
+                last_other = Some(value);
+                &mut others
+            }
         };
-        tree.push(value.clone(), meet_value);
+        tree.push(value.clone(), meet);
     }
     let joined = kinds
         .into_iter()
         .map(|(_, tree)| tree)
         .chain([others])
-        .filter_map(|tree| tree.finish(meet_value))
-        .reduce(|left, right| meet_value(&left, &right))
+        .filter_map(|tree| tree.finish(meet))
+        .reduce(|left, right| meet(&left, &right))
         .unwrap_or(FlowValue::Bottom);
     let reason = cutoff.or(has_conflict.then_some(OriginUnknownReason::ControlFlowConflict));
     match (joined, reason) {
@@ -959,7 +997,7 @@ fn meet_many<'a>(values: impl Iterator<Item = &'a FlowValue>) -> FlowValue {
     }
 }
 
-fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
+fn meet_value(left: &FlowValue, right: &FlowValue, work: &ValueWork) -> FlowValue {
     match (left, right) {
         (FlowValue::Bottom, value) | (value, FlowValue::Bottom) => value.clone(),
         (FlowValue::Origin(same), FlowValue::Origin(right)) if Arc::ptr_eq(same, right) => {
@@ -971,6 +1009,12 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
             if Arc::ptr_eq(&left.expression, &right.expression) {
                 return FlowValue::Origin(Arc::clone(known));
             }
+            work.charge_compared(left.cost + right.cost);
+            if left.expression == right.expression {
+                return FlowValue::Origin(Arc::clone(known));
+            }
+            // Either way both are copied from here on.
+            work.charge(left.cost + right.cost);
             if let Some(merged) = merge_equal(left, right) {
                 if merged == *known.expression {
                     return FlowValue::Origin(Arc::clone(known));
@@ -1042,6 +1086,21 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
             FlowValue::origin(result)
         }
     }
+}
+
+/// Most nodes and evidence IDs looked at to compare the registers of two states.
+fn states_comparison_cost(left: &RegisterState, right: &RegisterState) -> usize {
+    let slots = left.iter().zip(right);
+    slots
+        .map(|slots| match slots {
+            (FlowValue::Origin(left), FlowValue::Origin(right))
+                if !Arc::ptr_eq(&left.expression, &right.expression) =>
+            {
+                left.cost + right.cost
+            }
+            _ => 0,
+        })
+        .sum()
 }
 
 /// Update the registers for one instruction, and return what that cost besides the value of its
@@ -2018,7 +2077,7 @@ fn reconstruct_table_literal(
     let mut newtable_inst = None;
 
     for &pc in pcs_before.iter().rev() {
-        if !budget.look_back_one() {
+        if !budget.look_back(1) {
             return limit();
         }
         let Some(inst) = instructions.get(pc) else {
@@ -2102,12 +2161,21 @@ fn reconstruct_table_literal(
     let mut seen_settable = false;
 
     for &pc in span_pcs {
-        if !budget.look_back_one() {
-            return limit();
-        }
         let Some(inst) = instructions.get(pc) else {
             continue;
         };
+        // A value stored in this table is copied.
+        let copied = match stored_values.get(&pc) {
+            Some(FlowValue::Origin(value))
+                if register_operand(inst, 0).is_some_and(|table| aliases.contains(&table)) =>
+            {
+                value.cost
+            }
+            _ => 0,
+        };
+        if !budget.look_back(1 + copied) {
+            return limit();
+        }
 
         if inst.mnemonic == "CLOSURE" && !reachable_elsewhere {
             // Blocks leave out the captures, which follow the instruction.
@@ -3831,7 +3899,7 @@ mod tests {
             },
             [],
         ));
-        let joined = meet_value(&parameter, &literal);
+        let joined = meet_value(&parameter, &literal, &ValueWork::new(&FileWork::new()));
         let OriginExpressionKind::Alternatives { options } = origin_from_flow(joined.clone()).kind
         else {
             panic!("expected alternatives, got {joined:?}");
@@ -3886,7 +3954,11 @@ mod tests {
     #[test]
     fn unresolved_join_keeps_the_resolved_side_and_the_unresolved_reason() {
         let unresolved = FlowValue::origin(unknown(OriginUnknownReason::DynamicKey, []));
-        let joined = meet_value(&root_parameter(), &unresolved);
+        let joined = meet_value(
+            &root_parameter(),
+            &unresolved,
+            &ValueWork::new(&FileWork::new()),
+        );
         let FlowValue::Origin(ref origin) = joined else {
             panic!("expected an origin, got {joined:?}");
         };
@@ -3923,7 +3995,10 @@ mod tests {
         // would stop only by exhausting its step budget.
         let widened = FlowValue::origin(unknown(OriginUnknownReason::ControlFlowConflict, []));
         for other in [root_parameter(), widened.clone()] {
-            for joined in [meet_value(&widened, &other), meet_value(&other, &widened)] {
+            for joined in [
+                meet_value(&widened, &other, &ValueWork::new(&FileWork::new())),
+                meet_value(&other, &widened, &ValueWork::new(&FileWork::new())),
+            ] {
                 assert!(
                     matches!(
                         origin_from_flow(joined.clone()).kind,
@@ -3956,7 +4031,11 @@ mod tests {
             },
             [],
         ));
-        let joined = meet_value(&embedded, &root_parameter());
+        let joined = meet_value(
+            &embedded,
+            &root_parameter(),
+            &ValueWork::new(&FileWork::new()),
+        );
         assert!(
             matches!(
                 origin_from_flow(joined.clone()).kind,
