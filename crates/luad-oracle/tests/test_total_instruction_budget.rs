@@ -4,10 +4,12 @@
 //! across a chunk are charged to one budget before any instruction vector is allocated.
 //! Official compilers produce the inputs; nothing is executed.
 
+use std::collections::HashSet;
+
 use luad_core::diagnostic::Diagnostic;
 use luad_core::limits::{ParseMode, ResourceLimits};
-use luad_core::model::{Chunk, Prototype};
-use luad_core::reader::SafeReader;
+use luad_core::model::{Chunk, ConstantValue, LuaString, Prototype};
+use luad_core::reader::{SafeReader, MAX_MODEL_MEMORY};
 
 const SOURCE: &str =
     "local function a(x) return x + 1 end\nlocal function b(y) return a(y) * 2 end\nreturn b(3)\n";
@@ -157,37 +159,78 @@ fn chunk_of_nil_constants(functions: usize, constants: usize) -> Vec<u8> {
 
 #[test]
 fn test_many_small_constants_are_refused_before_they_fill_memory() {
-    let decode = |functions| {
-        let bytes = chunk_of_nil_constants(functions, 250_000);
-        luad_dialect_lua51::decode_chunk_lua51(&mut SafeReader::new(&bytes)).map_err(|d| d.code)
-    };
-    let chunk = decode(2).expect("an unusual file of ordinary size");
+    let bytes = chunk_of_nil_constants(2, 250_000);
+    let mut reader = SafeReader::new(&bytes);
+    let chunk = luad_dialect_lua51::decode_chunk_lua51(&mut reader).expect("ordinary size");
     assert_eq!(chunk.main_proto.protos[1].constants.len(), 250_000);
-    assert_eq!(decode(24).expect_err("too many"), "CORE-LIMIT-006");
+    let needed = reader.model_memory();
+    assert!(needed > 50 * bytes.len(), "{needed}");
+
+    // Fill the budget beforehand, so that the test needs little memory itself.
+    let decode_with_room_for = |room: usize| {
+        let mut reader = SafeReader::new(&bytes);
+        reader.charge_memory(MAX_MODEL_MEMORY - room).unwrap();
+        luad_dialect_lua51::decode_chunk_lua51(&mut reader).map_err(|d| d.code)
+    };
+    assert!(decode_with_room_for(needed).is_ok());
+    let refused = decode_with_room_for(needed - 1);
+    assert!(refused.is_err_and(|code| code == "CORE-LIMIT-006"));
+}
+
+/// The memory of everything in `proto`, counting text that several parts share once.
+fn memory(proto: &Prototype, seen: &mut HashSet<*const u8>) -> usize {
+    let mut text = |string: &LuaString| {
+        let mut own = |pointer: *const u8, len: usize| if seen.insert(pointer) { len } else { 0 };
+        own(string.raw_bytes.as_ptr(), string.raw_bytes.len())
+            + own(string.display.as_ptr(), string.display.len())
+    };
+    let mut own = size_of::<Prototype>() + proto.line_info.len();
+    own += proto.source_name.iter().map(&mut text).sum::<usize>();
+    own += size_of_val(&*proto.instructions) + size_of_val(&*proto.constants);
+    own += size_of_val(&*proto.upvalues) + size_of_val(&*proto.abs_line_info);
+    own += size_of_val(&*proto.loc_vars) + size_of_val(&*proto.upvalue_names);
+    for instruction in &proto.instructions {
+        own += instruction.raw_hex.len();
+    }
+    for constant in &proto.constants {
+        own += match &constant.value {
+            ConstantValue::Nil | ConstantValue::Boolean(_) => 0,
+            ConstantValue::Integer { raw_hex, .. } | ConstantValue::Float { raw_hex, .. } => {
+                raw_hex.len()
+            }
+            ConstantValue::ShortString(string) | ConstantValue::LongString(string) => text(string),
+        };
+    }
+    own += proto.loc_vars.iter().map(|l| text(&l.name)).sum::<usize>();
+    let names = proto.upvalue_names.iter().flatten();
+    own += names.map(&mut text).sum::<usize>();
+    let children = proto.protos.iter().map(|child| memory(child, seen));
+    own + children.sum::<usize>()
 }
 
 #[test]
-fn test_every_part_of_the_model_is_charged() {
-    fn parts(proto: &Prototype) -> usize {
-        let own = proto.instructions.len()
-            + proto.constants.len()
-            + proto.upvalues.len()
-            + proto.abs_line_info.len()
-            + proto.loc_vars.len()
-            + proto.upvalue_names.len();
-        own + proto.protos.iter().map(parts).sum::<usize>()
+fn test_the_memory_of_every_part_of_the_model_is_charged() {
+    let mut source = String::from("local a, b = 1, 'x' return function(c) local d = a\n");
+    for i in 0..300 {
+        source += &format!("b.field{i} = d + {i}.5\n");
     }
-    let source = "local a, b = 1, 'x' return function(c) local d = a return b, c, d end";
+    source += "return b, c, d, '\\1\\2\\3' end";
     let compiled = [
-        luad_oracle::compile_source_lua51(source, false).unwrap(),
-        luad_oracle::compile_source_lua52(source, false).unwrap(),
-        luad_oracle::compile_source_lua53(source, false).unwrap(),
-        luad_oracle::compile_source_lua54(source, false).unwrap(),
-        luad_oracle::compile_source_lua55(source, false).unwrap(),
+        luad_oracle::compile_source_lua51(&source, false).unwrap(),
+        luad_oracle::compile_source_lua52(&source, false).unwrap(),
+        luad_oracle::compile_source_lua53(&source, false).unwrap(),
+        luad_oracle::compile_source_lua54(&source, false).unwrap(),
+        luad_oracle::compile_source_lua55(&source, false).unwrap(),
     ];
     for (bytes, (name, _, decoder)) in compiled.iter().zip(dialects()) {
         let mut reader = SafeReader::new(bytes);
         let chunk = decoder(&mut reader).unwrap();
-        assert!(reader.total_records() >= parts(&chunk.main_proto), "{name}");
+        let needed = memory(&chunk.main_proto, &mut HashSet::new());
+        let charged = reader.model_memory();
+        // The rest is what the allocator adds to each small text.
+        assert!(
+            (needed..needed * 3 / 2).contains(&charged),
+            "{name}: {charged} charged for {needed}"
+        );
     }
 }

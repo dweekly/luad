@@ -218,7 +218,7 @@ fn load_string_51(
                 .with_source(size_loc.clone())
         })?;
         let bytes_with_null = reader.read_exact(size)?;
-        let string = LuaString::from_bytes(&bytes_with_null[..content_len]);
+        let string = reader.lua_string(&bytes_with_null[..content_len])?;
         let terminator = bytes_with_null[content_len];
         if terminator != 0 {
             // The official loader drops the last byte without checking it.
@@ -236,6 +236,138 @@ fn load_string_51(
         }
         Ok(Some(string))
     }
+}
+
+/// Read `sizek` constants. Apart from the functions, so that nested ones need less stack.
+fn load_constants(
+    reader: &mut SafeReader,
+    path: &ProtoPath,
+    sizek: usize,
+    layout: &ChunkLayout,
+) -> Result<Vec<Constant>, Diagnostic> {
+    let mut constants = Vec::with_capacity(reader.safe_capacity(sizek, 1));
+    for idx in 0..sizek {
+        let const_pos = reader.position();
+        let const_cursor = reader.cursor_offset();
+        let tag = reader.read_u8()?;
+
+        let val = match tag {
+            0 => ConstantValue::Nil,
+            1 => {
+                let b = reader.read_u8()?;
+                if b > 1 {
+                    // The official loader reads any nonzero byte as true.
+                    let diag = Diagnostic::warning(
+                        "L51-CONST-009",
+                        DiagnosticCategory::Parse,
+                        StableId::constant(path.clone(), idx),
+                        format!("Boolean constant is stored as {b}, which no Lua compiler writes; Lua reads it as true"),
+                    )
+                    .with_source(SourceLocation::new(const_pos, &[tag, b]));
+                    reader.record_diagnostic(diag)?;
+                }
+                ConstantValue::Boolean(b != 0)
+            }
+            // LUA_TNUMBER carries one `lua_Number` of the declared width. The stock
+            // header's integral flag (byte 11, `lundump.c`: `(lua_Number)0.5 == 0`)
+            // says whether that type is an integer or a floating-point type, so the
+            // same four or eight bytes decode as a two's-complement integer under
+            // flag 1 and as IEEE-754 under flag 0. The LNUM32 profile keeps tag 3
+            // floating-point and carries its integers in tag 9 below; its byte 11 is
+            // `sizeof(lua_Integer)`, which `ChunkLayout::validate` pins to 4.
+            3 => {
+                if layout.integral_flag == 1 {
+                    if layout.lua_number_size == 4 {
+                        let i_val = reader.read_i32()?;
+                        ConstantValue::Integer {
+                            val: i64::from(i_val),
+                            raw_hex: reader.hex(&i_val.to_le_bytes())?,
+                        }
+                    } else {
+                        let i_val = reader.read_i64()?;
+                        ConstantValue::Integer {
+                            val: i_val,
+                            raw_hex: reader.hex(&i_val.to_le_bytes())?,
+                        }
+                    }
+                } else if layout.lua_number_size == 4 {
+                    let raw_bits = reader.read_u32()?;
+                    let f32_val = f32::from_bits(raw_bits);
+                    let f_val = f64::from(f32_val);
+                    ConstantValue::Float {
+                        val: f_val,
+                        raw_hex: reader.hex(&raw_bits.to_le_bytes())?,
+                        is_nan: f_val.is_nan(),
+                        is_inf: f_val.is_infinite(),
+                    }
+                } else {
+                    let f_val = reader.read_f64()?;
+                    ConstantValue::Float {
+                        val: f_val,
+                        raw_hex: reader.hex(&f_val.to_le_bytes())?,
+                        is_nan: f_val.is_nan(),
+                        is_inf: f_val.is_infinite(),
+                    }
+                }
+            }
+            4 => {
+                let Some(string) = load_string_51(reader, layout.sizeof_sizet)? else {
+                    let source = reader.source_since(const_cursor)?;
+                    let diag = Diagnostic::error(
+                        "L51-CONST-007",
+                        DiagnosticCategory::Parse,
+                        StableId::constant(path.clone(), idx),
+                        "String constant has no string: its stored length is 0",
+                    )
+                    .with_source(source);
+                    reader.record_diagnostic(diag.clone())?;
+                    return Err(diag);
+                };
+                ConstantValue::ShortString(string)
+            }
+            // OpenWrt/eLua LNUM patch adds LUA_TINT = 9: a 4-byte signed integer
+            // constant. Explicitly gated behind the LNUM32 profiles.
+            9 => {
+                if layout.profile.is_lnum32() {
+                    let i_val = reader.read_i32()?;
+                    ConstantValue::Integer {
+                        val: i_val as i64,
+                        raw_hex: reader.hex(&i_val.to_le_bytes())?,
+                    }
+                } else {
+                    let diag = Diagnostic::error(
+                        "L51-CONST-002",
+                        DiagnosticCategory::Parse,
+                        StableId::constant(path.clone(), idx),
+                        "Invalid constant tag 9: tag 9 is an LNUM extension; use profile 'lua5.1-lnum32' to decode",
+                    )
+                    .with_source(SourceLocation::new(const_pos, &[tag]));
+                    reader.record_diagnostic(diag.clone())?;
+                    return Err(diag);
+                }
+            }
+            other => {
+                let diag = Diagnostic::error(
+                    "L51-CONST-006",
+                    DiagnosticCategory::Parse,
+                    StableId::constant(path.clone(), idx),
+                    format!("Invalid constant tag {other}"),
+                )
+                .with_source(SourceLocation::new(const_pos, &[other]));
+                reader.record_diagnostic(diag.clone())?;
+                return Err(diag);
+            }
+        };
+
+        let source = reader.source_of::<Constant>(const_cursor)?;
+        constants.push(Constant {
+            id: StableId::constant(path.clone(), idx),
+            index: idx,
+            value: val,
+            source,
+        });
+    }
+    Ok(constants)
 }
 
 fn load_proto_51(
@@ -282,8 +414,8 @@ fn load_proto_51(
     for pc in 0..sizecode {
         let inst_cursor = reader.cursor_offset();
         let raw_word = reader.read_u32()?;
-        let raw_hex = hex::encode(raw_word.to_le_bytes());
-        let source = reader.source_since(inst_cursor)?;
+        let raw_hex = reader.hex(&raw_word.to_le_bytes())?;
+        let source = reader.source_of::<InstructionWord>(inst_cursor)?;
         instructions.push(InstructionWord {
             id: StableId::instruction(path.clone(), pc),
             pc,
@@ -311,128 +443,7 @@ fn load_proto_51(
         reader.record_diagnostic(diag.clone())?;
         return Err(diag);
     }
-    let mut constants = Vec::with_capacity(reader.safe_capacity(sizek, 1));
-    for idx in 0..sizek {
-        let const_pos = reader.position();
-        let const_cursor = reader.cursor_offset();
-        let tag = reader.read_u8()?;
-
-        let val = match tag {
-            0 => ConstantValue::Nil,
-            1 => {
-                let b = reader.read_u8()?;
-                if b > 1 {
-                    // The official loader reads any nonzero byte as true.
-                    let diag = Diagnostic::warning(
-                        "L51-CONST-009",
-                        DiagnosticCategory::Parse,
-                        StableId::constant(path.clone(), idx),
-                        format!("Boolean constant is stored as {b}, which no Lua compiler writes; Lua reads it as true"),
-                    )
-                    .with_source(SourceLocation::new(const_pos, &[tag, b]));
-                    reader.record_diagnostic(diag)?;
-                }
-                ConstantValue::Boolean(b != 0)
-            }
-            // LUA_TNUMBER carries one `lua_Number` of the declared width. The stock
-            // header's integral flag (byte 11, `lundump.c`: `(lua_Number)0.5 == 0`)
-            // says whether that type is an integer or a floating-point type, so the
-            // same four or eight bytes decode as a two's-complement integer under
-            // flag 1 and as IEEE-754 under flag 0. The LNUM32 profile keeps tag 3
-            // floating-point and carries its integers in tag 9 below; its byte 11 is
-            // `sizeof(lua_Integer)`, which `ChunkLayout::validate` pins to 4.
-            3 => {
-                if layout.integral_flag == 1 {
-                    if layout.lua_number_size == 4 {
-                        let i_val = reader.read_i32()?;
-                        ConstantValue::Integer {
-                            val: i64::from(i_val),
-                            raw_hex: hex::encode(i_val.to_le_bytes()),
-                        }
-                    } else {
-                        let i_val = reader.read_i64()?;
-                        ConstantValue::Integer {
-                            val: i_val,
-                            raw_hex: hex::encode(i_val.to_le_bytes()),
-                        }
-                    }
-                } else if layout.lua_number_size == 4 {
-                    let raw_bits = reader.read_u32()?;
-                    let f32_val = f32::from_bits(raw_bits);
-                    let f_val = f64::from(f32_val);
-                    ConstantValue::Float {
-                        val: f_val,
-                        raw_hex: hex::encode(raw_bits.to_le_bytes()),
-                        is_nan: f_val.is_nan(),
-                        is_inf: f_val.is_infinite(),
-                    }
-                } else {
-                    let f_val = reader.read_f64()?;
-                    ConstantValue::Float {
-                        val: f_val,
-                        raw_hex: hex::encode(f_val.to_le_bytes()),
-                        is_nan: f_val.is_nan(),
-                        is_inf: f_val.is_infinite(),
-                    }
-                }
-            }
-            4 => {
-                let Some(string) = load_string_51(reader, layout.sizeof_sizet)? else {
-                    let source = reader.source_since(const_cursor)?;
-                    let diag = Diagnostic::error(
-                        "L51-CONST-007",
-                        DiagnosticCategory::Parse,
-                        StableId::constant(path.clone(), idx),
-                        "String constant has no string: its stored length is 0",
-                    )
-                    .with_source(source);
-                    reader.record_diagnostic(diag.clone())?;
-                    return Err(diag);
-                };
-                ConstantValue::ShortString(string)
-            }
-            // OpenWrt/eLua LNUM patch adds LUA_TINT = 9: a 4-byte signed integer
-            // constant. Explicitly gated behind the LNUM32 profiles.
-            9 => {
-                if layout.profile.is_lnum32() {
-                    let i_val = reader.read_i32()?;
-                    ConstantValue::Integer {
-                        val: i_val as i64,
-                        raw_hex: hex::encode(i_val.to_le_bytes()),
-                    }
-                } else {
-                    let diag = Diagnostic::error(
-                        "L51-CONST-002",
-                        DiagnosticCategory::Parse,
-                        StableId::constant(path.clone(), idx),
-                        "Invalid constant tag 9: tag 9 is an LNUM extension; use profile 'lua5.1-lnum32' to decode",
-                    )
-                    .with_source(SourceLocation::new(const_pos, &[tag]));
-                    reader.record_diagnostic(diag.clone())?;
-                    return Err(diag);
-                }
-            }
-            other => {
-                let diag = Diagnostic::error(
-                    "L51-CONST-006",
-                    DiagnosticCategory::Parse,
-                    StableId::constant(path.clone(), idx),
-                    format!("Invalid constant tag {other}"),
-                )
-                .with_source(SourceLocation::new(const_pos, &[other]));
-                reader.record_diagnostic(diag.clone())?;
-                return Err(diag);
-            }
-        };
-
-        let source = reader.source_since(const_cursor)?;
-        constants.push(Constant {
-            id: StableId::constant(path.clone(), idx),
-            index: idx,
-            value: val,
-            source,
-        });
-    }
+    let constants = load_constants(reader, path, sizek, layout)?;
 
     // 5. Child Prototypes
     let sizep_pos = reader.position();
@@ -467,8 +478,9 @@ fn load_proto_51(
     for pc in 0..sizelineinfo {
         let line_cursor = reader.cursor_offset();
         let line = reader.read_i32()? as usize;
+        reader.charge_memory(size_of::<u32>())?;
         line_info.extend_from_slice(&(line as u32).to_le_bytes());
-        let source = reader.source_since(line_cursor)?;
+        let source = reader.source_of::<AbsLineInfo>(line_cursor)?;
         abs_line_info.push(AbsLineInfo { pc, line, source });
     }
 
@@ -477,11 +489,13 @@ fn load_proto_51(
     let mut loc_vars = Vec::with_capacity(reader.safe_capacity(sizelocvars, 8));
     for idx in 0..sizelocvars {
         let loc_cursor = reader.cursor_offset();
-        let varname = load_string_51(reader, layout.sizeof_sizet)?
-            .unwrap_or_else(|| LuaString::from_bytes(b"?"));
+        let varname = match load_string_51(reader, layout.sizeof_sizet)? {
+            Some(name) => name,
+            None => reader.lua_string(b"?")?,
+        };
         let startpc = reader.read_i32()? as usize;
         let endpc = reader.read_i32()? as usize;
-        let source = reader.source_since(loc_cursor)?;
+        let source = reader.source_of::<LocalVar>(loc_cursor)?;
 
         loc_vars.push(LocalVar {
             id: StableId::local(path.clone(), idx),
@@ -498,7 +512,7 @@ fn load_proto_51(
     let mut upvalue_names = Vec::with_capacity(reader.safe_capacity(sizeupvalnames, 1));
     let mut upvalues = Vec::with_capacity(reader.safe_capacity(nups, 1));
 
-    reader.charge_records(nups)?;
+    reader.charge_memory(nups.saturating_mul(size_of::<UpvalueDesc>()))?;
     for idx in 0..nups {
         upvalues.push(UpvalueDesc {
             id: StableId::upvalue(path.clone(), idx),
@@ -517,7 +531,7 @@ fn load_proto_51(
         if let Some(upval) = upvalues.get_mut(idx) {
             upval.name = name.clone();
         }
-        reader.charge_records(1)?;
+        reader.charge_memory(size_of::<Option<LuaString>>())?;
         upvalue_names.push(name);
     }
 
@@ -563,7 +577,7 @@ fn load_proto_51(
         }
     }
 
-    let source = reader.source_since(start_cursor)?;
+    let source = reader.source_of::<Prototype>(start_cursor)?;
 
     Ok(Prototype {
         id: StableId::proto(path.clone()),

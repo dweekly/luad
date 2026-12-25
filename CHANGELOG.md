@@ -30,9 +30,11 @@ is promoted to a supported tier and no interface carries a compatibility promise
   `origin.kind`. No limit was reached by the ordinary files we tried.
   One of the limits is for a whole file: `origins` takes 1 s on an 81 KB file of 40 functions
   with 48 nested loops each, where 0.6.0 took over 40 s.
-- luad refuses a file that holds more than 6,000,000 instructions, constants, upvalues, debug
-  entries and functions together, with `CORE-LIMIT-006` and exit 5. An 8 MB file of empty
-  constants took 1 GB in every command, and a larger one could take many times that.
+- luad refuses a file whose contents would need more than about 1 GB of memory, with
+  `CORE-LIMIT-006` and exit 5. An 8 MB file of empty constants took 1 GB in every command, and
+  a larger one could take many times that.
+- An invalid string reference in a Lua 5.5 file exits 1, and a string over the length limit
+  exits 5. They were the wrong way round.
 - `origins` treats values that change inside a loop differently: it gives up on one register at
   a time, and never because a loop passes one value around several variables.
 - luad no longer reports the old value of a local variable that an inner function may have

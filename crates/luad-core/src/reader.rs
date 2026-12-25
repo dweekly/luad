@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use crate::diagnostic::{Diagnostic, DiagnosticCategory};
 use crate::id::{ProtoPath, StableId};
 use crate::limits::{ParseMode, ResourceLimits};
-use crate::model::ConstantValue;
+use crate::model::{ConstantValue, LuaString};
 use crate::provenance::SourceLocation;
 use crate::raw_hex::RawHex;
 
@@ -32,10 +32,18 @@ impl ByteOrder {
     }
 }
 
-/// Most instructions, constants, upvalues, debug entries and functions in one parsed chunk.
+/// Most memory, in bytes, that the parts of one parsed chunk may take.
 ///
-/// Each takes 100 bytes or more in the model but may be a single byte in the file.
-pub const MAX_TOTAL_RECORDS: usize = 6_000_000;
+/// A part is 100 bytes or more in the model but may be a single byte in the file.
+pub const MAX_MODEL_MEMORY: usize = 1_000_000_000;
+
+/// About what the allocator takes for `bytes`: its own header, in steps of 16 bytes.
+fn allocation(bytes: usize) -> usize {
+    (bytes.saturating_add(8 + 15) & !15).max(32)
+}
+
+/// The two counts in front of the contents of an `Arc`.
+const ARC_COUNTS: usize = 16;
 
 /// A bounds-checked cursor reading over input bytes.
 pub struct SafeReader<'a> {
@@ -50,7 +58,7 @@ pub struct SafeReader<'a> {
     current_proto_path: ProtoPath,
     total_prototypes: usize,
     total_instructions: usize,
-    total_records: Cell<usize>,
+    model_memory: Cell<usize>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -80,7 +88,7 @@ impl<'a> SafeReader<'a> {
             current_proto_path: ProtoPath::root(),
             total_prototypes: 0,
             total_instructions: 0,
-            total_records: Cell::new(0),
+            model_memory: Cell::new(0),
             diagnostics: Vec::new(),
         }
     }
@@ -137,12 +145,8 @@ impl<'a> SafeReader<'a> {
     ///
     /// All locations made this way refer to one copy of the input, so a function's bytes are
     /// not repeated for each function that encloses it.
-    ///
-    /// Every part of the model has such a location, so this also charges it to
-    /// [`MAX_TOTAL_RECORDS`].
     pub fn source_since(&self, start_cursor: usize) -> Result<SourceLocation, Diagnostic> {
         let bytes = self.slice_from_cursor(start_cursor)?;
-        self.charge_records(1)?;
         let shared = self.shared_data.get_or_init(|| Arc::from(self.data));
         let raw_hex =
             RawHex::shared(shared, start_cursor, self.cursor).unwrap_or_else(|| RawHex::new(bytes));
@@ -221,18 +225,39 @@ impl<'a> SafeReader<'a> {
         Ok(())
     }
 
-    /// Parts of the model charged so far.
-    #[must_use]
-    pub fn total_records(&self) -> usize {
-        self.total_records.get()
+    /// Location of the part of the model read since `start_cursor`, charging the `Part` itself
+    /// to [`MAX_MODEL_MEMORY`]. Text that it holds is charged by [`Self::lua_string`] and
+    /// [`Self::hex`].
+    pub fn source_of<Part>(&self, start_cursor: usize) -> Result<SourceLocation, Diagnostic> {
+        self.charge_memory(size_of::<Part>())?;
+        self.source_since(start_cursor)
     }
 
-    /// Charge parts of the model to [`MAX_TOTAL_RECORDS`]. Only parts that get no location from
-    /// [`Self::source_since`] need this.
-    pub fn charge_records(&self, count: usize) -> Result<(), Diagnostic> {
-        let total = self.total_records.get().saturating_add(count);
-        self.total_records.set(total);
-        if total <= MAX_TOTAL_RECORDS {
+    /// Keep a string from the file, charging it to [`MAX_MODEL_MEMORY`].
+    pub fn lua_string(&self, bytes: &[u8]) -> Result<LuaString, Diagnostic> {
+        let string = LuaString::from_bytes(bytes);
+        self.charge_memory(allocation(ARC_COUNTS + string.raw_bytes.len()))?;
+        self.charge_memory(allocation(ARC_COUNTS + string.display.len()))?;
+        Ok(string)
+    }
+
+    /// Lowercase hex of `bytes`, charged to [`MAX_MODEL_MEMORY`].
+    pub fn hex(&self, bytes: &[u8]) -> Result<String, Diagnostic> {
+        self.charge_memory(allocation(2 * bytes.len()))?;
+        Ok(hex::encode(bytes))
+    }
+
+    /// Memory charged to [`MAX_MODEL_MEMORY`] so far.
+    #[must_use]
+    pub fn model_memory(&self) -> usize {
+        self.model_memory.get()
+    }
+
+    /// Charge memory to [`MAX_MODEL_MEMORY`]. Only what the methods above don't cover needs this.
+    pub fn charge_memory(&self, bytes: usize) -> Result<(), Diagnostic> {
+        let total = self.model_memory.get().saturating_add(bytes);
+        self.model_memory.set(total);
+        if total <= MAX_MODEL_MEMORY {
             return Ok(());
         }
         Err(Diagnostic::error(
@@ -240,7 +265,7 @@ impl<'a> SafeReader<'a> {
             DiagnosticCategory::Parse,
             StableId::Proto(self.current_proto_path.clone()),
             format!(
-                "The file holds more than {MAX_TOTAL_RECORDS} instructions, constants, upvalues and debug entries"
+                "The file's functions, instructions, constants and debug entries need more than {MAX_MODEL_MEMORY} bytes of memory"
             ),
         )
         .with_source(SourceLocation::new(self.position(), &[])))
@@ -380,10 +405,10 @@ impl<'a> SafeReader<'a> {
     pub fn read_integer_constant(&mut self, width: u8) -> Result<ConstantValue, Diagnostic> {
         let (val, raw_hex) = if width == 4 {
             let value = self.read_i32()?;
-            (i64::from(value), hex::encode(value.to_le_bytes()))
+            (i64::from(value), self.hex(&value.to_le_bytes())?)
         } else {
             let value = self.read_i64()?;
-            (value, hex::encode(value.to_le_bytes()))
+            (value, self.hex(&value.to_le_bytes())?)
         };
         Ok(ConstantValue::Integer { val, raw_hex })
     }
@@ -394,11 +419,11 @@ impl<'a> SafeReader<'a> {
             let bits = self.read_u32()?;
             (
                 f64::from(f32::from_bits(bits)),
-                hex::encode(bits.to_le_bytes()),
+                self.hex(&bits.to_le_bytes())?,
             )
         } else {
             let value = self.read_f64()?;
-            (value, hex::encode(value.to_le_bytes()))
+            (value, self.hex(&value.to_le_bytes())?)
         };
         Ok(ConstantValue::Float {
             val,
@@ -584,6 +609,10 @@ impl<'a> SafeReader<'a> {
             return Err(diag);
         }
 
+        // The part's own size is charged when its location is made.
+        self.charge_memory(allocation(
+            ARC_COUNTS + child_path.0.len() * size_of::<usize>(),
+        ))?;
         let old_path = std::mem::replace(&mut self.current_proto_path, child_path);
         Ok(ProtoPathGuard {
             reader: self,
