@@ -3767,6 +3767,9 @@ fn same_shape(left: &OriginExpression, right: &OriginExpression) -> bool {
 fn shapes_match(left: &OriginExpression, right: &OriginExpression, compared: &Cell<usize>) -> bool {
     compared.set(compared.get() + 1);
     let count_bytes = |left: &LuaString, right: &LuaString| {
+        if left.is_copy_of(right) {
+            return;
+        }
         let bytes = left.raw_bytes.len().min(right.raw_bytes.len());
         compared.set(compared.get() + bytes / BYTES_PER_NODE);
     };
