@@ -406,7 +406,9 @@ impl TableScan {
             }
             None => (0, 0),
         };
-        (named + loaded) / KEY_BYTES_PER_STEP + values
+        let key = (named + loaded) / KEY_BYTES_PER_STEP;
+        // The key is compared with those of the fields that hold a table one by one.
+        key * (1 + self.nested.len()) + values
     }
 
     fn pass(

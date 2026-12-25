@@ -4,6 +4,7 @@
 //! from the origin analysis; this module selects calls and joins the two into one line.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::convert::Infallible;
 
 use luad_core::model::{Chunk, ConstantValue, LuaString, Prototype};
 use luad_core::scalar::render_byte_string_full;
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::call_frame::{can_lose_stack_top, changed_in_place, runs_functions_from};
 use crate::closure_writes::ClosureWrites;
-use crate::origins::has_unsettled_argument;
+use crate::origins::{has_unsettled_argument, text_cost, unknown};
 use crate::value_view::{self, is_closure_binding};
 use crate::{
     analyze_chunk_callees, CallArgumentWindow, CallOriginFact, CalleeResolution,
@@ -39,6 +40,8 @@ pub(crate) const CHOICE_END: char = '\u{3}';
 pub(crate) const UNKNOWN: char = '\u{4}';
 /// How deeply results of other calls are described inside an argument.
 const MAX_NESTING: usize = 12;
+/// Text in the arguments listed for one file, in units of `text_cost`: about 16 MB.
+const MAX_LISTED_TEXT: usize = 500_000;
 
 /// How a call relates to the requested names.
 #[derive(
@@ -277,6 +280,26 @@ fn arguments(window: &CallArgumentWindow) -> impl Iterator<Item = &OriginExpress
     let (CallArgumentWindow::Fixed { arguments } | CallArgumentWindow::Open { arguments, .. }) =
         window;
     arguments.iter().map(|argument| &argument.origin)
+}
+
+/// `window` with every long text left out once `left` is used up. Many calls can share one long
+/// string, and each is printed with all of it. Also returns whether any was left out.
+fn bounded_window(window: &CallArgumentWindow, left: &mut usize) -> (CallArgumentWindow, bool) {
+    let text = arguments(window).map(text_cost).sum();
+    if let Some(rest) = left.checked_sub(text) {
+        *left = rest;
+        return (window.clone(), false);
+    }
+    *left = 0;
+    let mut window = window.clone();
+    let (CallArgumentWindow::Fixed { arguments } | CallArgumentWindow::Open { arguments, .. }) =
+        &mut window;
+    for argument in arguments {
+        if text_cost(&argument.origin) > 0 {
+            argument.origin = unknown(OriginUnknownReason::AnalysisLimit, []);
+        }
+    }
+    (window, true)
 }
 
 /// The dotted names, such as `luci.sys.exec`, of the values an expression can have.
@@ -1216,14 +1239,38 @@ fn match_call(call: &Call<'_>, calls: &Calls<'_>, requested: &[String]) -> Optio
         .then_some(CallNameMatch::Argument)
 }
 
+/// Which calls of a chunk to list.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CallFilter<'a> {
+    /// Names of functions to list calls to. Every call is listed when there are none.
+    ///
+    /// A name such as `exec` or `sys.exec` also selects longer paths that end in it. A name
+    /// longer than [`MAX_CALL_NAME`] selects nothing.
+    pub requested: &'a [String],
+    /// Also list the calls whose function has no known name.
+    pub unnamed: bool,
+    /// Leave out the calls whose arguments are all constants.
+    pub computed: bool,
+    /// Leave every `argument_window` empty, because the caller doesn't use it.
+    pub without_arguments: bool,
+}
+
 /// List the calls of a validated Lua 5.1 chunk to any of `requested`, or every call when it
 /// is empty. `unnamed` adds the calls whose function has no known name.
-///
-/// A name such as `exec` or `sys.exec` also selects longer paths that end in it. A name longer
-/// than [`MAX_CALL_NAME`] selects nothing.
 #[must_use]
 pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallListing {
-    list(chunk, requested, unnamed, None)
+    let filter = CallFilter {
+        requested,
+        unnamed,
+        ..CallFilter::default()
+    };
+    let mut calls = Vec::new();
+    let listing = visit_calls::<Infallible>(chunk, filter, |call| {
+        calls.push(call);
+        Ok(())
+    });
+    let Ok(listing) = listing;
+    CallListing { calls, ..listing }
 }
 
 /// A call that can run, in a form for comparing it with those of another file.
@@ -1237,38 +1284,53 @@ pub(crate) struct ComparableCall {
 }
 
 pub(crate) fn comparable_calls(chunk: &Chunk) -> Vec<ComparableCall> {
-    let mut marked = Vec::new();
-    let listing = list(chunk, &[], false, Some(&mut marked));
-    let is_reached = |call: &ListedCall| {
+    let filter = CallFilter {
+        without_arguments: true,
+        ..CallFilter::default()
+    };
+    let mut comparable = Vec::new();
+    let listing = visit_described::<Infallible>(chunk, filter, true, |call, marked| {
         let is_unreachable = matches!(
             call.callee,
             CalleeResolution::Unresolved {
                 reason: CalleeUnresolvedReason::Unreachable
             }
         );
-        !is_unreachable
-    };
-    listing
-        .calls
-        .into_iter()
-        .zip(marked)
-        .filter(|(call, _)| is_reached(call))
-        .map(|(call, marked)| ComparableCall {
-            call_id: call.call_id,
-            byte_offset: call.byte_offset,
-            expression: call.expression,
-            marked,
-        })
-        .collect()
+        if !is_unreachable {
+            comparable.push(ComparableCall {
+                call_id: call.call_id,
+                byte_offset: call.byte_offset,
+                expression: call.expression,
+                marked,
+            });
+        }
+        Ok(())
+    });
+    let Ok(_) = listing;
+    comparable
 }
 
-/// `list_calls`, which also puts a marked description of each listed call in `marked`.
-fn list(
+/// Pass every call that `filter` selects to `visit`, one at a time, because a file can hold many
+/// calls with long descriptions. The listing returned has only the counts.
+pub fn visit_calls<E>(
     chunk: &Chunk,
-    requested: &[String],
-    unnamed: bool,
-    mut marked: Option<&mut Vec<String>>,
-) -> CallListing {
+    filter: CallFilter<'_>,
+    mut visit: impl FnMut(ListedCall) -> Result<(), E>,
+) -> Result<CallListing, E> {
+    visit_described(chunk, filter, false, |call, _| visit(call))
+}
+
+/// `visit_calls`, which with `with_marked` also passes a description of the call for comparing.
+/// Without it that text is empty.
+fn visit_described<E>(
+    chunk: &Chunk,
+    filter: CallFilter<'_>,
+    with_marked: bool,
+    mut visit: impl FnMut(ListedCall, String) -> Result<(), E>,
+) -> Result<CallListing, E> {
+    let CallFilter {
+        requested, unnamed, ..
+    } = filter;
     let callees = analyze_chunk_callees(chunk);
     let origins = crate::origins::analyze_origins_with_callees(chunk);
     let origin_facts: HashMap<&StableId, &CallOriginFact> = origins
@@ -1300,6 +1362,7 @@ fn list(
         .collect();
 
     let mut listing = CallListing::default();
+    let mut text_left = MAX_LISTED_TEXT;
     for (fact, origin) in facts {
         let (call, window) = (&calls[&fact.call_id], &origin.argument_window);
         listing.call_sites += 1;
@@ -1318,7 +1381,8 @@ fn list(
                     || arguments(window).any(hidden_by_limit)
             }
         };
-        listing.limited += usize::from(limited_callee || limited_arguments);
+        let is_limited = limited_callee || limited_arguments;
+        listing.limited += usize::from(is_limited);
         let reason = unnamed_reason(call, &calls);
         let is_unnamed = reason.is_some();
         if let Some(reason) = reason {
@@ -1327,6 +1391,11 @@ fn list(
         let matched = match_call(call, &calls, requested)
             .or((unnamed && is_unnamed).then_some(CallNameMatch::Unnamed));
         if matched.is_none() && !requested.is_empty() {
+            continue;
+        }
+        let constant_arguments = matches!(window, CallArgumentWindow::Fixed { .. })
+            && arguments(window).all(is_constant);
+        if filter.computed && constant_arguments {
             continue;
         }
         let describe = |comparing: bool| {
@@ -1344,10 +1413,19 @@ fn list(
             describer.call(&fact.call_id, call, 0);
             describer.out
         };
-        if let Some(marked) = &mut marked {
-            marked.push(describe(true));
-        }
-        listing.calls.push(ListedCall {
+        let (argument_window, left_out) = if filter.without_arguments {
+            let arguments = Vec::new();
+            (CallArgumentWindow::Fixed { arguments }, false)
+        } else {
+            bounded_window(window, &mut text_left)
+        };
+        listing.limited += usize::from(left_out && !is_limited);
+        let marked = if with_marked {
+            describe(true)
+        } else {
+            String::new()
+        };
+        let listed = ListedCall {
             call_id: fact.call_id.clone(),
             caller_proto: fact.proto_path.clone(),
             pc: fact.pc,
@@ -1355,13 +1433,13 @@ fn list(
             call_kind: fact.call_kind.clone(),
             matched,
             expression: describe(false),
-            constant_arguments: matches!(window, CallArgumentWindow::Fixed { .. })
-                && arguments(window).all(is_constant),
+            constant_arguments,
             callee: fact.resolution.clone(),
-            argument_window: window.clone(),
-        });
+            argument_window,
+        };
+        visit(listed, marked)?;
     }
-    listing
+    Ok(listing)
 }
 
 fn byte_offset(chunk: &Chunk, path: &ProtoPath, pc: usize) -> usize {

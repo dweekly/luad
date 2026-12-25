@@ -15,7 +15,7 @@ use luad_core::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::callees::{exceeds_state_slots, FileWork, ValueWork};
+use crate::callees::{exceeds_state_slots, FileWork, ValueWork, COMPARED_PER_WORK};
 use crate::closure_writes::{Captures, ClosureWrites};
 use crate::escaped_tables::tables_within_reach;
 use crate::key_loads::KeyLoads;
@@ -35,6 +35,8 @@ pub(crate) const MAX_UPVALUES: usize = 256;
 const MAX_TRANSFER_STEPS: usize = 1_000_000;
 /// Looking at a node costs much less than building one.
 const NODES_LOOKED_AT_PER_WORK: usize = 16;
+/// Going through two equal expressions side by side costs less still.
+const NODES_MATCHED_PER_WORK: usize = 64;
 /// Most nodes and evidence IDs that the variables of one generic loop copy in all.
 const MAX_COPIED_FOR_LOOP_VARIABLES: usize = 20_000;
 const MAX_ALTERNATIVES: usize = 8;
@@ -43,11 +45,17 @@ const LIST_BATCH: usize = 50;
 /// Instructions one file may have looked back over to describe tables passed to calls.
 const MAX_TABLE_LOOKBACK_STEPS: usize = 20_000_000;
 /// Expression nodes and evidence IDs one file may keep for the arguments of its calls.
+/// Strings count too, because every argument is printed with all of its text.
 const MAX_ARGUMENT_NODES: usize = 2_000_000;
 /// Expression nodes and evidence IDs that one file may take to describe tables in others.
 const MAX_NESTED_TABLE_NODES: usize = 1_000_000;
-/// Most keys on the paths of the parameter fields listed for one chunk.
+/// Most keys on the paths of the parameter fields listed for one chunk. A long key counts more.
 const MAX_PARAMETER_FIELD_KEYS: usize = 1_000_000;
+/// Evidence IDs of one function's values that may be looked up among the reads whose result a
+/// limit left unknown.
+const MAX_LOST_FIELD_LOOKUPS: usize = 2_000_000;
+/// The same for all functions of one file.
+const MAX_FILE_LOST_FIELD_LOOKUPS: usize = 100_000_000;
 
 /// Most arguments of one chunk listed as `analysis-limit` after [`MAX_ARGUMENT_NODES`], so that
 /// a call still lists its arguments. Calls past this report only how many there are.
@@ -573,6 +581,7 @@ struct ArgumentBudget {
     nested_nodes: Cell<usize>,
     /// Keys on the paths of the parameter fields that can still be listed.
     field_keys: Cell<usize>,
+    lost_field_lookups: Cell<usize>,
     /// Arguments that can still be listed without their origin once `nodes` runs out.
     placeholders: Cell<usize>,
     /// Whether to describe the called values too, which takes from the same limits.
@@ -590,6 +599,7 @@ impl ArgumentBudget {
             nodes: Cell::new(MAX_ARGUMENT_NODES),
             nested_nodes: Cell::new(MAX_NESTED_TABLE_NODES),
             field_keys: Cell::new(MAX_PARAMETER_FIELD_KEYS),
+            lost_field_lookups: Cell::new(MAX_FILE_LOST_FIELD_LOOKUPS),
             placeholders: Cell::new(MAX_ARGUMENT_PLACEHOLDERS),
             stopped: Cell::new(false),
             work: FileWork::new(),
@@ -615,6 +625,20 @@ impl ArgumentBudget {
         left.is_some()
     }
 
+    fn charge_nodes(&self, count: usize) -> bool {
+        self.charge(&self.nodes, count)
+    }
+
+    /// `keep` for an argument, which is printed with all of its text. `list_calls` has its own
+    /// limit for that, because it prints only some of the calls.
+    fn keep_argument(&self, expression: &OriginExpression) -> bool {
+        let text = match self.with_callees {
+            true => 0,
+            false => printed_text_cost(expression),
+        };
+        self.charge(&self.nodes, retained_nodes(expression) + text)
+    }
+
     /// Whether no expression fits any more, so there is no use in building one.
     fn is_used_up(&self) -> bool {
         let is_used_up = self.nodes.get() == 0;
@@ -622,9 +646,14 @@ impl ArgumentBudget {
         is_used_up
     }
 
-    /// Whether a parameter field below `path` fits. The arguments don't depend on that.
-    fn keep_field(&self, path: &[OriginLiteral]) -> bool {
-        let left = self.field_keys.get().checked_sub(path.len() + 1);
+    /// Whether a parameter field fits, with the text of the keys that lead to it. The arguments
+    /// don't depend on that.
+    fn keep_field(&self, fact: &ParameterFieldFact) -> bool {
+        let keys = fact.base_path.iter().chain([&fact.key]);
+        let cost = keys
+            .map(|key| 1 + literal_text_len(key) / PRINTED_BYTES_PER_NODE)
+            .sum();
+        let left = self.field_keys.get().checked_sub(cost);
         self.field_keys.set(left.unwrap_or(0));
         left.is_some()
     }
@@ -1132,6 +1161,28 @@ fn pool_evidence(
     }
 }
 
+/// Numbers for expressions, the same for those that are equal apart from their evidence.
+#[derive(Default)]
+struct Shapes<'a>(Vec<&'a HeldOrigin>);
+
+impl<'a> Shapes<'a> {
+    /// Means nothing once `work` is used up.
+    fn find(&mut self, value: &'a HeldOrigin, work: &ValueWork) -> usize {
+        let known = self.0.iter().position(|known| {
+            if work.exceeded() || Arc::ptr_eq(&known.expression, &value.expression) {
+                return true;
+            }
+            let compared = known.comparison_cost().min(value.comparison_cost());
+            work.charge(compared.div_ceil(NODES_MATCHED_PER_WORK));
+            same_shape(known, value)
+        });
+        known.unwrap_or_else(|| {
+            self.0.push(value);
+            self.0.len() - 1
+        })
+    }
+}
+
 /// The groups of two or more registers whose values reach each other.
 ///
 /// Every instruction that copies a value adds itself to the evidence, so one register's value
@@ -1140,19 +1191,34 @@ fn pool_evidence(
 fn circles(held: &[(usize, Arc<HeldOrigin>, &HeldOrigin)], work: &ValueWork) -> Vec<Vec<usize>> {
     let mut reached_by: Vec<Vec<usize>> = Vec::with_capacity(held.len());
     let mut reaches: Vec<Vec<usize>> = vec![Vec::new(); held.len()];
+    let mut shapes = Shapes::default();
+    // Only evidence was added since `prior`, so it has the same shape as `next`.
+    let shapes: Vec<usize> = held
+        .iter()
+        .map(|(_, next, _)| shapes.find(next, work))
+        .collect();
+    // `prior` has no more evidence than `next`.
+    work.charge(held.iter().map(|(_, next, _)| next.evidence.len()).sum());
+    if work.exceeded() {
+        return Vec::new();
+    }
+    let sets = EvidenceSets::new(held.iter().flat_map(|(_, next, prior)| [&**next, *prior]));
+    let priors: Vec<_> = held.iter().map(|(_, _, prior)| sets.set(prior)).collect();
     for (to, (_, next, _)) in held.iter().enumerate() {
+        let next_set = sets.set(next);
         let sources: Vec<usize> = held
             .iter()
             .enumerate()
-            .filter(|(from, (_, _, prior))| {
-                *from != to
-                    && next.evidence.len() >= prior.evidence.len()
-                    && includes(&next.evidence, &prior.evidence)
-                    && same_shape(next, prior)
+            .filter(|(from, _)| {
+                let may_reach = *from != to && !work.exceeded() && shapes[to] == shapes[*from];
+                may_reach && {
+                    work.charge(next_set.len().div_ceil(NODES_MATCHED_PER_WORK));
+                    includes(&next_set, &priors[*from])
+                }
             })
             .map(|(from, _)| from)
             .collect();
-        work.charge(held.len() + next.evidence.len());
+        work.charge(held.len());
         for &from in &sources {
             reaches[from].push(to);
         }
@@ -1188,14 +1254,32 @@ fn circles(held: &[(usize, Arc<HeldOrigin>, &HeldOrigin)], work: &ValueWork) -> 
     groups
 }
 
-/// Whether sorted `all` has every ID of sorted `part`.
-fn includes(all: &[StableId], part: &[StableId]) -> bool {
-    let mut rest = all.iter();
-    part.iter().all(|wanted| {
-        rest.by_ref()
-            .find(|id| *id >= wanted)
-            .is_some_and(|id| id == wanted)
-    })
+/// Sets of evidence IDs, one bit for each ID in any of them, so that two sets of many IDs are
+/// quick to compare.
+struct EvidenceSets<'a>(Vec<&'a StableId>);
+
+impl<'a> EvidenceSets<'a> {
+    fn new(values: impl Iterator<Item = &'a HeldOrigin>) -> Self {
+        let mut ids: Vec<_> = values.flat_map(|value| &value.evidence).collect();
+        ids.sort();
+        ids.dedup();
+        Self(ids)
+    }
+
+    fn set(&self, value: &HeldOrigin) -> Vec<u64> {
+        let mut bits = vec![0; self.0.len().div_ceil(64)];
+        for id in &value.evidence {
+            if let Ok(index) = self.0.binary_search(&id) {
+                bits[index / 64] |= 1 << (index % 64);
+            }
+        }
+        bits
+    }
+}
+
+/// Whether `all` has every ID of `part`.
+fn includes(all: &[u64], part: &[u64]) -> bool {
+    all.iter().zip(part).all(|(all, part)| part & !all == 0)
 }
 
 /// Join the states reaching a block, selecting each predecessor's out-state by edge kind.
@@ -1335,8 +1419,12 @@ fn meet_value(left: &FlowValue, right: &FlowValue, work: &ValueWork) -> FlowValu
         (FlowValue::Origin(left), FlowValue::Origin(right)) => {
             // The one that may have a copy, if either does.
             let known = if left.is_only_copy { right } else { left };
-            let is_same_loop = || left.counts == right.counts;
-            if Arc::ptr_eq(&left.expression, &right.expression) && is_same_loop() {
+            let shares_loop = match (&left.counts, &right.counts) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            };
+            if Arc::ptr_eq(&left.expression, &right.expression) && shares_loop {
                 return FlowValue::Origin(Arc::clone(known));
             }
             // A loop variable and an overwritten value usually meet after the loop, where a compiler
@@ -1354,7 +1442,7 @@ fn meet_value(left: &FlowValue, right: &FlowValue, work: &ValueWork) -> FlowValu
                 ));
             }
             work.charge_compared(left.comparison_cost() + right.comparison_cost());
-            if left.expression == right.expression && is_same_loop() {
+            if left.expression == right.expression && left.counts == right.counts {
                 return FlowValue::Origin(Arc::clone(known));
             }
             // Either way both are copied from here on.
@@ -1441,7 +1529,7 @@ fn meet_value(left: &FlowValue, right: &FlowValue, work: &ValueWork) -> FlowValu
     }
 }
 
-/// Most nodes and evidence IDs looked at to compare the registers of two states.
+/// Most nodes, evidence IDs and text looked at to compare the registers of two states.
 fn states_comparison_cost(left: &RegisterState, right: &RegisterState) -> usize {
     let slots = left.iter().zip(right);
     slots
@@ -2817,15 +2905,15 @@ fn collect_parameter_fields(
     }
     let frame_size = usize::from(proto.maxstacksize);
     let mut facts = Vec::new();
-    let mut lost = LostFields::new(proto, captures);
+    let mut lost = LostFields::new(proto, captures, budget);
     let mut has_hidden_base = false;
     let mut incomplete = false;
     // The second time, the fields that a loop brings back are known too.
     for repeated in [false, true] {
-        if repeated && (incomplete || !has_hidden_base || lost.reads.is_empty()) {
+        if repeated && (incomplete || !has_hidden_base || lost.read_count == 0) {
             break;
         }
-        let known_before = lost.reads.len();
+        let known_before = lost.read_count;
         for block in cfg.blocks.iter().filter(|block| block.is_reachable) {
             let mut state = in_states[block.index].clone();
             for &pc in &block.instruction_pcs {
@@ -2847,7 +2935,7 @@ fn collect_parameter_fields(
                     } else if !repeated {
                         if let Some(fact) = parameter_field_fact(proto, instruction, &state, access)
                         {
-                            if budget.keep_field(&fact.base_path) {
+                            if budget.keep_field(&fact) {
                                 facts.push(fact);
                             } else {
                                 incomplete = true;
@@ -2864,7 +2952,7 @@ fn collect_parameter_fields(
             }
         }
         // More loops could bring back still more, and following them all is not worth it.
-        incomplete |= repeated && lost.reads.len() > known_before;
+        incomplete |= repeated && lost.read_count > known_before;
     }
     facts.sort_by_key(|fact| fact.pc);
     (facts, incomplete)
@@ -2876,23 +2964,35 @@ fn collect_parameter_fields(
 /// comes from elsewhere is no field of a parameter, whatever limit it reached.
 struct LostFields<'a> {
     owner: &'a ProtoPath,
-    /// Captured values that a limit left unknown. One may be the key of a field.
-    captures: BTreeSet<StableId>,
-    reads: BTreeSet<StableId>,
+    /// Upvalues whose value a limit left unknown. One may be the key of a field.
+    captures: BTreeSet<usize>,
+    /// Whether each instruction of the function is such a read.
+    reads: Vec<bool>,
+    read_count: usize,
+    /// How many more IDs may be looked up for this function.
+    lookups_left: Cell<usize>,
+    budget: &'a ArgumentBudget,
 }
 
 impl<'a> LostFields<'a> {
-    fn new(proto: &'a Prototype, captures: Captures<OriginExpression>) -> Self {
+    fn new(
+        proto: &'a Prototype,
+        captures: Captures<OriginExpression>,
+        budget: &'a ArgumentBudget,
+    ) -> Self {
         let limited = captures
             .upvalues
             .iter()
             .filter(|(_, value)| first_cutoff(value).is_some())
-            .map(|(&index, _)| StableId::upvalue(proto.path.clone(), usize::from(index)))
+            .map(|(&index, _)| usize::from(index))
             .collect();
         Self {
             owner: &proto.path,
             captures: limited,
-            reads: BTreeSet::new(),
+            reads: vec![false; proto.instructions.len()],
+            read_count: 0,
+            lookups_left: Cell::new(MAX_LOST_FIELD_LOOKUPS),
+            budget,
         }
     }
 
@@ -2912,7 +3012,13 @@ impl<'a> LostFields<'a> {
         }
         match origin(2) {
             Some(FlowValue::Origin(key)) if first_cutoff(key).is_some() => {
-                key.evidence.iter().any(|id| self.captures.contains(id))
+                let is_limited = |id: &StableId| match id {
+                    StableId::Upvalue { proto, index } => {
+                        self.captures.contains(index) && proto == self.owner
+                    }
+                    _ => false,
+                };
+                !self.captures.is_empty() && self.any_evidence(key, is_limited)
             }
             _ => true,
         }
@@ -2922,12 +3028,33 @@ impl<'a> LostFields<'a> {
         let result =
             register_operand(instruction, 0).and_then(|register| after.get(usize::from(register)));
         if matches!(result, Some(FlowValue::Origin(value)) if first_cutoff(value).is_some()) {
-            self.reads.insert(instruction.id.clone());
+            if let Some(is_read) = self.reads.get_mut(instruction.pc) {
+                self.read_count += usize::from(!*is_read);
+                *is_read = true;
+            }
         }
     }
 
+    /// Whether the value may come from one of the reads.
     fn may_be(&self, value: &OriginExpression) -> bool {
-        value.evidence.iter().any(|id| self.reads.contains(id))
+        // The path comes last, because it can be long and evidence is often from other functions.
+        let is_read = |id: &StableId| match id {
+            StableId::Instruction { proto, pc } => {
+                self.reads.get(*pc) == Some(&true) && proto == self.owner
+            }
+            _ => false,
+        };
+        self.read_count > 0 && self.any_evidence(value, is_read)
+    }
+
+    /// Whether any evidence of the value is as wanted. It may be once no lookups are left.
+    fn any_evidence(&self, value: &OriginExpression, wanted: impl Fn(&StableId) -> bool) -> bool {
+        let fits = [&self.lookups_left, &self.budget.lost_field_lookups].map(|left| {
+            let rest = left.get().checked_sub(value.evidence.len());
+            left.set(rest.unwrap_or(0));
+            rest.is_some()
+        });
+        fits.contains(&false) || value.evidence.iter().any(wanted)
     }
 }
 
@@ -3189,7 +3316,7 @@ fn call_fact(
                     .unwrap_or_else(|| origin_from_flow(get_register(state, register))),
                 Err(reason) => unknown(*reason, [instruction.id.clone()]),
             };
-            budget.keep(&origin).then_some(origin)
+            budget.keep_argument(&origin).then_some(origin)
         };
         let origin = match described {
             Some(origin) => origin,
@@ -3331,10 +3458,17 @@ fn derive_child_captures(
                     limited
                 }
             };
-            candidate
-                .entry(slot as u8)
-                .or_default()
-                .push(value, join_capture);
+            let captured = candidate.entry(slot as u8).or_default();
+            // From the second closure of one prototype on, each value is compared with another.
+            let is_joined = !captured.is_empty();
+            let fits =
+                !is_joined || budget.charge_nodes(text_cost(&value).div_ceil(COMPARED_PER_WORK));
+            let value = if fits {
+                value
+            } else {
+                unknown(OriginUnknownReason::AnalysisLimit, [])
+            };
+            captured.push(value, join_capture);
         }
     }
     environments
@@ -3705,12 +3839,13 @@ fn expression(
 /// Evidence sorted and without repeats, as every expression keeps it.
 fn normalized(evidence: impl IntoIterator<Item = StableId>) -> Vec<StableId> {
     let mut evidence: Vec<_> = evidence.into_iter().collect();
-    evidence.sort_unstable();
+    // The IDs are mostly a few sorted lists in a row, which a stable sort merges.
+    evidence.sort();
     evidence.dedup();
     evidence
 }
 
-fn unknown(
+pub(crate) fn unknown(
     reason: OriginUnknownReason,
     evidence: impl IntoIterator<Item = StableId>,
 ) -> OriginExpression {
@@ -3882,6 +4017,55 @@ fn expression_size(expression: &OriginExpression) -> (usize, usize) {
     }
 }
 
+/// Bytes of a string that take about as long to compare as one node.
+const BYTES_PER_NODE: usize = 32;
+
+/// Bytes of a string that make about as much output as one node. JSON lists every byte as a
+/// number.
+const PRINTED_BYTES_PER_NODE: usize = 8;
+
+fn literal_text_len(literal: &OriginLiteral) -> usize {
+    match literal {
+        OriginLiteral::String { value } => value.raw_bytes.len(),
+        _ => 0,
+    }
+}
+
+/// What comparing the strings in an expression costs, in nodes. Only long ones add anything.
+pub(crate) fn text_cost(expression: &OriginExpression) -> usize {
+    sum_of_texts(expression, &|len| len / BYTES_PER_NODE)
+}
+
+/// What printing the strings in an expression costs, in nodes.
+fn printed_text_cost(expression: &OriginExpression) -> usize {
+    sum_of_texts(expression, &|len| len / PRINTED_BYTES_PER_NODE)
+}
+
+/// The sum of `cost` for the length of every string and name in an expression.
+fn sum_of_texts(expression: &OriginExpression, cost: &impl Fn(usize) -> usize) -> usize {
+    let of_key = |key| cost(literal_text_len(key));
+    let of = |expression| sum_of_texts(expression, cost);
+    match &expression.kind {
+        OriginExpressionKind::Literal { value, .. } => of_key(value),
+        OriginExpressionKind::Global { name } => cost(name.raw_bytes.len()),
+        OriginExpressionKind::Upvalue {
+            name: Some(name), ..
+        } => cost(name.len()),
+        OriginExpressionKind::Field { base, key, .. } => of_key(key) + of(base),
+        OriginExpressionKind::Unary { operand, .. } => of(operand),
+        OriginExpressionKind::Binary { left, right, .. } => of(left) + of(right),
+        OriginExpressionKind::Concat { parts }
+        | OriginExpressionKind::Table { entries: parts }
+        | OriginExpressionKind::LoopVariable { over: parts, .. }
+        | OriginExpressionKind::Alternatives { options: parts } => parts.iter().map(of).sum(),
+        OriginExpressionKind::TableLiteral { fields, .. } => fields
+            .iter()
+            .map(|field| of_key(&field.key) + of(&field.value))
+            .sum(),
+        _ => 0,
+    }
+}
+
 /// Nodes and evidence IDs in an expression, as a measure of the memory it holds.
 fn retained_nodes(expression: &OriginExpression) -> usize {
     let children = match &expression.kind {
@@ -3903,33 +4087,6 @@ fn retained_nodes(expression: &OriginExpression) -> usize {
         _ => 0,
     };
     1 + expression.evidence.len() + children
-}
-
-/// What comparing the strings in an expression costs, in nodes. Only strings of a file with long
-/// ones add anything.
-fn text_cost(expression: &OriginExpression) -> usize {
-    let of_key = |key: &OriginLiteral| match key {
-        OriginLiteral::String { value } => value.raw_bytes.len() / BYTES_PER_NODE,
-        _ => 0,
-    };
-    match &expression.kind {
-        OriginExpressionKind::Literal { value, .. } => of_key(value),
-        OriginExpressionKind::Global { name } => name.raw_bytes.len() / BYTES_PER_NODE,
-        OriginExpressionKind::Field { base, key, .. } => of_key(key) + text_cost(base),
-        OriginExpressionKind::Unary { operand, .. } => text_cost(operand),
-        OriginExpressionKind::Binary { left, right, .. } => text_cost(left) + text_cost(right),
-        OriginExpressionKind::Concat { parts }
-        | OriginExpressionKind::Table { entries: parts }
-        | OriginExpressionKind::LoopVariable { over: parts, .. }
-        | OriginExpressionKind::Alternatives { options: parts } => {
-            parts.iter().map(text_cost).sum()
-        }
-        OriginExpressionKind::TableLiteral { fields, .. } => fields
-            .iter()
-            .map(|field| of_key(&field.key) + text_cost(&field.value))
-            .sum(),
-        _ => 0,
-    }
 }
 
 /// What a loop goes over where two ways into it meet, as when an outer loop comes back to it.
@@ -3986,13 +4143,13 @@ fn same_shape(left: &OriginExpression, right: &OriginExpression) -> bool {
     shapes_match(left, right, &Cell::new(0))
 }
 
-/// Bytes of a string that take about as long to compare as one node.
-const BYTES_PER_NODE: usize = 32;
-
 /// `same_shape`, adding the number of nodes compared to `compared`.
 fn shapes_match(left: &OriginExpression, right: &OriginExpression, compared: &Cell<usize>) -> bool {
     compared.set(compared.get() + 1);
     let count_bytes = |left: &LuaString, right: &LuaString| {
+        if left.is_copy_of(right) {
+            return;
+        }
         let bytes = left.raw_bytes.len().min(right.raw_bytes.len());
         compared.set(compared.get() + bytes / BYTES_PER_NODE);
     };

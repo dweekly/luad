@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use colored::Colorize;
-use luad_analysis::{list_calls, CallNameMatch, ListedCall, MAX_CALL_NAME};
+use luad_analysis::{visit_calls, CallFilter, CallNameMatch, ListedCall, MAX_CALL_NAME};
 use luad_core::envelope::JsonlRecordContext;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -179,37 +179,38 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
         };
         let context = match read {
             Ok((chunk, context)) => {
-                let listing = list_calls(&chunk, &args.to, args.unnamed);
-                file.call_sites = listing.call_sites;
-                file.unnamed = listing.unnamed;
-                file.limited_calls = listing.limited;
-                for call in listing.calls {
-                    if args.computed && call.constant_arguments {
-                        continue;
-                    }
+                let filter = CallFilter {
+                    requested: &args.to,
+                    unnamed: args.unnamed,
+                    computed: args.computed,
+                    without_arguments: !jsonl,
+                };
+                let listing = visit_calls(&chunk, filter, |call| {
                     file.calls_listed += 1;
                     if jsonl {
                         let context = context.clone();
-                        record(
+                        return record(
                             writer,
                             &CallsRecord::Call {
                                 context,
                                 data: call,
                             },
-                        )?;
-                    } else {
-                        let doubt = match call.matched {
-                            Some(CallNameMatch::LastPart) => {
-                                "  [only the last part of the name matches]"
-                            }
-                            Some(CallNameMatch::OneOf) => "  [one of several functions]",
-                            Some(CallNameMatch::Argument) => "  [passed as an argument]",
-                            Some(CallNameMatch::Unnamed) => "  [function not known]",
-                            Some(CallNameMatch::Name) | None => "",
-                        };
-                        writeln!(writer, "{path} {} {}{doubt}", call.call_id, call.expression)?;
+                        );
                     }
-                }
+                    let doubt = match call.matched {
+                        Some(CallNameMatch::LastPart) => {
+                            "  [only the last part of the name matches]"
+                        }
+                        Some(CallNameMatch::OneOf) => "  [one of several functions]",
+                        Some(CallNameMatch::Argument) => "  [passed as an argument]",
+                        Some(CallNameMatch::Unnamed) => "  [function not known]",
+                        Some(CallNameMatch::Name) | None => "",
+                    };
+                    writeln!(writer, "{path} {} {}{doubt}", call.call_id, call.expression)
+                })?;
+                file.call_sites = listing.call_sites;
+                file.unnamed = listing.unnamed;
+                file.limited_calls = listing.limited;
                 summary.files_read += 1;
                 context
             }

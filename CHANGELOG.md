@@ -80,6 +80,10 @@ is promoted to a supported tier and no interface carries a compatibility promise
   `origin.kind`. No limit was reached by the ordinary files we tried.
   One of the limits is for a whole file: `origins` takes 1 s on an 81 KB file of 40 functions
   with 48 nested loops each, where 0.6.0 took over 40 s.
+  Strings count toward the limits. A 620 KB file that passes one 500 KB string to 10,000
+  calls made `origins -f jsonl` write 20 GB, and it now writes about 70 MB.
+- Indented JSON (`-f json`) puts a list of bytes, such as those of a string, on one line. The
+  documents for 125 ordinary files are 14% smaller, and the content is the same.
 - `callers` uses less memory on many files: searching 655 ordinary files takes 22 MB instead of
   133 MB. Files with very long strings or lists of constants can take twice as long.
 - luad refuses a file whose contents would need more than about 1 GB of memory, with
