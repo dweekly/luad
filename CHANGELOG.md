@@ -12,6 +12,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
   local variables, string building and the results of other calls. It says how many calls
   have a function it couldn't name, how many an analysis limit may have affected, and how many
   LuaJIT files it skipped. `luad schema calls` prints the schema of its JSONL.
+- `diff --calls` lists the calls that only one of two files makes, with their arguments. Use it
+  to see what a decompiler lost: compile its source again and compare that with the original. One
+  call written in both branches of an `if`, or another number for a function, is no difference.
 - `origins`, `callers` and `export` keep the contents of a list built inside a call's
   arguments when a later entry is itself a call, as in `f({a, g(b), c})`. They used to
   report `unsupported-value`, or `open-argument-window` when the last entry was a call. That
@@ -48,7 +51,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
   said: in Lua 5.2 to 5.5, a test without a `JMP` after it or a `TFORCALL` without its
   `TFORLOOP`; in 5.4 and 5.5, also a `TFORPREP` that doesn't jump to its `TFORCALL`, and an
   `MMBIN`, `MMBINI` or `MMBINK` with other operands than the arithmetic before it, or one that a
-  jump reaches past that arithmetic.
+  jump reaches past that arithmetic. A changed operation, sign or order of operands there is still
+  accepted.
 - `validate` refuses a `CALL`, `TAILCALL`, `RETURN` or `SETLIST` that takes every value up to
   the stack top, as in `f(g())`, without an open call or `VARARG` right before it. Lua then
   counts to wherever an earlier call left the top, so luad can't tell which values are taken.

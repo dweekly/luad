@@ -1,0 +1,622 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "MachineDocument_for_CallComparison",
+  "description": "Generic machine document envelope wrapping all top-level machine outputs.",
+  "type": "object",
+  "required": [
+    "analysis_configuration",
+    "data",
+    "input_identity",
+    "interpretation",
+    "schema_version",
+    "tool_version"
+  ],
+  "properties": {
+    "analysis_configuration": {
+      "description": "Analysis configuration applied.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/AnalysisConfiguration"
+        }
+      ]
+    },
+    "data": {
+      "description": "Command-specific payload data.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/CallComparison"
+        }
+      ]
+    },
+    "diagnostics": {
+      "description": "Structured diagnostics emitted during processing.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Diagnostic"
+      }
+    },
+    "input_identity": {
+      "description": "Provenance identity of the analyzed input.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/InputIdentity"
+        }
+      ]
+    },
+    "interpretation": {
+      "description": "Resolved dialect, profile, layout, and selection evidence.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/ResolvedInterpretation"
+        }
+      ]
+    },
+    "schema_version": {
+      "description": "Schema major version (pinned to 1).",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "tool_version": {
+      "description": "Tool semver version (e.g. \"0.1.0\").",
+      "type": "string"
+    }
+  },
+  "definitions": {
+    "AnalysisConfiguration": {
+      "description": "Analysis and execution configuration used to produce the document.",
+      "type": "object",
+      "required": [
+        "limits",
+        "mode"
+      ],
+      "properties": {
+        "dialect_override": {
+          "description": "Explicit dialect or profile override requested by caller, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limits": {
+          "description": "Resource limit thresholds applied during parsing and analysis.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ResourceLimits"
+            }
+          ]
+        },
+        "mode": {
+          "description": "Parser mode (e.g. \"strict\" or \"permissive\").",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ParseMode"
+            }
+          ]
+        }
+      }
+    },
+    "CallComparison": {
+      "description": "The calls of two files, compared with their arguments but not by place or order.",
+      "type": "object",
+      "required": [
+        "fewer_places",
+        "is_limited",
+        "new_calls",
+        "old_calls",
+        "only_new",
+        "only_old",
+        "partly_known",
+        "unsure_new",
+        "unsure_old"
+      ],
+      "properties": {
+        "fewer_places": {
+          "description": "Calls that the new file surely makes in fewer places than the old one. It still makes each.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RepeatedCall"
+          }
+        },
+        "is_limited": {
+          "description": "Whether a limit stopped the comparison before every call was looked at.",
+          "type": "boolean"
+        },
+        "new_calls": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "old_calls": {
+          "description": "Calls that can run, in each file.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "only_new": {
+          "description": "Calls that only the new file makes.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/UnmatchedCall"
+          }
+        },
+        "only_old": {
+          "description": "Calls that only the old file makes.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/UnmatchedCall"
+          }
+        },
+        "partly_known": {
+          "description": "Calls of the old file that read the same in the new one but have a part that luad can't tell. That part can differ.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/UnmatchedCall"
+          }
+        },
+        "unsure_new": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/UnmatchedCall"
+          }
+        },
+        "unsure_old": {
+          "description": "Calls of either file whose only match has a part that luad can't tell, or that have such a part themselves and match nothing in the same words. Also calls with several choices of which the other file has each value, but not every combination, and calls that may be in fewer places in the new file.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/UnmatchedCall"
+          }
+        }
+      }
+    },
+    "Diagnostic": {
+      "description": "Structured diagnostic item.",
+      "type": "object",
+      "required": [
+        "category",
+        "code",
+        "message",
+        "severity",
+        "target"
+      ],
+      "properties": {
+        "category": {
+          "description": "Category of the diagnostic.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/DiagnosticCategory"
+            }
+          ]
+        },
+        "code": {
+          "description": "Stable diagnostic error code (e.g. \"L54-HEADER-001\", \"L54-JUMP-003\").",
+          "type": "string"
+        },
+        "evidence": {
+          "description": "Supporting evidence or context.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "help_topic": {
+          "description": "Topic resolvable via `luad help <topic>`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "description": "Human-readable explanation.",
+          "type": "string"
+        },
+        "severity": {
+          "description": "Severity level.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Severity"
+            }
+          ]
+        },
+        "source": {
+          "description": "Raw byte location if applicable.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SourceLocation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "suggested_action": {
+          "description": "Suggested next action for researcher or agent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "description": "Target artifact stable ID.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/StableId"
+            }
+          ]
+        }
+      }
+    },
+    "DiagnosticCategory": {
+      "description": "Category of diagnostic check.",
+      "oneOf": [
+        {
+          "description": "Raw binary parsing, truncation, or format-envelope error.",
+          "type": "string",
+          "enum": [
+            "parse"
+          ]
+        },
+        {
+          "description": "Structural integrity or header consistency error.",
+          "type": "string",
+          "enum": [
+            "structure"
+          ]
+        },
+        {
+          "description": "Opcode, operand, or companion-instruction invariant violation.",
+          "type": "string",
+          "enum": [
+            "instruction"
+          ]
+        },
+        {
+          "description": "Control-flow anomaly, out-of-bounds jump, or unreachable entry.",
+          "type": "string",
+          "enum": [
+            "control-flow"
+          ]
+        },
+        {
+          "description": "Corrupt, inconsistent, or missing debug metadata.",
+          "type": "string",
+          "enum": [
+            "debug-metadata"
+          ]
+        },
+        {
+          "description": "Higher-level analysis precondition failure.",
+          "type": "string",
+          "enum": [
+            "analysis"
+          ]
+        }
+      ]
+    },
+    "InputIdentity": {
+      "description": "Identity and provenance metadata for an analyzed input artifact.",
+      "type": "object",
+      "required": [
+        "byte_length",
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "byte_length": {
+          "description": "Total byte length of the input.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "path": {
+          "description": "File path or source identifier (e.g. \"hello.luac\" or \"`<stdin>`\").",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "SHA-256 hash of the complete input byte stream.",
+          "type": "string"
+        }
+      }
+    },
+    "ParseMode": {
+      "description": "Parsing mode behavior.",
+      "oneOf": [
+        {
+          "description": "Stop and fail immediately at the first invalid condition.",
+          "type": "string",
+          "enum": [
+            "strict"
+          ]
+        },
+        {
+          "description": "Safely record diagnostics and attempt recovery where bounds allow.",
+          "type": "string",
+          "enum": [
+            "permissive"
+          ]
+        }
+      ]
+    },
+    "RepeatedCall": {
+      "description": "A call that both files make, in fewer places in the new one.",
+      "type": "object",
+      "required": [
+        "byte_offset",
+        "call_id",
+        "expression",
+        "new_places",
+        "old_places"
+      ],
+      "properties": {
+        "byte_offset": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "call_id": {
+          "description": "The first place in the old file.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/StableId"
+            }
+          ]
+        },
+        "expression": {
+          "type": "string"
+        },
+        "new_places": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "old_places": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "ResolvedInterpretation": {
+      "description": "Resolved interpretation record capturing base dialect, vendor profile, layout, and selection evidence.",
+      "type": "object",
+      "required": [
+        "base_dialect",
+        "detection_evidence",
+        "parse_mode",
+        "profile",
+        "selection_mode"
+      ],
+      "properties": {
+        "base_dialect": {
+          "description": "Base Lua language dialect (e.g. \"lua5.1\", \"lua5.4\").",
+          "type": "string"
+        },
+        "detection_evidence": {
+          "description": "Human-readable evidence explaining why this dialect/profile was resolved.",
+          "type": "string"
+        },
+        "parse_mode": {
+          "description": "Parse mode (\"strict\" or \"permissive\").",
+          "type": "string"
+        },
+        "patch_or_oracle_version": {
+          "description": "Patch or vendor variant if applicable (e.g. \"lnum32\").",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile": {
+          "description": "Exact resolved profile identifier (e.g. \"lua5.1\", \"lua5.1-lnum32\").",
+          "type": "string"
+        },
+        "profile_version_or_hash": {
+          "description": "Specific profile version or cryptographic specification hash if known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selection_mode": {
+          "description": "How the profile was selected.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/SelectionMode"
+            }
+          ]
+        },
+        "validated_layout": {
+          "description": "Summary of validated architectural layout widths and byte order.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ResourceLimits": {
+      "description": "Resource and safety limits for parsing unknown chunks safely.",
+      "type": "object",
+      "required": [
+        "max_constants_per_proto",
+        "max_diagnostics",
+        "max_input_bytes",
+        "max_instructions_per_proto",
+        "max_nesting_depth",
+        "max_string_bytes",
+        "max_total_instructions",
+        "max_total_prototypes",
+        "max_upvalues_per_proto"
+      ],
+      "properties": {
+        "max_constants_per_proto": {
+          "description": "Maximum constant count per prototype (default 262,144).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_diagnostics": {
+          "description": "Maximum number of diagnostics to collect before terminating early (default 50,000).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_input_bytes": {
+          "description": "Maximum allowed input file size in bytes (default 64 MiB).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_instructions_per_proto": {
+          "description": "Maximum instruction count per prototype (default 1,000,000).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_nesting_depth": {
+          "description": "Maximum recursive prototype nesting depth (default 128).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_string_bytes": {
+          "description": "Maximum single string byte length (default 16 MiB).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_total_instructions": {
+          "description": "Maximum instruction count across the whole chunk (default 2,000,000). Each parsed instruction word costs a few hundred bytes, so this bounds the model's footprint.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_total_prototypes": {
+          "description": "Maximum total number of prototypes across the entire chunk (default 10,000).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_upvalues_per_proto": {
+          "description": "Maximum upvalue count per prototype (default 1,024).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "SelectionMode": {
+      "description": "Selection mode for dialect and profile resolution.",
+      "oneOf": [
+        {
+          "description": "Dialect / profile was automatically detected from bytecode header.",
+          "type": "string",
+          "enum": [
+            "detected"
+          ]
+        },
+        {
+          "description": "The header leaves the format open, and the rest of the file points to this one.",
+          "type": "string",
+          "enum": [
+            "inferred"
+          ]
+        },
+        {
+          "description": "Dialect / profile was explicitly selected via CLI option or API.",
+          "type": "string",
+          "enum": [
+            "explicit"
+          ]
+        }
+      ]
+    },
+    "Severity": {
+      "description": "Diagnostic severity level.",
+      "oneOf": [
+        {
+          "description": "Informational note or hint.",
+          "type": "string",
+          "enum": [
+            "info"
+          ]
+        },
+        {
+          "description": "Warning about suspicious, unconventional, or non-fatal condition.",
+          "type": "string",
+          "enum": [
+            "warning"
+          ]
+        },
+        {
+          "description": "Error indicating structural invalidity or parsing failure.",
+          "type": "string",
+          "enum": [
+            "error"
+          ]
+        }
+      ]
+    },
+    "SourceLocation": {
+      "description": "Source byte location and raw byte representation of a field or instruction.",
+      "type": "object",
+      "required": [
+        "byte_length",
+        "byte_offset",
+        "raw_hex"
+      ],
+      "properties": {
+        "byte_length": {
+          "description": "Encoded length in bytes.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "byte_offset": {
+          "description": "Absolute byte offset in the input chunk.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "raw_hex": {
+          "description": "Lowercase hex encoding of the raw bytes.",
+          "type": "string"
+        }
+      }
+    },
+    "StableId": {
+      "type": "string"
+    },
+    "UnmatchedCall": {
+      "description": "A call that has no equal in the other file.",
+      "type": "object",
+      "required": [
+        "byte_offset",
+        "call_id",
+        "expression"
+      ],
+      "properties": {
+        "byte_offset": {
+          "description": "Position of the call instruction in the file.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "call_id": {
+          "$ref": "#/definitions/StableId"
+        },
+        "expression": {
+          "description": "A bounded description of the call. It resembles Lua but is not recovered source.",
+          "type": "string"
+        },
+        "missing_forms": {
+          "description": "The forms of the call that the other file lacks, when it has others, up to eight. A call has several if a branch chooses the function or an argument.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

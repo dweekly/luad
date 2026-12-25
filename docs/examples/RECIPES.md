@@ -679,19 +679,13 @@ independently.
 Decompilers can drop or change code without saying so. To check one, compile its source and
 compare the calls in both files, with their arguments. `original.luac` is the file you
 decompiled, and `decompiled.lua` is what came back. This works on Lua 5.1 and, with `luac5.4`,
-on 5.4, in `bash` or `zsh`. `luad calls` isn't in 0.6.0. Until the next release,
-[build luad from source](../../README.md#install) or use the
-[check for 0.6.0](#the-check-with-luad-060) below.
+on 5.4. `diff --calls` needs luad 0.7.0 or later.
 
 ```bash
-calls() { luad calls "$1" | sed -nE 's/function 0[/0-9]*/function/g; s/^[^ ]+ proto:[^ ]+ //p' | sort; }
-luac5.1 -s -o rebuilt.luac decompiled.lua &&
-  diff <(calls original.luac) <(calls rebuilt.luac)
+luac5.1 -s -o rebuilt.luac decompiled.lua && luad diff --calls original.luac rebuilt.luac
 ```
 
-If `luac5.1` reports an error, nothing is compared. If `luad` reports one, ignore the result.
-Use file names without spaces. Lines with `<` are calls that only the original makes, or makes in
-more places. Lines with `>` are the decompiled source's. For example, we compiled this function:
+If `luac5.1` reports an error, nothing is compared. For example, we compiled this function:
 
 ```lua
 function apply(macs)
@@ -718,46 +712,43 @@ end
 The check prints:
 
 ```text
-2,3c2
-< table.concat(param[0], "\n")
-< write("/etc/macs", table.concat(param[0], "\n"))
----
-> write("/etc/macs", nil)
+Only in original.luac:
+- proto:0/0:pc:9 table.concat(param[0], "\n")
+- proto:0/0:pc:13 write("/etc/macs", table.concat(param[0], "\n"))
+Only in rebuilt.luac:
++ proto:0/0:pc:8 write("/etc/macs", nil)
+Compared 3 calls with 2. Only in the first file: 2. Only in the second: 1. Not certain: 0. In fewer places: 0.
+Only calls and what is known of their arguments were compared. Other code can still differ.
 ```
 
-To see where the lost call was, run `luad calls original.luac --to table.concat`.
+To see a lost call in its function, run `luad disasm original.luac --proto proto:0/0`.
 
 What to know about the result:
 
-- No output isn't proof that nothing was lost. Only calls and their arguments are compared, not
-  their order, assignments, conditions or return values.
-- `luad` prints a reason such as `<dynamic-key>` for a value it can't follow. Two different
-  values can have the same reason.
-- It leaves out the call that a `for x in iterator do` loop makes to its iterator.
-- Not every line is a mistake. Decompilers write one call in both branches of an `if`, fill a
-  table one entry at a time instead of in `{...}`, or write `a.f(a, x)` for `a:f(x)`. Read the
-  original with `luad disasm` before you call a line a mistake.
-- `<unreachable>` marks calls that can't run. A decompiler may leave those out.
+- No difference isn't proof that nothing was lost. Only calls and their arguments are compared,
+  not their order, assignments, conditions or return values.
+- The last lines say how many calls look the same but have a part that `luad` can't tell, such as
+  an argument `a == b` or a table that changed after it was made. A change there goes unseen.
+  `-f json` lists these calls under `partly_known`.
+- In `f(a == 1 and "x" or "y")` or `f(a == 1 and x)` only the values are compared, not the
+  condition that chooses between them.
+- `luad` can't tell two captured variables apart, the variables of two loops over the same values,
+  or two functions of the file with the same parameters and constants. If one was swapped for the
+  other, that goes unseen.
+- Most harmless rewriting is not listed: a call written in both branches of an `if` instead of one
+  call with a chosen value, `a.f(a, x)` for `a:f(x)`, a table filled one entry at a time, or
+  `14 * 8` worked out. Calls that can't run are left out.
+- Lines with `?` are calls where `luad` can't say whether they match, because it can't follow a
+  value in one of the files, or because it doesn't know which chosen values go together. This
+  includes calls with such a value that are now in fewer places. Read the original with `luad disasm` before you call one a mistake.
+- `In fewer places` lists calls that are still there, but not as often. One of them may be lost.
+- Not every lost call matters. Decompilers leave out a local function that nothing uses.
+- `luad` leaves out the call that a `for x in iterator do` loop makes to its iterator.
 - The original can be a router's own file, if it is in a format `luad` reads, such as OpenWrt's
   or TP-Link Archer's.
 
-### The check with luad 0.6.0
-
-This compares which functions are called and in how many places, not their arguments, and only
-on Lua 5.1. Each line is a call that the original makes in more places than the decompiled
-source does:
-
-```bash
-calls() { luad callees "$1" | sed -E 's/^[^)]* R\([0-9]+\) //; s/ \[[^[]*$//' | sort; }
-luac5.1 -s -o rebuilt.luac decompiled.lua &&
-  diff <(calls original.luac) <(calls rebuilt.luac) | grep '^<'
-```
-
-- Where `luad` can't tell which function is called, it prints a reason such as
-  `unresolved:DynamicKey`, and only the number for each reason is compared.
-- A lost call goes unseen if the decompiled source has an extra one with the same name. Leave out
-  `| grep '^<'` to see those too.
-- A line such as `< proto:0/1` is a call to a function in the same file. `luad` numbers those
-  functions, so when the decompiler leaves one out, calls to later ones can show up too.
-- On 13 LuCI files decompiled with unluac-rs, one of 1,017 calls was listed, and it was a lookup
-  written another way.
+On 2,387 scripts from Linux packages, decompiled with unluac-rs 2.0.0 and compiled again for
+Lua 5.1, 37 files had calls that only the original makes. For 950 of the scripts we removed one
+call on purpose, and the check reported each of them. When we changed a string or number in one
+call of 728 scripts, it listed 690. The others were nearly all in comparisons such as
+`assert(type(x) == "string")`.

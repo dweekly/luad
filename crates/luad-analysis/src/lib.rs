@@ -1,5 +1,6 @@
 //! Analysis engine for CFG, Dominators, Xrefs, Query, Chunk Diffing, and Callee Resolution.
 
+pub mod call_comparison;
 mod call_frame;
 pub mod callees;
 pub mod callers;
@@ -21,6 +22,7 @@ mod trusted_init;
 mod value_view;
 pub mod xrefs;
 
+pub use call_comparison::{compare_calls, CallComparison, UnmatchedCall};
 pub use callees::{
     analyze_callees, analyze_chunk_callees, analyze_chunk_callees_with_mutation_budget,
     CalleeAnalysis, CalleeFact, CalleeLookupKind, CalleeResolution, CalleeUnresolvedReason,
