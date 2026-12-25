@@ -187,6 +187,7 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
             );
         }
         let target = raw.jump_target(pc);
+        let target = target.filter(|&target| role_map.is_executable(target));
         let reached = target.and_then(|target| proto.instructions.get(target));
         let reached = reached.map(RawInstruction51::from_word);
         if let (Some(target), Some(taker)) = (target, reached.filter(|r| r.takes_open_values())) {

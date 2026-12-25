@@ -15,6 +15,7 @@ use super::{
 };
 use crate::call_frame::{changed_in_place, runs_functions_from};
 use crate::closure_writes::ClosureWrites;
+use crate::handed_tables::Handed;
 use crate::later_writes::IndexSet;
 use crate::value_view::{captured_variables, hex, immediate_constant, is_close};
 
@@ -66,6 +67,7 @@ pub(super) struct BlockTables<'a> {
     pcs: &'a [usize],
     instructions: &'a [SemanticInstruction],
     closure_writes: &'a ClosureWrites,
+    handed_tables: Option<&'a BTreeMap<usize, Handed>>,
     /// How many of `pcs` came before the current one.
     position: usize,
     /// For each register that holds a table of this block, the position of its `NEWTABLE`.
@@ -90,8 +92,10 @@ impl<'a> BlockTables<'a> {
         block: &'a crate::BasicBlock,
         instructions: &'a [SemanticInstruction],
         closure_writes: &'a ClosureWrites,
+        handed_tables: Option<&'a BTreeMap<usize, Handed>>,
     ) -> Self {
         Self {
+            handed_tables,
             pcs: &block.instruction_pcs,
             instructions,
             closure_writes,
@@ -274,6 +278,14 @@ impl<'a> BlockTables<'a> {
         }
         self.follow_sharing(inst);
         let destination = register_operand(inst, 0);
+        // `SELF` puts the table in the register after the method.
+        let object = match inst.mnemonic.as_str() {
+            "SELF" => (
+                destination.and_then(|method| method.checked_add(1)),
+                register_operand(inst, 1).and_then(|from| self.created_at.get(&from).copied()),
+            ),
+            _ => (None, None),
+        };
         let table = match inst.mnemonic.as_str() {
             "NEWTABLE" => Some(self.position),
             "MOVE" => {
@@ -307,6 +319,9 @@ impl<'a> BlockTables<'a> {
         }
         if let (Some(destination), Some(table)) = (destination, table) {
             self.created_at.insert(destination, table);
+        }
+        if let (Some(object), Some(table)) = object {
+            self.created_at.insert(object, table);
         }
         // Nothing can ask about a table that no register holds.
         if !self.scans.is_empty() {
@@ -347,6 +362,10 @@ impl<'a> BlockTables<'a> {
                     );
                     // A metamethod may have changed any field, or how later ones are written.
                     scan.lost |= self.handed_over.get(&created_at) == Some(&inst.pc);
+                    let handed = self.handed_tables.and_then(|handed| handed.get(&inst.pc));
+                    if handed == Some(&Handed::Shared) {
+                        scan.pass_shared_table(inst);
+                    }
                 }
             }
             scan.next += 1;
@@ -824,6 +843,15 @@ impl TableScan {
                 let returned = IndexSet::range(start, u8::MAX);
                 self.possible_aliases = self.possible_aliases.union(returned);
             }
+        }
+    }
+
+    /// Go past an instruction that handed some table to a metamethod which is not only there.
+    /// It may be this one, or one that a field holds.
+    fn pass_shared_table(&mut self, inst: &SemanticInstruction) {
+        self.lost |= self.reachable_elsewhere;
+        for (key, _) in self.nested.drain(..) {
+            forget_nested_table(&mut self.fields, &key, inst);
         }
     }
 

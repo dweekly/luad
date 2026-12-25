@@ -1,10 +1,11 @@
 //! Which local variables a call may use or change through a closure that captured them.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use luad_core::{EffectTarget, ProtoPath, SemanticInstruction, TypedOperand};
 
 use crate::call_frame::invalidation_start;
+use crate::handed_tables::Handed;
 use crate::key_loads::KeyLoads;
 use crate::later_writes::IndexSet;
 use crate::value_view::{captured_variables, is_close};
@@ -61,7 +62,7 @@ pub(crate) struct Captures<'a, T> {
     pub(crate) captured: IndexSet,
     /// The instructions that may hand a table of the function to a metamethod. The callee
     /// analysis leaves this out as well.
-    pub(crate) handed_tables: Option<&'a BTreeSet<usize>>,
+    pub(crate) handed_tables: Option<&'a BTreeMap<usize, Handed>>,
     /// Whether later calls may overwrite any register. See `call_frame::can_lose_stack_top`.
     pub(crate) loses_stack_top: bool,
     /// Whether a limit stopped the search for the closures that change variables.

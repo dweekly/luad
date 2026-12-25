@@ -156,6 +156,7 @@ fn an_expression_keeps_the_parentheses_it_needs() {
     }
     // Both branches give the same text, so it stands for one value.
     let joined = r#"local s if a then s = "a" .. "b" .. x else s = "ab" .. x end "#;
+    let counted = "local n if a then n = #a else n = #a end ";
     let negative = "local n if a then n = -1 else n = -1 end ";
     let cases = [
         (
@@ -167,6 +168,8 @@ fn an_expression_keeps_the_parentheses_it_needs() {
         (joined, "sink(s + 1)", r#"sink((("ab" .. x) + 1))"#),
         (joined, "sink(s .. c)", r#"sink(("ab" .. x) .. c)"#),
         (joined, "sink(s)", r#"sink("ab" .. x)"#),
+        (counted, "sink(n ^ b)", "sink(((#a) ^ b))"),
+        (counted, "sink(n:c())", "sink((#a):c())"),
         (negative, "sink(-n)", "sink(-(-1))"),
         (negative, "sink(n ^ b)", "sink(((-1) ^ b))"),
         ("local n = -1 ", "sink(-n, b)", "sink(-(-1), b)"),
@@ -216,6 +219,16 @@ fn tables_that_a_metamethod_was_given_are_not_described() {
         "local u, v = {}, {} v.u = u f(v.u) u.k = t",
         "local u = {} local function g() return u end g() u.k = t",
         "local u = {k = t} o.u = u",
+        "local u = f() u.k = t",
+        "local u = ... u.k = t",
+        "for _, u in f() do u.k = t end",
+        "local u = {} u:init() u.k = t",
+        "local v = {k = t} local x = o + v.k",
+        "local v = {t} local x = o + v[1]",
+        "local v = {k = t} o.k = v.k",
+        "local u = t if b then u = b end local x = o + u",
+        "local u = t u = b or u local x = o + u",
+        "local u = t u = b and u local x = o[u]",
     ];
     for code in given {
         let source = format!("local o = o local t = {{'a'}} {code} sink(t)");
@@ -224,6 +237,23 @@ fn tables_that_a_metamethod_was_given_are_not_described() {
             compile_and_parse_lua54(&source, true).expect("required official Lua 5.4"),
         ] {
             assert_ne!(expressions(&chunk).last().unwrap(), kept, "{source}");
+        }
+    }
+    // The same for a table inside the one that is shown.
+    for (setup, code) in [
+        ("local u = {t}", "local x = o + t"),
+        ("local u = {k = t}", "local x = o[t]"),
+        ("local u = {k = t}", "o.k = t"),
+        ("local v = {t} local u = {v}", "local x = o .. t"),
+        ("local u = {t}", "local x = o + u[1]"),
+    ] {
+        let source = format!("local o = o local t = {{'a'}} {setup} {code} sink(u)");
+        for chunk in [
+            compile_and_parse_lua51(&source, true).expect("required official Lua 5.1"),
+            compile_and_parse_lua54(&source, true).expect("required official Lua 5.4"),
+        ] {
+            let shown = expressions(&chunk).pop().unwrap();
+            assert!(!shown.contains(r#""a""#), "{source}: {shown}");
         }
     }
     // A table without a metatable, and what looks at the table alone.
@@ -994,6 +1024,72 @@ fn a_tail_call_of_lua54_hides_nothing() {
     let source = "local x = 'a' sink(x) return f(x, 1, 2, 3)";
     let chunk = compile_and_parse_lua54(source, true).expect("required official Lua 5.4");
     assert_eq!(expressions(&chunk), [r#"sink("a")"#, r#"f("a", 1, 2, 3)"#]);
+}
+
+/// After a generic loop ends, its variables hold what the iterator left there.
+#[test]
+fn loop_variables_are_unknown_after_the_loop() {
+    let strings = ["pairs", "x", "sink"];
+    let after = |body: &[u32], back: i32| {
+        let chunk = chunk_with(&strings, |k| {
+            let mut code = vec![
+                Raw::encode_iabx(Op::GetGlobal, 0, k("pairs")),
+                Raw::encode_iabx(Op::GetGlobal, 1, k("x")),
+                Raw::encode_iabc(Op::Call, 0, 2, 4),
+                Raw::encode_iasbx(Op::Jmp, 0, body.len() as i32),
+            ];
+            code.extend(body);
+            code.extend([
+                Raw::encode_iabc(Op::TForLoop, 0, 0, 2),
+                Raw::encode_iasbx(Op::Jmp, 0, back),
+                Raw::encode_iabx(Op::GetGlobal, 5, k("sink")),
+                Raw::encode_iabc(Op::Move, 6, 4, 0),
+                Raw::encode_iabc(Op::Call, 5, 2, 1),
+                Raw::encode_iabc(Op::Return, 0, 1, 0),
+            ]);
+            code
+        });
+        expressions(&chunk).pop().unwrap()
+    };
+    assert_eq!(after(&[], -2), "sink(<overwritten>)");
+    // The body is a `break`, which leaves the loop with the variables set.
+    let leave = Raw::encode_iasbx(Op::Jmp, 0, 2);
+    assert_eq!(after(&[leave], -3), "sink(<overwritten>)");
+}
+
+/// `CONCAT` joins its operands where they are, so a function or method there is gone.
+#[test]
+fn a_function_that_was_joined_over_has_no_name() {
+    let strings = ["f", "a", "m"];
+    let joined = Raw::encode_iabc(Op::Concat, 5, 0, 1);
+    let kept = Raw::encode_iabc(Op::Concat, 5, 3, 4);
+    type Lookup = fn(&dyn Fn(&str) -> u32) -> Vec<u32>;
+    let called = |lookup: Lookup, concat: u32, args: u16| {
+        let chunk = chunk_with(&strings, |k| {
+            let mut code = lookup(k);
+            code.extend([
+                Raw::encode_iabx(Op::LoadK, 3, k("a")),
+                Raw::encode_iabx(Op::LoadK, 4, k("a")),
+                concat,
+                Raw::encode_iabc(Op::Call, 0, args, 1),
+                Raw::encode_iabc(Op::Return, 0, 1, 0),
+            ]);
+            code
+        });
+        expressions(&chunk).pop().unwrap()
+    };
+    let function: Lookup = |k| vec![Raw::encode_iabx(Op::GetGlobal, 0, k("f"))];
+    assert_eq!(called(function, kept, 1), "f()");
+    assert_eq!(called(function, joined, 1), "<overwritten>()");
+    let method: Lookup = |k| {
+        vec![
+            Raw::encode_iabx(Op::GetGlobal, 0, k("a")),
+            Raw::encode_iabc(Op::SelfOp, 0, 0, 256 + k("m") as u16),
+        ]
+    };
+    assert_eq!(called(method, kept, 2), "a:m()");
+    let shown = called(method, joined, 2);
+    assert!(!shown.contains(":m"), "{shown}");
 }
 
 /// A C function called with `TAILCALL` can leave Lua too little stack, whatever number of results
