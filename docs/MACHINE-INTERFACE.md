@@ -847,6 +847,10 @@ field of the parameter that a limit left unknown: its path is more than 24 keys 
 is a captured value that a limit hides. If a limit stopped the search for the variables that
 inner functions change, any table that a limit left unknown counts.
 
+The work of following values is limited for each function and for the whole file. Once the file
+reaches its limit, the functions after that point stop as described above, and those before it
+keep their facts.
+
 One file also has a budget for the arguments it reports. A call past that budget still lists
 its arguments, each `unknown` with the reason `analysis-limit`. Past another 500,000 such
 arguments the `argument_window` is `open` with the same reason and no list, and

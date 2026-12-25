@@ -500,7 +500,7 @@ fn loop_variables_are_described_by_what_the_loop_goes_over() {
         ),
         (
             "local s = 1 while x do for i = s, 9 do sink(i) end s = 2 end",
-            "sink(<number from <1.0 | 2.0> to 9.0>)",
+            "sink(<number from <1 | 2> to 9>)",
         ),
         // The iterator is called each time round and could change the table.
         (

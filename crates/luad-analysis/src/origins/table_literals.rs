@@ -8,9 +8,9 @@ use luad_core::{EffectTarget, SemanticInstruction, StableId, TypedOperand};
 use super::{
     any_part, bounded_expression, contains_table, count_operands, expression_operand,
     expression_size, first_cutoff, forget_tables, is_table, number_key, origin_from_flow,
-    origin_literal, proto_from_instruction, register_operand, unknown, ArgumentBudget, FlowValue,
-    OriginExpression, OriginExpressionKind, OriginLiteral, OriginUnknownReason, TableLiteralField,
-    MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES,
+    origin_literal, proto_from_instruction, register_operand, retained_nodes, unknown,
+    ArgumentBudget, FlowValue, OriginExpression, OriginExpressionKind, OriginLiteral,
+    OriginUnknownReason, TableLiteralField, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES,
 };
 use crate::call_frame::runs_functions_from;
 use crate::closure_writes::ClosureWrites;
@@ -103,7 +103,7 @@ impl<'a> BlockTables<'a> {
         held: &FlowValue,
         budget: &ArgumentBudget,
     ) -> StoredValue {
-        let built = if self.created_at.contains_key(&target) {
+        let built = if self.created_at.contains_key(&target) && budget.nested_nodes.get() > 0 {
             self.describe(register, budget)
         } else {
             None
@@ -191,13 +191,8 @@ impl<'a> BlockTables<'a> {
             .entry(created_at)
             .or_insert_with(|| TableScan::new(created_at + 1, register_operand(created, 0)));
         while scan.next < self.position {
-            if !budget.look_back_one() {
-                let here = self.pcs.get(self.position);
-                let here = here.and_then(|&pc| self.instructions.get(pc));
-                return Some(unknown(
-                    OriginUnknownReason::AnalysisLimit,
-                    here.map(|inst| inst.id.clone()),
-                ));
+            if !budget.look_back(1) {
+                return Some(self.at_limit());
             }
             if let Some(inst) = self
                 .pcs
@@ -216,7 +211,21 @@ impl<'a> BlockTables<'a> {
             }
             scan.next += 1;
         }
-        scan.describe(register, self.position - created_at - 1, created)
+        let described = scan.describe(register, self.position - created_at - 1, created)?;
+        // Each description copies the values that it shows.
+        if !budget.look_back(retained_nodes(&described)) {
+            return Some(self.at_limit());
+        }
+        Some(described)
+    }
+
+    fn at_limit(&self) -> OriginExpression {
+        let here = self.pcs.get(self.position);
+        let here = here.and_then(|&pc| self.instructions.get(pc));
+        unknown(
+            OriginUnknownReason::AnalysisLimit,
+            here.map(|inst| inst.id.clone()),
+        )
     }
 }
 
