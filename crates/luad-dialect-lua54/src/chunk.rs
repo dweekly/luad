@@ -406,6 +406,7 @@ pub fn decode_proto_lua54(
         if let Some(upval) = upvalues.get_mut(u_idx) {
             upval.name = name_opt.clone();
         }
+        reader.charge_records(1)?;
         upvalue_names.push(name_opt);
     }
 

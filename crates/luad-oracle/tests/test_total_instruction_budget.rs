@@ -135,3 +135,59 @@ fn test_the_default_budget_admits_the_vendored_corpus_with_wide_margin() {
         "largest LuCI module {largest} instructions"
     );
 }
+
+/// A Lua 5.1 file whose functions hold only constants of one byte each.
+fn chunk_of_nil_constants(functions: usize, constants: usize) -> Vec<u8> {
+    let function = |constants: usize, children: &[Vec<u8>]| {
+        let mut bytes = vec![0; 8 + 4 + 4];
+        bytes.extend([0, 0, 0, 2]);
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(0x0080_001E_u32.to_le_bytes());
+        bytes.extend((constants as u32).to_le_bytes());
+        bytes.extend(vec![0; constants]);
+        bytes.extend((children.len() as u32).to_le_bytes());
+        bytes.extend(children.concat());
+        bytes.extend([0; 12]);
+        bytes
+    };
+    let mut bytes = b"\x1bLua\x51\x00\x01\x04\x08\x04\x08\x00".to_vec();
+    bytes.extend(function(0, &vec![function(constants, &[]); functions]));
+    bytes
+}
+
+#[test]
+fn test_many_small_constants_are_refused_before_they_fill_memory() {
+    let decode = |functions| {
+        let bytes = chunk_of_nil_constants(functions, 250_000);
+        luad_dialect_lua51::decode_chunk_lua51(&mut SafeReader::new(&bytes)).map_err(|d| d.code)
+    };
+    let chunk = decode(2).expect("an unusual file of ordinary size");
+    assert_eq!(chunk.main_proto.protos[1].constants.len(), 250_000);
+    assert_eq!(decode(24).expect_err("too many"), "CORE-LIMIT-006");
+}
+
+#[test]
+fn test_every_part_of_the_model_is_charged() {
+    fn parts(proto: &Prototype) -> usize {
+        let own = proto.instructions.len()
+            + proto.constants.len()
+            + proto.upvalues.len()
+            + proto.abs_line_info.len()
+            + proto.loc_vars.len()
+            + proto.upvalue_names.len();
+        own + proto.protos.iter().map(parts).sum::<usize>()
+    }
+    let source = "local a, b = 1, 'x' return function(c) local d = a return b, c, d end";
+    let compiled = [
+        luad_oracle::compile_source_lua51(source, false).unwrap(),
+        luad_oracle::compile_source_lua52(source, false).unwrap(),
+        luad_oracle::compile_source_lua53(source, false).unwrap(),
+        luad_oracle::compile_source_lua54(source, false).unwrap(),
+        luad_oracle::compile_source_lua55(source, false).unwrap(),
+    ];
+    for (bytes, (name, _, decoder)) in compiled.iter().zip(dialects()) {
+        let mut reader = SafeReader::new(bytes);
+        let chunk = decoder(&mut reader).unwrap();
+        assert!(reader.total_records() >= parts(&chunk.main_proto), "{name}");
+    }
+}

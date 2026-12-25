@@ -409,6 +409,7 @@ fn load_proto_55(
         if let Some(upval) = upvalues.get_mut(idx) {
             upval.name = name.clone();
         }
+        reader.charge_records(1)?;
         upvalue_names.push(name);
     }
 

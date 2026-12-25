@@ -1,6 +1,7 @@
 //! Memory-safe, bounds-checked binary reader with resource limit enforcement,
 //! provenance tracking, and strict/permissive error collection.
 
+use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
 
 use crate::diagnostic::{Diagnostic, DiagnosticCategory};
@@ -31,6 +32,11 @@ impl ByteOrder {
     }
 }
 
+/// Most instructions, constants, upvalues, debug entries and functions in one parsed chunk.
+///
+/// Each takes 100 bytes or more in the model but may be a single byte in the file.
+pub const MAX_TOTAL_RECORDS: usize = 6_000_000;
+
 /// A bounds-checked cursor reading over input bytes.
 pub struct SafeReader<'a> {
     data: &'a [u8],
@@ -44,6 +50,7 @@ pub struct SafeReader<'a> {
     current_proto_path: ProtoPath,
     total_prototypes: usize,
     total_instructions: usize,
+    total_records: Cell<usize>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -73,6 +80,7 @@ impl<'a> SafeReader<'a> {
             current_proto_path: ProtoPath::root(),
             total_prototypes: 0,
             total_instructions: 0,
+            total_records: Cell::new(0),
             diagnostics: Vec::new(),
         }
     }
@@ -129,8 +137,12 @@ impl<'a> SafeReader<'a> {
     ///
     /// All locations made this way refer to one copy of the input, so a function's bytes are
     /// not repeated for each function that encloses it.
+    ///
+    /// Every part of the model has such a location, so this also charges it to
+    /// [`MAX_TOTAL_RECORDS`].
     pub fn source_since(&self, start_cursor: usize) -> Result<SourceLocation, Diagnostic> {
         let bytes = self.slice_from_cursor(start_cursor)?;
+        self.charge_records(1)?;
         let shared = self.shared_data.get_or_init(|| Arc::from(self.data));
         let raw_hex =
             RawHex::shared(shared, start_cursor, self.cursor).unwrap_or_else(|| RawHex::new(bytes));
@@ -207,6 +219,31 @@ impl<'a> SafeReader<'a> {
             return Err(diag);
         }
         Ok(())
+    }
+
+    /// Parts of the model charged so far.
+    #[must_use]
+    pub fn total_records(&self) -> usize {
+        self.total_records.get()
+    }
+
+    /// Charge parts of the model to [`MAX_TOTAL_RECORDS`]. Only parts that get no location from
+    /// [`Self::source_since`] need this.
+    pub fn charge_records(&self, count: usize) -> Result<(), Diagnostic> {
+        let total = self.total_records.get().saturating_add(count);
+        self.total_records.set(total);
+        if total <= MAX_TOTAL_RECORDS {
+            return Ok(());
+        }
+        Err(Diagnostic::error(
+            "CORE-LIMIT-006",
+            DiagnosticCategory::Parse,
+            StableId::Proto(self.current_proto_path.clone()),
+            format!(
+                "The file holds more than {MAX_TOTAL_RECORDS} instructions, constants, upvalues and debug entries"
+            ),
+        )
+        .with_source(SourceLocation::new(self.position(), &[])))
     }
 
     /// Access current collected diagnostics.

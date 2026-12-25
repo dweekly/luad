@@ -498,6 +498,7 @@ fn load_proto_51(
     let mut upvalue_names = Vec::with_capacity(reader.safe_capacity(sizeupvalnames, 1));
     let mut upvalues = Vec::with_capacity(reader.safe_capacity(nups, 1));
 
+    reader.charge_records(nups)?;
     for idx in 0..nups {
         upvalues.push(UpvalueDesc {
             id: StableId::upvalue(path.clone(), idx),
@@ -516,6 +517,7 @@ fn load_proto_51(
         if let Some(upval) = upvalues.get_mut(idx) {
             upval.name = name.clone();
         }
+        reader.charge_records(1)?;
         upvalue_names.push(name);
     }
 
