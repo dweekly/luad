@@ -325,6 +325,7 @@ pre {
   margin: 1.25rem 0;
   color: var(--text);
 }
+.compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: 0 1rem; }
 pre .c { color: var(--dimmer); }
 pre .p { color: var(--amber); }
 pre .k { color: var(--cyan); }
