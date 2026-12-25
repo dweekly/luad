@@ -2992,3 +2992,27 @@ fn a_list_that_reached_a_limit_keeps_the_reason() {
         );
     }
 }
+
+#[test]
+fn loadnil_sets_its_last_register_even_below_the_first() {
+    // Lua counts down from B and compares with A after each write. No compiler writes B below A.
+    let source = "local a, b, c = 1, 2, 3; local d = nil; sink(a, b, c)";
+    let mut chunk = luad_oracle::compile_and_parse_lua51(source, true).expect("official compile");
+    let word = &mut chunk.main_proto.instructions[3].raw_word;
+    assert_eq!(*word & 0x3f, 3, "LOADNIL");
+    *word = (1 << 23) | (3 << 6) | 3;
+    let analysis = luad_analysis::analyze_chunk_origins(&chunk);
+    let CallArgumentWindow::Fixed { arguments, .. } =
+        &analysis.prototypes[0].calls[0].argument_window
+    else {
+        panic!("fixed arguments");
+    };
+    let shown: Vec<_> = arguments
+        .iter()
+        .map(|argument| match &argument.origin.kind {
+            OriginExpressionKind::Literal { value, .. } => value.render(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(shown, ["1.0", "nil", "3.0"]);
+}

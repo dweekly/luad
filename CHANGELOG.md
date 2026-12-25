@@ -40,6 +40,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - `validate` refuses Lua 5.4 and 5.5 files with a `VARARGPREP` anywhere but at the start of a
   function with variable arguments. No compiler writes that, and the function would lose its
   registers there, so what luad said of them could be wrong.
+- Lua 5.1's `LOADNIL` with its last register below its first sets that last register, as in
+  Lua. luad said that it sets none. No compiler writes that either.
 - `validate --strict` no longer refuses Lua 5.3 and 5.5 functions that use more than 250
   registers. Those versions allow up to 255, though the 5.3 compiler stops at 254.
 - `cfg`, `xrefs`, `query` and `diff` no longer say that a good Lua 5.2, 5.3 or 5.5 file "failed
