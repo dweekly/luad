@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 
 use crate::args::ConvertArgs;
 use crate::exit_codes::ExitCode;
-use crate::folder::{collect, read, report, unreadable, Failure, Input, OtherFiles, MAX_PATHS};
+use crate::folder::{
+    collect, file_count, luajit_count, read, report, unreadable, Failure, Input, OtherFiles,
+    MAX_PATHS,
+};
 
 /// Writes a standard copy of every compiled file below `args.file` to the same place below
 /// `args.output`, which must not exist yet. A file that can't be converted is reported and
@@ -105,21 +108,6 @@ pub(crate) fn convert_folder(args: &ConvertArgs, writer: &mut impl Write) -> io:
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(code),
         written => written.map(|()| code),
     }
-}
-
-fn file_count(files: usize) -> String {
-    match files {
-        1 => "1 file".to_string(),
-        _ => format!("{files} files"),
-    }
-}
-
-fn luajit_count(files: usize) -> String {
-    let verb = if files == 1 { "is" } else { "are" };
-    format!(
-        "{} {verb} LuaJIT bytecode, which luad doesn't read",
-        file_count(files)
-    )
 }
 
 struct Summary {

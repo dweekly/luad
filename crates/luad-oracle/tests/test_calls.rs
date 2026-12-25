@@ -796,6 +796,7 @@ fn a_folder_of_luci_files_lists_every_command_call_in_the_sources() {
     assert!(expected >= 14, "{expected}");
     write(&dir.path().join("etc/config"), b"config\n");
     write(&dir.path().join("plain.lua"), b"return 1\n");
+    write(&dir.path().join("jit.lua"), b"\x1bLJ\x02\x02");
     #[cfg(unix)]
     std::os::unix::fs::symlink(dir.path(), dir.path().join("loop")).unwrap();
 
@@ -835,13 +836,16 @@ fn a_folder_of_luci_files_lists_every_command_call_in_the_sources() {
         );
     }
     let summary = &records.last().unwrap()["data"];
-    assert_eq!(summary["other_files"], 2);
-    assert_eq!(summary["other_files_named_lua"], 1);
+    assert_eq!(summary["other_files"], 3);
+    assert_eq!(summary["other_files_named_lua"], 2);
+    assert_eq!(summary["other_files_luajit"], 1);
 
     let text = String::from_utf8(run(&[&["calls", folder], &names[..]].concat()).stdout).unwrap();
     let passwd = r#"proto:0/24:pc:20 os.execute(("(echo %s; sleep 1; echo %s) | passwd %s >/dev/null 2>&1" % {<unsupported-value>.util.shellquote(param[1]), <unsupported-value>.util.shellquote(param[1]), <unsupported-value>.util.shellquote(param[0])}))"#;
     assert!(text.contains(passwd), "{text}");
-    assert!(text.contains("Skipped 2 files that aren't compiled Lua, 1 of them named .lua."));
+    assert!(text.ends_with(
+        "Skipped 3 files without compiled Lua, 2 named .lua.\n1 file is LuaJIT bytecode, which luad doesn't read.\n"
+    ));
 
     let listed = |extra: &[&str]| {
         let output = run(&[&["calls", folder], extra].concat());
@@ -915,6 +919,20 @@ fn unreadable_files_are_named_and_counted() {
     assert!(text.contains("os.execute(x)") && text.contains("2 files could not be read."));
     let errors = String::from_utf8(both.stderr).unwrap();
     assert!(errors.contains(bad) && errors.contains("/nonexistent.luac"));
+    for (name, bytes, problem) in [
+        ("empty.lua", &b""[..], "is empty"),
+        (
+            "jit.lua",
+            b"\x1bLJ\x02\x02",
+            "is LuaJIT bytecode, which luad doesn't read",
+        ),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let output = run(&["calls", path.to_str().unwrap()]);
+        let errors = String::from_utf8(output.stderr).unwrap();
+        assert!(errors.contains(&format!("{name}: {problem}")), "{errors}");
+    }
     assert_eq!(run(&["calls", bad]).status.code(), Some(1));
     assert_eq!(run(&["calls", "/nonexistent.luac"]).status.code(), Some(3));
     assert_eq!(run(&["calls"]).status.code(), Some(2));
