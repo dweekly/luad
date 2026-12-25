@@ -128,6 +128,37 @@ enum Loaded {
     Unreadable,
 }
 
+/// Parse and validate one corpus file. `bytes` is `None` when it could not be read.
+fn load(path: &str, bytes: Option<&[u8]>, args: &CallersArgs) -> Loaded {
+    let Some(bytes) = bytes else {
+        return Loaded::Unreadable;
+    };
+    let dialect = args.dialect.as_deref();
+    match super::parse_chunk_detailed(path, bytes, args.strict, dialect, false) {
+        Ok((chunk, identity, _config, interpretation)) => {
+            let valid = if luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
+                validate_for_analysis(&chunk)
+            } else {
+                Ok(())
+            };
+            Loaded::Parsed {
+                chunk: Box::new(chunk),
+                identity,
+                interpretation,
+                valid,
+            }
+        }
+        Err((_code, diagnostic)) => Loaded::ParseFailed {
+            identity: Some(InputIdentity {
+                path: path.to_string(),
+                sha256: hex::encode(Sha256::digest(bytes)),
+                byte_length: bytes.len(),
+            }),
+            diagnostic,
+        },
+    }
+}
+
 fn parse_target_proto(text: &str) -> Option<ProtoPath> {
     text.strip_prefix("proto:").unwrap_or(text).parse().ok()
 }
@@ -258,13 +289,11 @@ pub(crate) fn handle_callers(
         paths.push(path);
     }
     let mut total_bytes = target_bytes.len();
-    let mut loaded: BTreeMap<String, Loaded> = BTreeMap::new();
+    // Parsed files take many times their size, so only the bytes of all files are held at once.
+    let mut contents: BTreeMap<&String, Option<Vec<u8>>> = BTreeMap::new();
     for path in &paths {
-        let Ok(bytes) = super::read_input_bytes_with_reporting(path, false) else {
-            loaded.insert(path.clone(), Loaded::Unreadable);
-            continue;
-        };
-        total_bytes = total_bytes.saturating_add(bytes.len());
+        let bytes = super::read_input_bytes_with_reporting(path, false).ok();
+        total_bytes = total_bytes.saturating_add(bytes.as_ref().map_or(0, Vec::len));
         if total_bytes > MAX_CALLERS_CORPUS_BYTES {
             eprintln!(
                 "{}: corpus exceeds the {MAX_CALLERS_CORPUS_BYTES}-byte aggregate ceiling",
@@ -272,53 +301,24 @@ pub(crate) fn handle_callers(
             );
             return Ok(ExitCode::LimitExceeded);
         }
-        let entry = match super::parse_chunk_detailed(
-            path,
-            &bytes,
-            args.strict,
-            args.dialect.as_deref(),
-            false,
-        ) {
-            Ok((chunk, identity, _config, interpretation)) => {
-                let valid = if luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
-                    validate_for_analysis(&chunk)
-                } else {
-                    Ok(())
-                };
-                Loaded::Parsed {
-                    chunk: Box::new(chunk),
-                    identity,
-                    interpretation,
-                    valid,
-                }
-            }
-            Err((_code, diagnostic)) => Loaded::ParseFailed {
-                identity: Some(InputIdentity {
-                    path: path.clone(),
-                    sha256: hex::encode(Sha256::digest(&bytes)),
-                    byte_length: bytes.len(),
-                }),
-                diagnostic,
-            },
-        };
-        loaded.insert(path.clone(), entry);
+        contents.insert(path, bytes);
     }
 
     let mut index = ModuleExportIndex::default();
     if let Some(convention) = convention {
         index_chunk_module_exports(&target_identity, &target_chunk, convention, &mut index);
-        for (path, entry) in &loaded {
-            match entry {
+        for (path, bytes) in &contents {
+            match load(path, bytes.as_deref(), &args) {
                 Loaded::Parsed {
                     chunk,
                     identity,
                     valid: Ok(()),
                     ..
-                } => index_chunk_module_exports(identity, chunk, convention, &mut index),
+                } => index_chunk_module_exports(&identity, &chunk, convention, &mut index),
                 // A provider that could not be read, parsed or validated may conceal a
                 // definition, exactly as export treats it.
                 _ => {
-                    index.dynamic_artifacts.insert(path.clone());
+                    index.dynamic_artifacts.insert((*path).clone());
                 }
             }
         }
@@ -387,7 +387,7 @@ pub(crate) fn handle_callers(
                 Err(call_id) => return Ok(internal_join_error(&call_id)),
             }
         } else {
-            match &loaded[&path] {
+            match load(&path, contents[&path].as_deref(), &args) {
                 Loaded::Parsed {
                     chunk,
                     identity,
@@ -397,29 +397,29 @@ pub(crate) fn handle_callers(
                     if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
                         CallersFileCoverage {
                             path,
-                            input_identity: Some(identity.clone()),
-                            interpretation: Some(interpretation.clone()),
+                            input_identity: Some(identity),
+                            interpretation: Some(interpretation),
                             status: CallersFileStatus::UnsupportedProfile,
                             is_target: false,
                             counts: None,
-                            diagnostics: chunk.diagnostics.clone(),
+                            diagnostics: chunk.diagnostics,
                         }
                     } else if let Err(validation) = valid {
                         CallersFileCoverage {
                             path,
-                            input_identity: Some(identity.clone()),
-                            interpretation: Some(interpretation.clone()),
+                            input_identity: Some(identity),
+                            interpretation: Some(interpretation),
                             status: CallersFileStatus::Failed,
                             is_target: false,
                             counts: None,
-                            diagnostics: validation.clone(),
+                            diagnostics: validation,
                         }
                     } else {
-                        match analyze(identity, chunk, false, &mut callers) {
+                        match analyze(&identity, &chunk, false, &mut callers) {
                             Ok((counts, file_diagnostics)) => CallersFileCoverage {
                                 path,
-                                input_identity: Some(identity.clone()),
-                                interpretation: Some(interpretation.clone()),
+                                input_identity: Some(identity),
+                                interpretation: Some(interpretation),
                                 status: CallersFileStatus::Analyzed,
                                 is_target: false,
                                 counts: Some(counts),
@@ -434,12 +434,12 @@ pub(crate) fn handle_callers(
                     diagnostic,
                 } => CallersFileCoverage {
                     path,
-                    input_identity: identity.clone(),
+                    input_identity: identity,
                     interpretation: None,
                     status: CallersFileStatus::Failed,
                     is_target: false,
                     counts: None,
-                    diagnostics: diagnostic.iter().map(|d| (**d).clone()).collect(),
+                    diagnostics: diagnostic.into_iter().map(|d| *d).collect(),
                 },
                 Loaded::Unreadable => CallersFileCoverage {
                     path,

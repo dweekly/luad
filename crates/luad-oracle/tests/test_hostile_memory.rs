@@ -513,3 +513,22 @@ fn test_one_loop_does_not_copy_a_long_history_into_every_variable() {
     let commands: [&[&str]; 2] = [&["origins", "-f", "json"], &["calls"]];
     assert_commands("one-loop.luac", &bytes, SMALL_KIB, 0, &commands);
 }
+
+#[test]
+fn test_callers_holds_one_parsed_file_at_a_time() {
+    // Each file takes about 13 MB once parsed.
+    let nils = vec![vec![0]; 100_000];
+    let bytes = chunk(function(true, &with_return(vec![]), &nils, &[]));
+    let folder = tempfile::tempdir().expect("folder");
+    let paths: Vec<_> = (0..16)
+        .map(|n| folder.path().join(format!("{n}.luac")))
+        .collect();
+    for path in &paths {
+        std::fs::write(path, &bytes).expect("write chunk");
+    }
+    let mut args = vec!["callers", "--proto", "0", "-f", "json"];
+    args.extend(["--link-convention", "luci-module-trusted-init"]);
+    args.extend(paths[1..].iter().map(|path| path.to_str().expect("UTF-8")));
+    let (code, stderr) = run_limited(&paths[0], &args, SMALL_KIB);
+    assert_eq!(code, Some(0), "{stderr}");
+}
