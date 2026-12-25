@@ -828,4 +828,7 @@ fn test_calls_counts_a_call_that_only_a_limit_leaves_out() {
     assert!(listed == 0 && limited > 0, "{listed}, {limited}");
     assert_eq!(execute_calls(&(nested(5) + "s()")), (0, 0));
     assert_eq!(execute_calls(&(nested(30) + "s()")), (0, 1));
+    // `callees` follows longer names than `origins`, so this one is fully known.
+    let long_name = format!("a{}()", ".b".repeat(28));
+    assert_eq!(execute_calls(&long_name), (0, 0));
 }

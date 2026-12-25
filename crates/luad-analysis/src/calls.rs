@@ -862,10 +862,12 @@ pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallLis
         listing.call_sites += 1;
         let stopped = callees.stopped || origins.stopped;
         let limited_callee = match call.callee {
-            CalleeResolution::Unresolved { reason } => stopped || reason.is_limit(),
-            CalleeResolution::LookupLabel { .. } => stopped,
+            CalleeResolution::Unresolved { reason } if reason.is_limit() => true,
+            CalleeResolution::Unresolved { .. } | CalleeResolution::LookupLabel { .. } => {
+                stopped || call.origin.is_some_and(hidden_by_limit)
+            }
             _ => false,
-        } || call.origin.is_some_and(hidden_by_limit);
+        };
         let limited_arguments = match window {
             CallArgumentWindow::Open { reason, .. } if reason.is_limit() => true,
             _ => {
