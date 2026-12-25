@@ -6,7 +6,7 @@ use std::process::{Command, Output};
 
 use serde_json::{json, Value};
 
-const PINNED_CODES: [&str; 181] = [
+const PINNED_CODES: [&str; 183] = [
     "ANA-LIMIT-001",
     "ANA-LIMIT-002",
     "ANA-LIMIT-003",
@@ -151,6 +151,7 @@ const PINNED_CODES: [&str; 181] = [
     "L54-VAL-TABLE-001",
     "L54-VAL-UPVAL-001",
     "L54-VAL-UPVAL-002",
+    "L54-VAL-VARARG-001",
     "L54-VARINT-001",
     "L55-CHUNK-001",
     "L55-CODE-001",
@@ -184,6 +185,7 @@ const PINNED_CODES: [&str; 181] = [
     "L55-TABLE-001",
     "L55-UPVAL-001",
     "L55-UPVAL-002",
+    "L55-VARARG-001",
     "L55-VARINT-001",
     "PARSE-001",
     "PARSE-SOURCE-001",
@@ -301,7 +303,7 @@ const STRUCTURE_CODES: [&str; 47] = [
     "L55-HEADER-012",
 ];
 
-const INSTRUCTION_CODES: [&str; 57] = [
+const INSTRUCTION_CODES: [&str; 59] = [
     "L51-BOOL-001",
     "L51-CLOSURE-001",
     "L51-CLOSURE-002",
@@ -349,6 +351,7 @@ const INSTRUCTION_CODES: [&str; 57] = [
     "L54-VAL-TABLE-001",
     "L54-VAL-UPVAL-001",
     "L54-VAL-UPVAL-002",
+    "L54-VAL-VARARG-001",
     "L55-COMPANION-001",
     "L55-CONST-002",
     "L55-OP-001",
@@ -359,6 +362,7 @@ const INSTRUCTION_CODES: [&str; 57] = [
     "L55-REG-SPAN-001",
     "L55-TABLE-001",
     "L55-UPVAL-002",
+    "L55-VARARG-001",
 ];
 
 const CORE_TRUNC_SEMANTICS: &str = "Input ended before the requested byte range could be read.";

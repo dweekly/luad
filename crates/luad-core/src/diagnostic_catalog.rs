@@ -1073,6 +1073,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         suggested_action: "Verify that table upvalue operand references a valid upvalue in the prototype.",
     },
     StaticDiagnosticDescriptor {
+        code: "L54-VAL-VARARG-001",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Instruction,
+        semantics: "Lua 5.4 function prepares or reads variable arguments where it can't: VARARGPREP belongs only at the start of a function that has them, and VARARG only in such a function.",
+        suggested_action: "Compare the function's vararg flag and parameter count with its VARARGPREP and VARARG instructions.",
+    },
+    StaticDiagnosticDescriptor {
         code: "L54-VARINT-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Parse,
@@ -1302,6 +1309,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         category: DiagnosticCategory::Instruction,
         semantics: "A Lua 5.5 instruction, or a child function's capture, names a variable that does not exist.",
         suggested_action: "Compare the upvalue operand, or the child's upvalue descriptor, with the upvalues and registers the function declares.",
+    },
+    StaticDiagnosticDescriptor {
+        code: "L55-VARARG-001",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Instruction,
+        semantics: "Lua 5.5 function prepares or reads variable arguments where it can't: VARARGPREP belongs only at the start of a function that has them, and VARARG only in such a function.",
+        suggested_action: "Compare the function's vararg flag and parameter count with its VARARGPREP and VARARG instructions.",
     },
     StaticDiagnosticDescriptor {
         code: "L55-VARINT-001",

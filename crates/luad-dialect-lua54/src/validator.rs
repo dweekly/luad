@@ -503,6 +503,27 @@ fn validate_proto_lua54(
             );
         }
 
+        let vararg_fault = proto.vararg_fault(pc, op.name()).or_else(|| {
+            let keeps_others = op == Opcode54::Varargprep && raw.a != proto.numparams;
+            keeps_others.then(|| {
+                format!(
+                    "VARARGPREP keeps {} parameters, but the function has {}",
+                    raw.a, proto.numparams
+                )
+            })
+        });
+        if let Some(fault) = vararg_fault {
+            diagnostics.push(
+                Diagnostic::error(
+                    "L54-VAL-VARARG-001",
+                    DiagnosticCategory::Instruction,
+                    inst_id.clone(),
+                    format!("{fault} at PC {pc}"),
+                )
+                .with_source(inst.source.clone()),
+            );
+        }
+
         for index in constant_operands(op, &raw).into_iter().flatten() {
             if usize::from(index) >= num_constants {
                 diagnostics.push(

@@ -228,9 +228,10 @@ fn limits_at_the_end_of_the_stack_are_exact() {
     }
 }
 
-/// Error codes for `code`, run in a function with one constant and ten registers.
+/// Error codes for `code`, run in a function with one constant, ten registers and no `...`.
 fn codes_for(code: &[u32]) -> Vec<String> {
     let mut chunk = create_valid_chunk_55();
+    chunk.main_proto.is_vararg = 0;
     chunk.main_proto.maxstacksize = 10;
     chunk.main_proto.constants.truncate(1);
     chunk.main_proto.protos.clear();

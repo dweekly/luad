@@ -327,6 +327,9 @@ fn varargprep_and_close_must_fit_the_frame() {
         let original = chunk.main_proto.instructions[pc].raw_word;
         for (a, refused) in [(frame, false), (frame + 1, true)] {
             chunk.main_proto.instructions[pc].raw_word = original & !(0xff << 7) | a << 7;
+            if name == "VARARGPREP" {
+                chunk.main_proto.numparams = u8::try_from(a).expect("parameters");
+            }
             let result = luad_dialect_lua54::validate_chunk_lua54(&chunk);
             assert_eq!(
                 result.0 == Verdict::Invalid,
@@ -336,5 +339,50 @@ fn varargprep_and_close_must_fit_the_frame() {
             );
         }
         chunk.main_proto.instructions[pc].raw_word = original;
+        chunk.main_proto.numparams = 0;
+    }
+}
+
+#[test]
+fn variable_arguments_are_prepared_once_at_the_start() {
+    let source = "local a, b = ...; sink(a, b)";
+    let bytes = luad_oracle::compile_source_lua55(source, true).expect("5.5 compile");
+    let mut reader = luad_core::reader::SafeReader::new(&bytes);
+    let lua55 = luad_dialect_lua55::decode_chunk_lua55(&mut reader).expect("5.5 decode");
+    type Case = (Chunk, Validate, &'static str);
+    let cases: [Case; 2] = [
+        (
+            luad_oracle::compile_and_parse_lua54(source, true).expect("5.4 compile"),
+            |chunk| luad_dialect_lua54::validate_chunk_lua54(chunk),
+            "L54-VAL-VARARG-001",
+        ),
+        (
+            lua55,
+            |chunk| luad_dialect_lua55::validate_chunk_lua55(chunk),
+            "L55-VARARG-001",
+        ),
+    ];
+    for (chunk, validate, code) in cases {
+        let refused = |chunk: &Chunk| {
+            let (verdict, diagnostics) = validate(chunk);
+            let named = diagnostics.iter().any(|found| found.code == code);
+            assert_eq!(verdict == Verdict::Invalid, named, "{diagnostics:?}");
+            named
+        };
+        assert!(!refused(&chunk), "{code}: as compiled");
+        let words = |chunk: &mut Chunk, from: usize, to: usize| {
+            let word = chunk.main_proto.instructions[from].raw_word;
+            chunk.main_proto.instructions[to].raw_word = word;
+        };
+        // Again after the variables were set, so they would be lost.
+        let mut again = chunk.clone();
+        words(&mut again, 0, 2);
+        assert!(refused(&again), "{code}: twice");
+        let mut never = chunk.clone();
+        words(&mut never, 1, 0);
+        assert!(refused(&never), "{code}: never");
+        let mut fixed = chunk;
+        fixed.main_proto.is_vararg = 0;
+        assert!(refused(&fixed), "{code}: without variable arguments");
     }
 }

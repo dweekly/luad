@@ -37,6 +37,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
   checked one register of each instruction and only warned. On 5.2 and 5.3, `CALL`, `TAILCALL`,
   `TFORCALL` and `SETLIST` could go one register too far, and on 5.5 `SETLIST` and `VARARG`
   weren't checked. `cfg`, `xrefs` and `query` refuse such Lua 5.4 files too.
+- `validate` refuses Lua 5.4 and 5.5 files with a `VARARGPREP` anywhere but at the start of a
+  function with variable arguments. No compiler writes that, and the function would lose its
+  registers there, so what luad said of them could be wrong.
 - `validate --strict` no longer refuses Lua 5.3 and 5.5 functions that use more than 250
   registers. Those versions allow up to 255, though the 5.3 compiler stops at 254.
 - `cfg`, `xrefs`, `query` and `diff` no longer say that a good Lua 5.2, 5.3 or 5.5 file "failed

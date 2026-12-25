@@ -197,6 +197,17 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 .with_source(inst.source.clone()),
             );
         }
+        if let Some(fault) = proto.vararg_fault(pc, op.name()) {
+            diags.push(
+                Diagnostic::error(
+                    "L55-VARARG-001",
+                    DiagnosticCategory::Instruction,
+                    inst_id.clone(),
+                    format!("{fault} (PC {pc})"),
+                )
+                .with_source(inst.source.clone()),
+            );
+        }
         if op == Opcode55::Extraarg
             && previous.is_some_and(|word| word.opcode == Some(Opcode55::Loadkx))
             && raw.ax as usize >= num_constants
