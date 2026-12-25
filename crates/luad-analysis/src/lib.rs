@@ -13,7 +13,6 @@ mod later_writes;
 pub mod linking;
 mod merge_tree;
 pub mod origins;
-mod private_tables;
 pub mod prototype_identity;
 pub mod query;
 mod trusted_init;
