@@ -67,13 +67,16 @@ is promoted to a supported tier and no interface carries a compatibility promise
   opcodes form a pair. It linked `LOADKX` or a metamethod instruction to any neighbor.
 - `disasm -f json` no longer labels the upvalue number of Lua 5.4 `GETUPVAL`, `SETUPVAL`,
   `GETTABUP` and `SETTABUP` as a register.
-- The commands that follow values through code (`callees`, `callgraph`, `origins`,
+- On Lua 5.1, the commands that follow values through code (`callees`, `callgraph`, `origins`,
   `xrefs`, `callers`, `query` and `export`) are faster. `export` takes 0.03 s on LuCI's
   `util.lua`, where 0.6.0 took 0.2 s, and 0.1 s on a 166 KB file that took 3.4 s. The gain
   grows with the number of functions: on a file of 4,000 small ones, `export` went from 24 s
   to 0.3 s. `origins` on 250 loops in a row went from 17 s to 0.2 s, and on
   12,800 `elseif` branches from 25 s to 0.3 s. Long runs of calls no longer make it slow either:
   4,000 in a row took 69 s and now take 0.3 s.
+- On Lua 5.4, `xrefs` and `export` now follow values too, so they take about twice as long on
+  ordinary files: 0.06 s instead of 0.04 s for `export` on a 50 KB file. On a file built to be
+  hard to analyze they can stop at a limit (exit 5) where 0.6.0 finished.
 - The same commands need far less memory on small hostile files. On a 400 KB file of 100,000
   tiny blocks, `origins` went from 2.6 GB to about 150 MB. On a 96 KB file that stores and
   calls one global name 8,000 times, `export` went from 2 GB to about 60 MB.

@@ -221,7 +221,8 @@ Not every command supports every output format:
 | `convert` | yes | no | no |
 | `export` | no | no | **jsonl only** |
 
-`export` is the batch interface and only writes JSONL, one record per line.
+`export` is the batch interface and only writes JSONL, one record per line. So does
+`query --input-list`.
 
 The repository includes precompiled test files, so you can try it without a Lua
 compiler:
