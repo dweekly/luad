@@ -359,7 +359,7 @@
           ]
         },
         "limited_calls": {
-          "description": "Calls that luad may know less about because it reached an analysis limit.",
+          "description": "Calls whose function or an argument is, or may be, unknown because of an analysis limit.",
           "type": "integer",
           "format": "uint",
           "minimum": 0.0
@@ -415,7 +415,7 @@
           "minimum": 0.0
         },
         "limited_calls": {
-          "description": "Calls that luad may know less about because it reached an analysis limit.",
+          "description": "Calls whose function or an argument is, or may be, unknown because of an analysis limit.",
           "type": "integer",
           "format": "uint",
           "minimum": 0.0

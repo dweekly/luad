@@ -27,7 +27,7 @@ pub struct CallsFile {
     pub call_sites: usize,
     /// Calls whose function has no known name, by what is known instead.
     pub unnamed: BTreeMap<String, usize>,
-    /// Calls that luad may know less about because it reached an analysis limit.
+    /// Calls whose function or an argument is, or may be, unknown because of an analysis limit.
     pub limited_calls: usize,
 }
 
@@ -47,7 +47,7 @@ pub struct CallsSummary {
     pub call_sites: usize,
     /// Calls whose function has no known name. Any of them could be a requested one.
     pub unnamed_calls: usize,
-    /// Calls that luad may know less about because it reached an analysis limit.
+    /// Calls whose function or an argument is, or may be, unknown because of an analysis limit.
     pub limited_calls: usize,
 }
 

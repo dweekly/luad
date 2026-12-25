@@ -794,3 +794,38 @@ fn test_calls_says_how_many_calls_a_limit_may_have_affected() {
         }
     }
 }
+
+/// How many calls `calls` lists for `os.execute`, and how many a limit may have affected.
+fn execute_calls(source: &str) -> (u64, u64) {
+    let args = ["calls", "--format", "jsonl", "--to", "os.execute"];
+    let (_, records) = json_lines(source, &args);
+    let summary = &records.last().expect("a summary")["data"];
+    let count = |name: &str| summary[name].as_u64().expect("a count");
+    (count("calls_listed"), count("limited_calls"))
+}
+
+#[test]
+fn test_calls_counts_a_call_that_only_a_limit_leaves_out() {
+    let choices = |count: usize| {
+        let others: String = (2..count)
+            .map(|index| format!("if c{index} then f = f{index} end "))
+            .collect();
+        format!("local f = f1 {others} if c then f = os.execute end ")
+    };
+    let repeated = |count: usize| {
+        let double = "f = f + f ".repeat(8);
+        let calls = "if r then return f() end ".repeat(count);
+        format!("local r, f = r, x {double} {calls} local k = 'execute' os[k]()")
+    };
+    let nested = |count: usize| format!("local s = x {} ", "s = -s ".repeat(count));
+
+    assert_eq!(execute_calls(&(choices(8) + "f()")), (1, 0));
+    assert_eq!(execute_calls(&(choices(9) + "f()")), (0, 1));
+    assert_eq!(execute_calls(&(choices(8) + "pcall(f)")), (1, 0));
+    assert_eq!(execute_calls(&(choices(9) + "pcall(f)")), (0, 1));
+    assert_eq!(execute_calls(&repeated(100)), (1, 0));
+    let (listed, limited) = execute_calls(&repeated(2_000));
+    assert!(listed == 0 && limited > 0, "{listed}, {limited}");
+    assert_eq!(execute_calls(&(nested(5) + "s()")), (0, 0));
+    assert_eq!(execute_calls(&(nested(30) + "s()")), (0, 1));
+}
