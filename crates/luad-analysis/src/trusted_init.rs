@@ -158,7 +158,7 @@ pub(crate) fn admit_trusted_module(chunk: &Chunk) -> TrustedOutcome {
     let constant = |index: usize| p.constants.get(index).map(|c| &c.value);
     let instructions = crate::lift_proto_for_dialect(&chunk.dialect, p);
     let cfg = ControlFlowGraph::build(p, &instructions);
-    if cfg.blocks.is_empty() {
+    if cfg.blocks.is_empty() || crate::call_frame::can_lose_stack_top(&instructions, &cfg) {
         return refused(&mut std::iter::empty());
     }
     let frame = (p.maxstacksize as usize).clamp(1, 256);
@@ -256,10 +256,17 @@ pub(crate) fn admit_trusted_module(chunk: &Chunk) -> TrustedOutcome {
             _ => None,
         };
         // A callee's frame overlaps every register from the call slot up.
-        if matches!(raw.opcode, Some(Op::Call | Op::TailCall)) {
-            for slot in registers.iter_mut().skip(a) {
+        if let Some(start) = crate::call_frame::invalidation_start(instruction) {
+            for slot in registers.iter_mut().skip(usize::from(start)) {
                 *slot = Token::Other;
             }
+        }
+        // Only a call to a C function goes on after this, so what follows may never run. The
+        // compiler always puts a `RETURN` there.
+        if raw.opcode == Some(Op::TailCall)
+            && instructions.get(pc + 1).map(|next| next.mnemonic.as_str()) != Some("RETURN")
+        {
+            refusals.push(pc);
         }
         if let Some((start, end)) = crate::call_frame::changed_in_place(instruction) {
             for slot in registers
