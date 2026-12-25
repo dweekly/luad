@@ -37,8 +37,8 @@ const MAX_ALTERNATIVES: usize = 8;
 const LIST_BATCH: usize = 50;
 /// Instructions one file may have looked back over to describe tables passed to calls.
 const MAX_TABLE_LOOKBACK_STEPS: usize = 20_000_000;
-/// Expression nodes and evidence IDs one file may keep for the arguments of its calls. Long
-/// strings count too, because every argument is printed with all of its text.
+/// Expression nodes and evidence IDs one file may keep for the arguments of its calls.
+/// Strings count too, because every argument is printed with all of its text.
 const MAX_ARGUMENT_NODES: usize = 2_000_000;
 /// Most keys on the paths of the parameter fields listed for one chunk. A long key counts more.
 const MAX_PARAMETER_FIELD_KEYS: usize = 1_000_000;
@@ -608,7 +608,7 @@ impl ArgumentBudget {
     fn keep_argument(&self, expression: &OriginExpression) -> bool {
         let text = match self.with_callees {
             true => 0,
-            false => PRINTED_TEXT_COST * text_cost(expression),
+            false => printed_text_cost(expression),
         };
         self.charge(&self.nodes, retained_nodes(expression) + text)
     }
@@ -625,7 +625,7 @@ impl ArgumentBudget {
     fn keep_field(&self, fact: &ParameterFieldFact) -> bool {
         let keys = fact.base_path.iter().chain([&fact.key]);
         let cost = keys
-            .map(|key| 1 + PRINTED_TEXT_COST * literal_text_cost(key))
+            .map(|key| 1 + literal_text_len(key) / PRINTED_BYTES_PER_NODE)
             .sum();
         let left = self.field_keys.get().checked_sub(cost);
         self.field_keys.set(left.unwrap_or(0));
@@ -1125,23 +1125,28 @@ fn circles(held: &[(usize, Arc<HeldOrigin>, &HeldOrigin)], work: &ValueWork) -> 
         .iter()
         .map(|(_, next, _)| shapes.find(next, work))
         .collect();
+    // `prior` has no more evidence than `next`.
+    work.charge(held.iter().map(|(_, next, _)| next.evidence.len()).sum());
+    if work.exceeded() {
+        return Vec::new();
+    }
+    let sets = EvidenceSets::new(held.iter().flat_map(|(_, next, prior)| [&**next, *prior]));
+    let priors: Vec<_> = held.iter().map(|(_, _, prior)| sets.set(prior)).collect();
     for (to, (_, next, _)) in held.iter().enumerate() {
+        let next_set = sets.set(next);
         let sources: Vec<usize> = held
             .iter()
             .enumerate()
-            .filter(|(from, (_, _, prior))| {
-                let may_reach = *from != to
-                    && !work.exceeded()
-                    && shapes[to] == shapes[*from]
-                    && next.evidence.len() >= prior.evidence.len();
+            .filter(|(from, _)| {
+                let may_reach = *from != to && !work.exceeded() && shapes[to] == shapes[*from];
                 may_reach && {
-                    work.charge(next.evidence.len() / NODES_MATCHED_PER_WORK);
-                    includes(&next.evidence, &prior.evidence)
+                    work.charge(next_set.len().div_ceil(NODES_MATCHED_PER_WORK));
+                    includes(&next_set, &priors[*from])
                 }
             })
             .map(|(from, _)| from)
             .collect();
-        work.charge(held.len() + next.evidence.len());
+        work.charge(held.len());
         for &from in &sources {
             reaches[from].push(to);
         }
@@ -1177,14 +1182,32 @@ fn circles(held: &[(usize, Arc<HeldOrigin>, &HeldOrigin)], work: &ValueWork) -> 
     groups
 }
 
-/// Whether sorted `all` has every ID of sorted `part`.
-fn includes(all: &[StableId], part: &[StableId]) -> bool {
-    let mut rest = all.iter();
-    part.iter().all(|wanted| {
-        rest.by_ref()
-            .find(|id| *id >= wanted)
-            .is_some_and(|id| id == wanted)
-    })
+/// Sets of evidence IDs, one bit for each ID in any of them, so that two sets of many IDs are
+/// quick to compare.
+struct EvidenceSets<'a>(Vec<&'a StableId>);
+
+impl<'a> EvidenceSets<'a> {
+    fn new(values: impl Iterator<Item = &'a HeldOrigin>) -> Self {
+        let mut ids: Vec<_> = values.flat_map(|value| &value.evidence).collect();
+        ids.sort();
+        ids.dedup();
+        Self(ids)
+    }
+
+    fn set(&self, value: &HeldOrigin) -> Vec<u64> {
+        let mut bits = vec![0; self.0.len().div_ceil(64)];
+        for id in &value.evidence {
+            if let Ok(index) = self.0.binary_search(&id) {
+                bits[index / 64] |= 1 << (index % 64);
+            }
+        }
+        bits
+    }
+}
+
+/// Whether `all` has every ID of `part`.
+fn includes(all: &[u64], part: &[u64]) -> bool {
+    all.iter().zip(part).all(|(all, part)| part & !all == 0)
 }
 
 /// Join the states reaching a block, selecting each predecessor's out-state by edge kind.
@@ -3468,7 +3491,8 @@ fn expression(
 /// Evidence sorted and without repeats, as every expression keeps it.
 fn normalized(evidence: impl IntoIterator<Item = StableId>) -> Vec<StableId> {
     let mut evidence: Vec<_> = evidence.into_iter().collect();
-    evidence.sort_unstable();
+    // The IDs are mostly a few sorted lists in a row, which a stable sort merges.
+    evidence.sort();
     evidence.dedup();
     evidence
 }
@@ -3648,38 +3672,47 @@ fn expression_size(expression: &OriginExpression) -> (usize, usize) {
 /// Bytes of a string that take about as long to compare as one node.
 const BYTES_PER_NODE: usize = 32;
 
-/// How much more printing a string costs than comparing it. JSON lists every byte as a number.
-pub(crate) const PRINTED_TEXT_COST: usize = 4;
+/// Bytes of a string that make about as much output as one node. JSON lists every byte as a
+/// number.
+const PRINTED_BYTES_PER_NODE: usize = 8;
 
-fn literal_text_cost(literal: &OriginLiteral) -> usize {
+fn literal_text_len(literal: &OriginLiteral) -> usize {
     match literal {
-        OriginLiteral::String { value } => value.raw_bytes.len() / BYTES_PER_NODE,
+        OriginLiteral::String { value } => value.raw_bytes.len(),
         _ => 0,
     }
 }
 
-/// What comparing or printing the strings in an expression costs, in nodes. Only strings of a
-/// file with long ones add anything.
+/// What comparing the strings in an expression costs, in nodes. Only long ones add anything.
 pub(crate) fn text_cost(expression: &OriginExpression) -> usize {
-    let of_key = literal_text_cost;
+    sum_of_texts(expression, &|len| len / BYTES_PER_NODE)
+}
+
+/// What printing the strings in an expression costs, in nodes.
+fn printed_text_cost(expression: &OriginExpression) -> usize {
+    sum_of_texts(expression, &|len| len / PRINTED_BYTES_PER_NODE)
+}
+
+/// The sum of `cost` for the length of every string and name in an expression.
+fn sum_of_texts(expression: &OriginExpression, cost: &impl Fn(usize) -> usize) -> usize {
+    let of_key = |key| cost(literal_text_len(key));
+    let of = |expression| sum_of_texts(expression, cost);
     match &expression.kind {
         OriginExpressionKind::Literal { value, .. } => of_key(value),
-        OriginExpressionKind::Global { name } => name.raw_bytes.len() / BYTES_PER_NODE,
+        OriginExpressionKind::Global { name } => cost(name.raw_bytes.len()),
         OriginExpressionKind::Upvalue {
             name: Some(name), ..
-        } => name.len() / BYTES_PER_NODE,
-        OriginExpressionKind::Field { base, key, .. } => of_key(key) + text_cost(base),
-        OriginExpressionKind::Unary { operand, .. } => text_cost(operand),
-        OriginExpressionKind::Binary { left, right, .. } => text_cost(left) + text_cost(right),
+        } => cost(name.len()),
+        OriginExpressionKind::Field { base, key, .. } => of_key(key) + of(base),
+        OriginExpressionKind::Unary { operand, .. } => of(operand),
+        OriginExpressionKind::Binary { left, right, .. } => of(left) + of(right),
         OriginExpressionKind::Concat { parts }
         | OriginExpressionKind::Table { entries: parts }
         | OriginExpressionKind::LoopVariable { over: parts, .. }
-        | OriginExpressionKind::Alternatives { options: parts } => {
-            parts.iter().map(text_cost).sum()
-        }
+        | OriginExpressionKind::Alternatives { options: parts } => parts.iter().map(of).sum(),
         OriginExpressionKind::TableLiteral { fields, .. } => fields
             .iter()
-            .map(|field| of_key(&field.key) + text_cost(&field.value))
+            .map(|field| of_key(&field.key) + of(&field.value))
             .sum(),
         _ => 0,
     }

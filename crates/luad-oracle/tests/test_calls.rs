@@ -1471,4 +1471,17 @@ fn calls_left_out_do_not_use_up_the_text_limit() {
     };
     assert!(last_is_known(true));
     assert!(!last_is_known(false));
+
+    // Text output doesn't show the arguments that were left out, so it doesn't count them.
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("long.luac");
+    std::fs::write(&path, compile_source_lua51(&source, true).unwrap()).unwrap();
+    let warns = |format| {
+        let mut command = Command::new(luad_binary_path());
+        let output = command.args(["calls", "--format", format]).arg(&path);
+        let stdout = String::from_utf8(output.output().unwrap().stdout).unwrap();
+        stdout.contains("analysis limit") || stdout.contains("\"limited_calls\":2")
+    };
+    assert!(warns("jsonl"));
+    assert!(!warns("text"));
 }

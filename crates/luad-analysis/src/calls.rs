@@ -854,6 +854,8 @@ pub struct CallFilter<'a> {
     pub unnamed: bool,
     /// Leave out the calls whose arguments are all constants.
     pub computed: bool,
+    /// Leave every `argument_window` empty, because the caller doesn't use it.
+    pub without_arguments: bool,
 }
 
 /// List the calls of a validated Lua 5.1 chunk to any of `requested`, or every call when it
@@ -863,7 +865,7 @@ pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallLis
     let filter = CallFilter {
         requested,
         unnamed,
-        computed: false,
+        ..CallFilter::default()
     };
     let mut calls = Vec::new();
     let listing = visit_calls::<Infallible>(chunk, filter, |call| {
@@ -959,7 +961,12 @@ pub fn visit_calls<E>(
             full: false,
         };
         describer.call(call, 0);
-        let (argument_window, left_out) = bounded_window(window, &mut text_left);
+        let (argument_window, left_out) = if filter.without_arguments {
+            let arguments = Vec::new();
+            (CallArgumentWindow::Fixed { arguments }, false)
+        } else {
+            bounded_window(window, &mut text_left)
+        };
         listing.limited += usize::from(left_out && !is_limited);
         visit(ListedCall {
             call_id: fact.call_id.clone(),

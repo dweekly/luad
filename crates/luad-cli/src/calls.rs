@@ -183,6 +183,7 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
                     requested: &args.to,
                     unnamed: args.unnamed,
                     computed: args.computed,
+                    without_arguments: !jsonl,
                 };
                 let listing = visit_calls(&chunk, filter, |call| {
                     file.calls_listed += 1;
