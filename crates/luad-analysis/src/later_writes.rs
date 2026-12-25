@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use luad_core::{EffectTarget, SemanticInstruction};
 
-use crate::call_frame::invalidation_start;
+use crate::call_frame::{changed_in_place, invalidation_start};
 use crate::ControlFlowGraph;
 
 /// A set of `u8` register or upvalue indices.
@@ -86,6 +86,9 @@ impl WriteSet {
         }
         if let Some(start) = invalidation_start(instruction) {
             set.add_registers(start, u8::MAX);
+        }
+        if let Some((start, end)) = changed_in_place(instruction) {
+            set.add_registers(start, end);
         }
         set
     }

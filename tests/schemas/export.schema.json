@@ -1774,6 +1774,25 @@
         }
       ]
     },
+    "LoopKind": {
+      "description": "The two forms of Lua's `for`.",
+      "oneOf": [
+        {
+          "description": "`for i = start, limit, step do`",
+          "type": "string",
+          "enum": [
+            "numeric"
+          ]
+        },
+        {
+          "description": "`for k, v in iterator, state do`",
+          "type": "string",
+          "enum": [
+            "generic"
+          ]
+        }
+      ]
+    },
     "LuaString": {
       "description": "A lossless Lua string retaining exact byte contents along with escaped display representation.",
       "type": "object",
@@ -2083,6 +2102,49 @@
               ]
             },
             "result_index": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "description": "A variable of a `for` loop, described by what the loop goes over.",
+          "type": "object",
+          "required": [
+            "kind",
+            "loop_id",
+            "loop_kind",
+            "over",
+            "variable_index"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "loop-variable"
+              ]
+            },
+            "loop_id": {
+              "description": "The instruction that starts a numeric loop, or that calls a generic loop's iterator.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/StableId"
+                }
+              ]
+            },
+            "loop_kind": {
+              "$ref": "#/definitions/LoopKind"
+            },
+            "over": {
+              "description": "Start, limit and step of a numeric loop. For a generic loop, the iterator and its state, or the iterator alone when one call such as `pairs(t)` returned both.",
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/OriginExpression"
+              }
+            },
+            "variable_index": {
+              "description": "Position among the variables a generic loop declares. 0 for a numeric loop.",
               "type": "integer",
               "format": "uint",
               "minimum": 0.0

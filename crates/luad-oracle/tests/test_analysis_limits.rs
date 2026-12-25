@@ -790,6 +790,21 @@ fn test_looking_for_copies_of_a_table_counts_towards_the_limit() {
 }
 
 #[test]
+fn test_loop_variables_can_be_found_by_kind() {
+    let query = [
+        "query",
+        "-f",
+        "jsonl",
+        "--where",
+        "origin.kind == \"loop-variable\"",
+    ];
+    let source = "for i = 1, 3 do sink(i, x) end for _, v in ipairs(t) do sink(v) end";
+    let (code, records) = json_lines(source, &query);
+    assert_eq!(code, Some(0));
+    assert_eq!(records.last().expect("summary")["total_records"], 2);
+}
+
+#[test]
 fn test_describing_the_called_values_for_calls_takes_nothing_from_origins() {
     let double = "f = f + f ".repeat(8);
     let calls = "if r then return f() end ".repeat(3_000);
