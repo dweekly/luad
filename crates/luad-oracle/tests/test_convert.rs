@@ -457,7 +457,7 @@ fn a_folder_is_converted_file_by_file() {
     assert!(text.contains("Converted 2 files from lua5.1-lnum32-tplink"));
     assert!(text.contains("Converted 1 file from lua5.1-lnum32 "));
     assert!(text.contains("Skipped 3 files without compiled Lua, 2 named .lua"));
-    assert!(text.contains("LuaJIT bytecode, which luad doesn't read, was in 1 of those"));
+    assert!(text.contains("1 of them is LuaJIT bytecode, which luad doesn't read"));
     for (name, copy) in &stock {
         assert_eq!(std::fs::read(to.join(name)).unwrap(), *copy, "{name}");
     }

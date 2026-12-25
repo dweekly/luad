@@ -390,22 +390,31 @@ fn looks_like_text(bytes: &[u8]) -> bool {
     !start.starts_with(b"\x1b") && (start.starts_with(b"--") || is_text && !start.contains(&0))
 }
 
+/// Whether this is LuaJIT bytecode, which can also follow a `#!` line.
+fn is_luajit(bytes: &[u8]) -> bool {
+    let line = bytes.iter().position(|&byte| byte == b'\n');
+    let after_line = line.filter(|_| bytes.starts_with(b"#"));
+    after_line
+        .map_or(bytes, |end| &bytes[end + 1..])
+        .starts_with(b"\x1bLJ")
+}
+
 /// Why luad doesn't read a file that is neither text nor any kind of official bytecode, to
 /// follow the file's name.
 fn unread_reason(bytes: &[u8]) -> Option<&'static str> {
     if bytes.is_empty() {
         Some("is empty")
-    } else if bytes.starts_with(b"\x1bLJ") {
+    } else if is_luajit(bytes) {
         Some("is LuaJIT bytecode, which luad doesn't read")
     } else {
         None
     }
 }
 
-/// Why a file could not be read, with what to do instead when it is a folder.
+/// Why a file in a batch could not be read, with what to do instead when it is a folder.
 fn unreadable_reason(path: &str) -> &'static str {
     if std::path::Path::new(path).is_dir() {
-        "is a folder; pass its files, or a list of them with --input-list"
+        "is a folder; list the files in it for --input-list instead"
     } else {
         "failed to read input file"
     }
@@ -415,7 +424,7 @@ fn unreadable_reason(path: &str) -> &'static str {
 fn unknown_format_hint(bytes: &[u8]) -> &'static str {
     if bytes.is_empty() {
         ": the file is empty"
-    } else if bytes.starts_with(b"\x1bLJ") {
+    } else if is_luajit(bytes) {
         ": this is LuaJIT bytecode, which luad doesn't read"
     } else if looks_like_text(bytes) {
         ": this looks like plain text, such as Lua source, not compiled Lua"
@@ -2171,7 +2180,7 @@ fn handle_batch_query(
                     interpretation: None,
                 };
                 render::print_json_line(&start_rec, writer)?;
-                let is_source = looks_like_text(&bytes);
+                let is_source = looks_like_text(&bytes) && unread_reason(&bytes).is_none();
                 let (diag, msg) = if is_source {
                     let msg = format!("'{path_str}' looks like plain text, such as Lua source, not compiled Lua; compile Lua source with luac first");
                     let diag = Diagnostic::error(
@@ -2181,7 +2190,9 @@ fn handle_batch_query(
                         msg.clone(),
                     );
                     (diag, msg)
-                } else if parse_code == ExitCode::UnsupportedFormat {
+                } else if parse_code == ExitCode::UnsupportedFormat
+                    || unread_reason(&bytes).is_some()
+                {
                     let msg = match unread_reason(&bytes) {
                         Some(reason) => format!("'{path_str}' {reason}"),
                         None => format!("Unknown or unsupported bytecode format: '{path_str}'"),
@@ -3116,7 +3127,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     interpretation: None,
                 };
                 render::print_json_line(&start_rec, writer)?;
-                let is_source = looks_like_text(&bytes);
+                let is_source = looks_like_text(&bytes) && unread_reason(&bytes).is_none();
                 let (diag, msg) = if is_source {
                     let msg = format!("'{path_str}' looks like plain text, such as Lua source, not compiled Lua; compile Lua source with luac first");
                     let diag = Diagnostic::error(
@@ -3126,7 +3137,9 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                         msg.clone(),
                     );
                     (diag, msg)
-                } else if parse_code == ExitCode::UnsupportedFormat {
+                } else if parse_code == ExitCode::UnsupportedFormat
+                    || unread_reason(&bytes).is_some()
+                {
                     let msg = match unread_reason(&bytes) {
                         Some(reason) => format!("'{path_str}' {reason}"),
                         None => format!("Unknown or unsupported bytecode format: '{path_str}'"),

@@ -45,10 +45,14 @@ pub(crate) fn convert_folder(args: &ConvertArgs, writer: &mut impl Write) -> io:
     }
     if inputs.is_empty() {
         report(format_args!(
-            "{} holds no compiled Lua. It has {}, {} named .lua",
+            "{} holds no compiled Lua. It has {}, {} named .lua{}",
             args.file,
             file_count(others.count),
-            others.named_lua
+            others.named_lua,
+            match others.luajit {
+                0 => String::new(),
+                files => format!(". {}", luajit_count(files)),
+            }
         ));
         return Ok(ExitCode::InvalidInput);
     }
@@ -107,6 +111,11 @@ fn file_count(files: usize) -> String {
     }
 }
 
+fn luajit_count(files: usize) -> String {
+    let verb = if files == 1 { "is" } else { "are" };
+    format!("{files} of them {verb} LuaJIT bytecode, which luad doesn't read")
+}
+
 struct Summary {
     /// Files converted, by the profile they were read as.
     converted: BTreeMap<String, usize>,
@@ -155,11 +164,7 @@ impl Summary {
             )?;
         }
         if self.others.luajit > 0 {
-            writeln!(
-                writer,
-                "LuaJIT bytecode, which luad doesn't read, was in {} of those.",
-                self.others.luajit
-            )?;
+            writeln!(writer, "{}.", luajit_count(self.others.luajit))?;
         }
         writer.flush()
     }
