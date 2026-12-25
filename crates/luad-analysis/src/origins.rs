@@ -1245,19 +1245,19 @@ fn meet_value(left: &FlowValue, right: &FlowValue, work: &ValueWork) -> FlowValu
             if Arc::ptr_eq(&left.expression, &right.expression) && is_same_loop() {
                 return FlowValue::Origin(Arc::clone(known));
             }
-            // Where ways out of a loop meet, its variables may hold anything. Nothing that a
-            // compiler writes reads them there, so only say that.
+            // A loop variable and an overwritten value usually meet after the loop, where a compiler
+            // never reads the register, so only say that it was overwritten. The evidence of both
+            // sides stays: `FORLOOP` takes a value that is just as `FORPREP` left it for unchanged.
             let is_loop_variable = |value: &OriginExpression| {
                 matches!(value.kind, OriginExpressionKind::LoopVariable { .. })
             };
             if (is_loop_variable(left) && is_overwritten(right))
                 || (is_overwritten(left) && is_loop_variable(right))
             {
-                let known = if is_overwritten(left) { left } else { right };
-                if known.counts.is_none() {
-                    return FlowValue::Origin(Arc::clone(known));
-                }
-                return FlowValue::origin(OriginExpression::clone(known));
+                return FlowValue::origin(unknown(
+                    OriginUnknownReason::Overwritten,
+                    left.evidence.iter().chain(&right.evidence).cloned(),
+                ));
             }
             work.charge_compared(left.cost + right.cost);
             if left.expression == right.expression && is_same_loop() {

@@ -500,7 +500,7 @@ fn a_numeric_loop_that_never_runs_leaves_its_variable_alone() {
 fn loops_that_a_compiler_would_not_write_are_not_misdescribed() {
     let strings = ["sink", "x", "y", "1"];
     type Code = fn(&dyn Fn(&str) -> u32) -> Vec<u32>;
-    let cases: [(Code, &str); 7] = [
+    let cases: [(Code, &str); 9] = [
         // `FORPREP` leaves the start minus the step in the counter.
         (
             |k| {
@@ -600,6 +600,42 @@ fn loops_that_a_compiler_would_not_write_are_not_misdescribed() {
                     Raw::encode_iabc(Op::Return, 0, 1, 0),
                     Raw::encode_iabx(Op::GetGlobal, 2, k("sink")),
                     Raw::encode_iabc(Op::Call, 2, 2, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            "sink(<overwritten>)",
+        ),
+        // The loop puts its variable where its limit is.
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("x")),
+                    Raw::encode_iabx(Op::GetGlobal, 1, k("x")),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("y")),
+                    Raw::encode_iasbx(Op::ForPrep, 0, 4),
+                    Raw::encode_iabx(Op::GetGlobal, 4, k("sink")),
+                    Raw::encode_iabc(Op::Move, 5, 3, 0),
+                    Raw::encode_iabc(Op::Call, 4, 2, 1),
+                    Raw::encode_iabc(Op::Move, 1, 3, 0),
+                    Raw::encode_iasbx(Op::ForLoop, 0, -5),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            "sink(<overwritten>)",
+        ),
+        // And where its step is.
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("x")),
+                    Raw::encode_iabx(Op::GetGlobal, 1, k("x")),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("y")),
+                    Raw::encode_iasbx(Op::ForPrep, 0, 4),
+                    Raw::encode_iabx(Op::GetGlobal, 4, k("sink")),
+                    Raw::encode_iabc(Op::Move, 5, 3, 0),
+                    Raw::encode_iabc(Op::Call, 4, 2, 1),
+                    Raw::encode_iabc(Op::Move, 2, 3, 0),
+                    Raw::encode_iasbx(Op::ForLoop, 0, -5),
                     Raw::encode_iabc(Op::Return, 0, 1, 0),
                 ]
             },
