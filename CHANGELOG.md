@@ -5,8 +5,10 @@ is promoted to a supported tier and no interface carries a compatibility promise
 
 ## Unreleased
 
-- `calls` lists every call to a function you name, such as `os.execute`, across files and
-  whole folders of Lua 5.1 bytecode. Each line shows the arguments in Lua terms, following
+## 0.7.0 — 2026-12-25
+
+- `luad calls FOLDER --to os.execute` lists the calls to a function you name in every compiled
+  Lua 5.1 file of a folder. Each line shows the arguments in Lua terms, following
   local variables, string building and the results of other calls. It says how many calls
   have a function it couldn't name, how many an analysis limit may have affected, and how many
   LuaJIT files it skipped. `luad schema calls` prints the schema of its JSONL.
@@ -33,7 +35,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
   luad could not follow is reported as `analysis-limit`. When a limit may have left something
   out of a list, the command says so and exits 5: `ANA-LIMIT-003` for parameter fields,
   `ANA-LIMIT-004` for the targets of calls, and `ANA-LIMIT-005` for `query` on
-  `origin.kind`. No limit was reached by the ordinary files we tried.
+  `origin.kind`. On 811 router files, `calls`
+  counts 18 calls in 4 files as affected by a limit.
   One of the limits is for a whole file: `origins` takes 1 s on an 81 KB file of 40 functions
   with 48 nested loops each, where 0.6.0 took over 40 s.
   Strings count toward the limits. A 620 KB file that passes one 500 KB string to 10,000

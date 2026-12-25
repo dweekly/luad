@@ -29,7 +29,7 @@ For your own scripts, `luad` gives each file's instructions, constants and calls
 where each one sits in the original bytes. It's a Rust command-line tool and library, written
 without `unsafe` code. It doesn't decompile, so you still need a decompiler for source code.
 
-## Status: 0.6.0, experimental
+## Status: 0.7.0, experimental
 
 This is an early release of a tool built for fun. It works and gives real answers on
 real firmware, but no Lua version is officially supported yet, and you shouldn't base
@@ -126,7 +126,7 @@ luad disasm chunk.luac --raw --effects      # faithful listing with byte provena
 luad validate chunk.luac --strict           # structural and VM-invariant checks
 luad explain chunk.luac 'proto:0:pc:3'      # explain one instruction
 luad export firmware/*.lua --format jsonl   # deterministic batch export
-luad calls rootfs/ --to os.execute          # calls to a function, with arguments (not in 0.6.0)
+luad calls rootfs/ --to os.execute          # calls to a function, with arguments
 luad convert chunk.luac -o copy.luac        # a copy that decompilers can read
 luad convert rootfs/ -o copies/             # the same for a whole folder
 luad diagnostics L51-REG-SPAN-001           # look up a diagnostic code
@@ -154,8 +154,7 @@ on Lua 5.1 only.
 ### List such calls in a whole firmware
 
 `luad calls` lists the calls to functions you name, in a file or a whole folder, each with its
-arguments on one line. It isn't in 0.6.0: until the next release,
-[build luad from source](#install).
+arguments on one line.
 
 ```console
 $ luad calls rootfs/ --to os.execute --to io.popen --to exec
@@ -346,7 +345,7 @@ includes instruction facts, so it reports these files as failed; asking for a
 fact type that a version doesn't have does the same. When sorting files from mixed Lua
 versions, use the `--facts` list above. The analysis commands refuse these versions outright.
 
-Regression tests cover the fixes made through 0.6.0 to layout handling, operands, which
+Regression tests cover the fixes made through 0.7.0 to layout handling, operands, which
 files get analyzed, caller attribution and malformed input. They don't prove every instruction is
 interpreted correctly or that every vendor layout works. The
 [changelog](CHANGELOG.md#060--2026-12-24) has release details.
@@ -378,7 +377,7 @@ luad schema chunk
 If you're writing code against luad, read
 [docs/MACHINE-INTERFACE.md](docs/MACHINE-INTERFACE.md) for exit codes, which IDs stay
 stable and across what, what happens when output is cut short, and what goes to stdout versus stderr.
-Schemas have version numbers, but as of 0.6.0 none of them is promised to stay
+Schemas have version numbers, but as of 0.7.0 none of them is promised to stay
 compatible.
 
 [docs/examples/RECIPES.md](docs/examples/RECIPES.md) has recipes for combining
