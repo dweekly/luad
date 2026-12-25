@@ -324,8 +324,8 @@ pub struct CallOriginFact {
     pub call_kind: String,
     pub callee_register: u8,
     pub argument_window: CallArgumentWindow,
-    /// Origin of the called value. Not part of the serialized fact, which leaves naming the
-    /// callee to `callees`.
+    /// Origin of the called value, which only `calls` asks for. Not part of the serialized
+    /// fact, which leaves naming the callee to `callees`.
     #[serde(skip)]
     #[schemars(skip)]
     pub callee_origin: Option<OriginExpression>,
@@ -576,14 +576,17 @@ struct ArgumentBudget {
     field_keys: Cell<usize>,
     /// Arguments that can still be listed without their origin once `nodes` runs out.
     placeholders: Cell<usize>,
+    /// Whether to describe the called values too, which takes from the same limits.
+    with_callees: bool,
     /// Whether a limit on the work for a function or the file was reached.
     stopped: Cell<bool>,
     work: FileWork,
 }
 
 impl ArgumentBudget {
-    fn new() -> Self {
+    fn new(with_callees: bool) -> Self {
         Self {
+            with_callees,
             lookback_steps: Cell::new(MAX_TABLE_LOOKBACK_STEPS),
             nodes: Cell::new(MAX_ARGUMENT_NODES),
             nested_nodes: Cell::new(MAX_NESTED_TABLE_NODES),
@@ -661,13 +664,22 @@ struct DataflowResult {
 /// Analyze every prototype in structural order with conservative closure captures.
 #[must_use]
 pub fn analyze_chunk_origins(chunk: &luad_core::model::Chunk) -> ChunkOriginAnalysis {
+    analyze_origins(chunk, false)
+}
+
+/// `analyze_chunk_origins`, with `callee_origin` for the calls.
+pub(crate) fn analyze_origins_with_callees(chunk: &luad_core::model::Chunk) -> ChunkOriginAnalysis {
+    analyze_origins(chunk, true)
+}
+
+fn analyze_origins(chunk: &luad_core::model::Chunk, with_callees: bool) -> ChunkOriginAnalysis {
     let summary = crate::capture_mutation::CaptureMutationSummary::build(
         chunk,
         crate::callees::DEFAULT_CAPTURE_MUTATION_BUDGET,
     );
     let mut prototypes = Vec::new();
     let root_captures = root_capture_environment(&chunk.main_proto, &summary);
-    let budget = ArgumentBudget::new();
+    let budget = ArgumentBudget::new(with_callees);
     budget.stopped.set(summary.exhausted);
     analyze_proto_tree(
         &chunk.dialect,
@@ -1320,19 +1332,19 @@ fn meet_value(left: &FlowValue, right: &FlowValue, work: &ValueWork) -> FlowValu
             if Arc::ptr_eq(&left.expression, &right.expression) && is_same_loop() {
                 return FlowValue::Origin(Arc::clone(known));
             }
-            // Where ways out of a loop meet, its variables may hold anything. Nothing that a
-            // compiler writes reads them there, so only say that.
+            // A loop variable and an overwritten value usually meet after the loop, where a compiler
+            // never reads the register, so only say that it was overwritten. The evidence of both
+            // sides stays: `FORLOOP` takes a value that is just as `FORPREP` left it for unchanged.
             let is_loop_variable = |value: &OriginExpression| {
                 matches!(value.kind, OriginExpressionKind::LoopVariable { .. })
             };
             if (is_loop_variable(left) && is_overwritten(right))
                 || (is_overwritten(left) && is_loop_variable(right))
             {
-                let known = if is_overwritten(left) { left } else { right };
-                if known.counts.is_none() {
-                    return FlowValue::Origin(Arc::clone(known));
-                }
-                return FlowValue::origin(OriginExpression::clone(known));
+                return FlowValue::origin(unknown(
+                    OriginUnknownReason::Overwritten,
+                    left.evidence.iter().chain(&right.evidence).cloned(),
+                ));
             }
             work.charge_compared(left.comparison_cost() + right.comparison_cost());
             if left.expression == right.expression && is_same_loop() {
@@ -3216,8 +3228,7 @@ fn call_fact(
         call_kind: instruction.mnemonic.clone(),
         callee_register: base,
         argument_window,
-        callee_origin: stopped
-            .is_none()
+        callee_origin: (budget.with_callees && stopped.is_none() && !budget.is_used_up())
             .then(|| origin_from_flow(get_register(state, base)))
             .filter(|origin| budget.keep(origin)),
     }

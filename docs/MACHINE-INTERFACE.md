@@ -784,7 +784,10 @@ changes what is written later. Something else refers to it when it was passed to
 captured by a closure, or stored in a global, an upvalue or another table. A write with a key
 that is not a constant, or through a value loaded from elsewhere that may be the table, can
 change any field, so only fields written after it are reported, and the contents are
-`incomplete`. So does storing the table in a global or an upvalue. A field that holds a table
+`incomplete`. Nothing of the table is reported after an instruction that could hand it to a
+metamethod of another value: `other.k = t`, `other[t]`, `other + t`, or a write to a global.
+What else a metamethod might do is not covered. Storing the table in an upvalue forgets the
+fields written before. A field that holds a table
 which may have changed since is `unknown`. A call that cannot reach the table leaves its other fields as they
 were, but luad does not check whether it could reach a table inside one, so it forgets what those
 hold. A list that no other register, table, closure or variable refers to keeps its entries

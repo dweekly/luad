@@ -15,9 +15,9 @@ use crate::call_frame::{changed_in_place, runs_functions_from};
 use crate::closure_writes::ClosureWrites;
 use crate::value_view::{self, is_closure_binding};
 use crate::{
-    analyze_chunk_callees, analyze_chunk_origins, CallArgumentWindow, CallOriginFact,
-    CalleeResolution, ControlFlowGraph, LoopKind, OriginExpression, OriginExpressionKind,
-    OriginLiteral, OriginUnknownReason, SymbolicPathBasis,
+    analyze_chunk_callees, CallArgumentWindow, CallOriginFact, CalleeResolution, ControlFlowGraph,
+    LoopKind, OriginExpression, OriginExpressionKind, OriginLiteral, OriginUnknownReason,
+    SymbolicPathBasis,
 };
 
 /// Longest description in bytes. A cut description ends in `…`.
@@ -1048,7 +1048,7 @@ fn match_call(call: &Call<'_>, calls: &Calls<'_>, requested: &[String]) -> Optio
 #[must_use]
 pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallListing {
     let callees = analyze_chunk_callees(chunk);
-    let origins = analyze_chunk_origins(chunk);
+    let origins = crate::origins::analyze_origins_with_callees(chunk);
     let origins: HashMap<&StableId, &CallOriginFact> = origins
         .prototypes
         .iter()
