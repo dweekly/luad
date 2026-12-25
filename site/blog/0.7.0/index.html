@@ -31,18 +31,18 @@
       <p>Not always. A decompiler can lose a call or a value without saying so. You can check for that by compiling its source again and comparing the calls in the new file with the calls in the original.</p>
       <h2>What you need</h2>
       <ul>
-        <li><a href="https://github.com/dweekly/luad/releases/tag/v0.7.0">luad 0.7.0</a>. Earlier versions don’t have <code>diff --calls</code>.</li>
-        <li>A decompiler. We used unluac-cli, from <a href="https://github.com/x3zvawq/unluac-rs/releases/tag/v2.0.0">unluac-rs 2.0.0</a>. Rename the download to <code>unluac-cli</code> and run <code>chmod +x unluac-cli</code>.</li>
-        <li>The Lua 5.1 compiler, <code>luac5.1</code>. On Debian and Ubuntu it’s in the <code>lua5.1</code> package. Elsewhere it may be called <code>luac</code>, and <code>luac -v</code> should say 5.1.</li>
+        <li><a href="https://github.com/dweekly/luad/releases/tag/v0.7.0">luad 0.7.0</a> or later, in a folder on your <code>PATH</code>.</li>
+        <li>A decompiler. We used unluac-cli, from <a href="https://github.com/x3zvawq/unluac-rs/releases/tag/v2.0.0">unluac-rs 2.0.0</a>. Rename the download to <code>unluac-cli</code> run <code>chmod +x unluac-cli</code>, and put it in a folder on your <code>PATH</code>.</li>
+        <li>The Lua 5.1 compiler, <code>luac5.1</code>. On Debian and Ubuntu it’s in the <code>lua5.1</code> package. Elsewhere it may be called <code>luac</code>, and <code>luac -v</code> should say 5.1. On a Mac, you can download <a href="https://www.lua.org/ftp/lua-5.1.5.tar.gz">the Lua 5.1.5 source</a>, unpack it and run <code>make macosx</code> in its folder. The compiler is then <code>src/luac</code>.</li>
       </ul>
-      <p>The example is <code>luci/dispatcher.lua</code> from a public TP-Link Archer AX55 V1 image, build 210528. It picks the page to show in the router’s web interface. It shipped as compiled Lua, although its name ends in <code>.lua</code>. To follow along, download and unpack the image with <a href="../0.5.0/">the first steps of this post</a>, which leave you inside the <code>rootfs</code> folder. You only need its download and unpacking steps, and you can keep using luad 0.7.0.</p>
+      <p>The example is <code>luci/dispatcher.lua</code> from a public TP-Link Archer AX55 V1 image, build 210528. It picks the page to show in the router’s web interface. It shipped as compiled Lua, although its name ends in <code>.lua</code>. To follow along, download and unpack the image with <a href="../0.5.0/">the first steps of this post</a>, which leave you inside the <code>rootfs</code> folder. You only need its download and unpacking steps, not <code>jq</code>, and you can keep using luad 0.7.0.</p>
       <h2>Decompile, compile again, compare</h2>
       <pre><code>cd ..
 luad convert rootfs/usr/lib/lua/luci/dispatcher.lua -o dispatcher-standard.luac
 unluac-cli dispatcher-standard.luac -o dispatcher-source.lua
 luac5.1 -s -o dispatcher-rebuilt.luac dispatcher-source.lua
 luad diff --calls rootfs/usr/lib/lua/luci/dispatcher.lua dispatcher-rebuilt.luac</code></pre>
-      <p>The first command is there because TP-Link changes the file format, and the decompiler only reads the ordinary one. If your decompiler opens your file as it is, skip it. All four programs finish without an error. The last one prints a note about the format, and then:</p>
+      <p><code>luad convert</code> is there because TP-Link changes the file format, and the decompiler only reads the ordinary one. If your decompiler opens your file as it is, skip that line. Every command finishes without an error. Both <code>luad</code> commands print a note about the format, and the last one then prints:</p>
       <pre ai-disclosure="human-only"><code>Only in rootfs/usr/lib/lua/luci/dispatcher.lua:
 - proto:0/9:pc:460 luci.util.copcall(require("luci.template").render, "indexer", {})
 Only in dispatcher-rebuilt.luac:
@@ -63,6 +63,7 @@ Only calls and what is known of their arguments were compared. Other code can st
       <h2>Make sure it’s the decompiler</h2>
       <p>luad could be wrong too, so look at the original instructions. In <code>proto:0/9:pc:460</code>, <code>proto:0/9</code> is the function and <code>pc:460</code> is the instruction, counting from zero:</p>
       <pre><code>luad disasm rootfs/usr/lib/lua/luci/dispatcher.lua --proto proto:0/9</code></pre>
+      <p>The function is long, so scroll down to instruction 452:</p>
       <pre ai-disclosure="human-only"><code> 452  GETGLOBAL    R(13) K(2) ; "require"
  453  LOADK        R(14) K(35) ; "luci.template"
  454  CALL         R(13) 2 2
@@ -72,7 +73,7 @@ Only calls and what is known of their arguments were compared. Other code can st
  458  LOADK        R(16) K(116) ; "indexer"
  459  NEWTABLE     R(17) 0 0
  460  CALL         R(14) 4 2</code></pre>
-      <p>Instruction 454 calls <code>require</code> and keeps the result in <code>R(13)</code>. Instruction 457 reads a field from <code>R(13)</code>. The list of constants above the instructions says that <code>K(115)</code>, the field, is <code>"render"</code>. So the original does use the loaded module, and the decompiler lost it. Now you know which line of the source to correct.</p>
+      <p>Instruction 454 calls <code>require</code> and keeps the result in <code>R(13)</code>. Instruction 457 reads a field from <code>R(13)</code>. The list of constants above the instructions says that <code>K(115)</code>, the field, is <code>"render"</code>. It’s written <code>k[115]</code> there. So the original does use the loaded module, and the decompiler lost it. Now you know which line of the source to correct.</p>
       <h2>What the check can miss</h2>
       <p>No difference doesn’t prove that nothing was lost. luad compares calls and what it knows about their arguments. It doesn’t compare conditions, return values, or the order of the calls. In this file, 84 calls also have a part that luad can’t work out, and a change there goes unseen.</p>
       <p>Not every line with <code>-</code> is a mistake either. Decompilers often leave out a function that nothing uses, and some harmless rewriting shows up as well. <a href="https://github.com/dweekly/luad/blob/v0.7.0/docs/examples/RECIPES.md#14-check-a-decompilers-source-against-the-original">The recipe</a> lists what to expect.</p>
