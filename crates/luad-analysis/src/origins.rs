@@ -2384,7 +2384,7 @@ fn derive_child_captures(
     }
     let mut environments: BTreeMap<usize, BTreeMap<u8, MergeTree<OriginExpression>>> =
         BTreeMap::new();
-    let later_writes = LaterWrites::new(instructions, cfg);
+    let later_writes = LaterWrites::new(instructions, cfg, parent_captures.closure_writes);
     let mut cursor = StateCursor::new(
         cfg,
         &dataflow.in_states,
@@ -2427,7 +2427,6 @@ fn derive_child_captures(
                 .next()
                 .map(|captured| {
                     captured_by_closure(
-                        proto,
                         child,
                         slot as u8,
                         closure,
@@ -2482,7 +2481,6 @@ fn join_capture(left: &OriginExpression, right: &OriginExpression) -> OriginExpr
 
 #[allow(clippy::too_many_arguments)]
 fn captured_by_closure(
-    parent: &Prototype,
     child: &Prototype,
     slot: u8,
     closure: &SemanticInstruction,
@@ -2505,33 +2503,33 @@ fn captured_by_closure(
     if summary.exhausted {
         return unknown(OriginUnknownReason::AnalysisLimit, evidence());
     }
-    if summary.is_child_slot_mutated(&child.path, slot) {
-        return unknown(OriginUnknownReason::MutableCapture, evidence());
-    }
     let value = match captured.variable {
         EffectTarget::Register { index } => {
-            if Some(*index) == closure_destination
-                || summary.is_local_register_mutated(&parent.path, *index)
+            if parent_captures
+                .closure_writes
+                .may_write_captured(closure.pc, *index)
                 || later_writes.may_write_register(closure.pc, *index)
             {
                 unknown(OriginUnknownReason::MutableCapture, [])
+            } else if Some(*index) == closure_destination {
+                // The closure cannot run before it is stored, so what it sees is itself.
+                expression(
+                    OriginExpressionKind::Prototype {
+                        prototype: child.path.clone(),
+                    },
+                    [],
+                )
             } else {
                 origin_from_flow(get_register(state, *index))
             }
         }
-        EffectTarget::Upvalue { index, .. } => {
-            if summary.is_upvalue_slot_mutated(&parent.path, *index)
-                || later_writes.may_write_upvalue(closure.pc, *index)
-            {
-                unknown(OriginUnknownReason::MutableCapture, [])
-            } else {
-                parent_captures
-                    .upvalues
-                    .get(index)
-                    .cloned()
-                    .unwrap_or_else(|| unknown(OriginUnknownReason::AmbiguousCapture, []))
-            }
-        }
+        // Assignments to it, also those in this function and in the functions inside it, were
+        // seen where the variable was captured first.
+        EffectTarget::Upvalue { index, .. } => parent_captures
+            .upvalues
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| unknown(OriginUnknownReason::AmbiguousCapture, [])),
         _ => unknown(OriginUnknownReason::AmbiguousCapture, []),
     };
     if contains_table(&value) {

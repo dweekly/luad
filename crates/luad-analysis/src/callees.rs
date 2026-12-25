@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::closure_writes::{Captures, ClosureWrites};
 use crate::key_loads::KeyLoads;
-use crate::later_writes::LaterWrites;
+use crate::later_writes::{later_writers, LaterWrites, Writers};
 use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
 use crate::value_view::{
     self, captured_variables, globals_are_an_upvalue, immediate_constant, is_closure_binding,
@@ -326,6 +326,9 @@ enum ValueKind {
     LiteralString(Arc<str>),
     Closure(ProtoPath),
     NonClosure,
+    /// Nil or a boolean. Calling or indexing it is an error, so where it is one of two possible
+    /// values, a call that runs has the other.
+    Empty,
 }
 
 struct DataflowResult {
@@ -396,7 +399,7 @@ pub fn analyze_callees(
         limited: false,
         globals_are_an_upvalue: false,
     };
-    let dataflow = run_dataflow(maxstacksize, instructions, cfg, captures);
+    let dataflow = run_dataflow(unknown_entry(maxstacksize), instructions, cfg, captures);
     let calls = if dataflow.exhausted {
         enumerate_with_reason(
             proto_path,
@@ -421,26 +424,55 @@ pub fn analyze_callees(
     }
 }
 
+/// The registers where a function starts, when nothing is known of them.
+fn unknown_entry(maxstacksize: u8) -> RegisterState {
+    vec![FlowValue::Unknown(CalleeUnresolvedReason::MissingDefinition); usize::from(maxstacksize)]
+}
+
+/// The registers where a function starts.
+fn entry_state(dialect: &str, proto: &luad_core::model::Prototype) -> RegisterState {
+    let mut entry = unknown_entry(proto.maxstacksize);
+    // A Lua 5.1 call clears the registers after the parameters. With `VARARG_NEEDSARG`, the
+    // first of them is `arg`.
+    if luad_dialect_lua51::is_lua51_profile(dialect) {
+        let needs_arg = usize::from(proto.is_vararg & 4 != 0);
+        let locals = usize::from(proto.numparams) + needs_arg;
+        for slot in entry.iter_mut().skip(locals) {
+            *slot = empty([]);
+        }
+    }
+    entry
+}
+
+fn empty(evidence: impl IntoIterator<Item = StableId>) -> FlowValue {
+    FlowValue::known(KnownValue {
+        kind: ValueKind::Empty,
+        evidence: evidence.into_iter().collect(),
+    })
+}
+
+fn is_empty(value: &FlowValue) -> bool {
+    matches!(value, FlowValue::Known(known) if known.kind == ValueKind::Empty)
+}
+
 fn run_dataflow(
-    maxstacksize: u8,
+    entry_state: RegisterState,
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     captures: Captures<CaptureValue>,
 ) -> DataflowResult {
-    let frame_size = maxstacksize as usize;
+    let frame_size = entry_state.len();
     if exceeds_state_slots(cfg, frame_size) {
         return DataflowResult {
             in_states: vec![vec![]; cfg.blocks.len()],
             exhausted: true,
         };
     }
-    let unknown_entry =
-        vec![FlowValue::Unknown(CalleeUnresolvedReason::MissingDefinition); frame_size];
     let bottom = vec![FlowValue::Bottom; frame_size];
     let mut in_states = vec![bottom.clone(); cfg.blocks.len()];
     let mut out_states = vec![bottom; cfg.blocks.len()];
     if let Some(entry) = cfg.blocks.iter().position(|block| block.is_entry) {
-        in_states[entry] = unknown_entry;
+        in_states[entry] = entry_state;
     }
 
     // The lowest block goes first. Compiled code puts a loop body before what follows the
@@ -685,7 +717,9 @@ fn value_kinds_equal_for_state(left: &ValueKind, right: &ValueKind) -> bool {
         ) => left_basis == right_basis && left_segments == right_segments,
         (ValueKind::LiteralString(left), ValueKind::LiteralString(right)) => left == right,
         (ValueKind::Closure(left), ValueKind::Closure(right)) => left == right,
-        (ValueKind::NonClosure, ValueKind::NonClosure) => true,
+        (ValueKind::NonClosure, ValueKind::NonClosure) | (ValueKind::Empty, ValueKind::Empty) => {
+            true
+        }
         _ => false,
     }
 }
@@ -735,7 +769,9 @@ fn values_join(left: &ValueKind, right: &ValueKind) -> bool {
         ) => lb == rb && ls == rs,
         (ValueKind::LiteralString(l), ValueKind::LiteralString(r)) => l == r,
         (ValueKind::Closure(l), ValueKind::Closure(r)) => l == r,
-        (ValueKind::NonClosure, ValueKind::NonClosure) => true,
+        (ValueKind::NonClosure, ValueKind::NonClosure) | (ValueKind::Empty, ValueKind::Empty) => {
+            true
+        }
         _ => false,
     }
 }
@@ -760,6 +796,7 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
                 evidence,
             })
         }
+        (empty, value) | (value, empty) if is_empty(empty) => value.clone(),
         (FlowValue::Unknown(a), FlowValue::Unknown(b)) if a == b => FlowValue::Unknown(*a),
         _ if flow_limit(left).max(flow_limit(right)).is_some() => {
             FlowValue::Unknown(flow_limit(left).max(flow_limit(right)).expect("a limit"))
@@ -823,6 +860,18 @@ fn transfer(
                     );
                 } else if has_constant_operand(inst) {
                     set_known(state, dest, ValueKind::NonClosure, [inst.id.clone()]);
+                }
+            }
+        }
+        "LOADNIL" | "LOADBOOL" => {
+            for write in &inst.writes {
+                let (start, end) = match write {
+                    EffectTarget::Register { index } => (*index, *index),
+                    EffectTarget::RegisterRange { start, end } => (*start, *end),
+                    _ => continue,
+                };
+                for register in start..=end {
+                    set_register(state, register, empty([inst.id.clone()]));
                 }
             }
         }
@@ -1216,6 +1265,12 @@ fn fact_from_state(
             ..
         }) => CalleeResolution::Unresolved {
             reason: CalleeUnresolvedReason::UnsupportedValue,
+        },
+        UnsharedValue::Known(KnownValue {
+            kind: ValueKind::Empty,
+            evidence,
+        }) if !evidence.is_empty() => CalleeResolution::Unresolved {
+            reason: CalleeUnresolvedReason::Overwritten,
         },
         UnsharedValue::Unknown(reason) => CalleeResolution::Unresolved { reason },
         _ => CalleeResolution::Unresolved {
@@ -1824,6 +1879,12 @@ fn global_store_value(value: FlowValue, store: &SemanticInstruction) -> GlobalSt
                 evidence: evidence.into_iter().collect(),
             }
         }
+        UnsharedValue::Known(KnownValue {
+            kind: ValueKind::Empty,
+            ..
+        }) => GlobalStoreValue::Unknown {
+            reason: CalleeUnresolvedReason::Overwritten,
+        },
         UnsharedValue::Known(KnownValue { mut evidence, .. }) => {
             evidence.insert(store.id.clone());
             GlobalStoreValue::NonClosure {
@@ -1859,7 +1920,7 @@ fn analyze_proto_tree(
         limited: summary.exhausted,
         globals_are_an_upvalue: globals_are_an_upvalue(dialect),
     };
-    let dataflow = run_dataflow(proto.maxstacksize, &instructions, &cfg, captures);
+    let dataflow = run_dataflow(entry_state(dialect, proto), &instructions, &cfg, captures);
     if summary.exhausted || dataflow.exhausted {
         budget.stopped.set(true);
     }
@@ -1899,15 +1960,8 @@ fn analyze_proto_tree(
         );
     }
 
-    let child_captures = derive_child_captures(
-        proto,
-        &instructions,
-        &cfg,
-        &dataflow,
-        captures,
-        summary,
-        budget,
-    );
+    let child_captures =
+        derive_child_captures(proto, &instructions, &cfg, &dataflow, captures, budget);
     // Without the registers of this function, nothing is known of what its children capture.
     let missing_capture = if dataflow.exhausted {
         CalleeUnresolvedReason::AnalysisLimit
@@ -1942,14 +1996,13 @@ fn derive_child_captures(
     cfg: &ControlFlowGraph,
     dataflow: &DataflowResult,
     parent_captures: Captures<CaptureValue>,
-    summary: &crate::capture_mutation::CaptureMutationSummary,
     budget: &EvidenceBudget,
 ) -> BTreeMap<usize, CaptureEnvironment> {
     if dataflow.exhausted {
         return BTreeMap::new();
     }
     let mut environments: BTreeMap<usize, BTreeMap<u8, MergeTree<CaptureValue>>> = BTreeMap::new();
-    let later_writes = LaterWrites::new(instructions, cfg);
+    let later_writes = LaterWrites::new(instructions, cfg, parent_captures.closure_writes);
     let mut cursor = StateCursor::new(
         cfg,
         &dataflow.in_states,
@@ -1972,6 +2025,14 @@ fn derive_child_captures(
                 .is_some_and(|instruction| instruction.mnemonic == "CLOSURE")
         })
         .collect();
+    let shared = SharedVariables {
+        proto,
+        instructions,
+        cfg,
+        dataflow,
+        parent_captures,
+    }
+    .values_written_later(&closures, &later_writes);
     for (pc, (block, position)) in closures {
         let closure = &instructions[pc];
         let Some(child_index) = closure.operands.iter().find_map(|operand| match operand {
@@ -1989,11 +2050,10 @@ fn derive_child_captures(
             closure,
             closure_dest,
             state,
-            later_writes: &later_writes,
+            shared: &shared,
             parent_captures,
         };
         let candidate = environments.entry(child_index).or_default();
-        let child_path = proto.path.child(child_index);
 
         let mut captured = captured_variables(instructions, pc);
         for slot in 0..child.upvalues.len() {
@@ -2001,15 +2061,7 @@ fn derive_child_captures(
                 CaptureValue::Unknown {
                     reason: CalleeUnresolvedReason::AmbiguousCapture,
                 },
-                |captured| {
-                    captured_by_closure(
-                        &captured,
-                        &derivation,
-                        summary.is_child_slot_mutated(&child_path, slot as u8),
-                        summary,
-                        &proto.path,
-                    )
-                },
+                |captured| captured_by_closure(&captured, &derivation),
             );
             let value = if budget.keep(value.evidence_len()) {
                 value
@@ -2086,61 +2138,155 @@ impl<'a> StateCursor<'a> {
     }
 }
 
+/// A function whose local variables are shared with the closures it makes.
+struct SharedVariables<'a> {
+    proto: &'a luad_core::model::Prototype,
+    instructions: &'a [SemanticInstruction],
+    cfg: &'a ControlFlowGraph,
+    dataflow: &'a DataflowResult,
+    parent_captures: Captures<'a, CaptureValue>,
+}
+
+impl SharedVariables<'_> {
+    /// For each closure and captured register that the function writes at or after the
+    /// `CLOSURE`, the value it writes. Unknown where several instructions write one.
+    fn values_written_later(
+        &self,
+        closures: &BTreeMap<usize, (usize, usize)>,
+        later_writes: &LaterWrites,
+    ) -> BTreeMap<(usize, u8), FlowValue> {
+        let mut own = BTreeSet::new();
+        let mut wanted = BTreeSet::new();
+        for &pc in closures.keys() {
+            let closure_dest = register_operand(&self.instructions[pc], 0);
+            for captured in captured_variables(self.instructions, pc) {
+                let EffectTarget::Register { index } = captured.variable else {
+                    continue;
+                };
+                if self
+                    .parent_captures
+                    .closure_writes
+                    .may_write_captured(pc, *index)
+                {
+                    continue;
+                }
+                if Some(*index) == closure_dest {
+                    own.insert((pc, *index));
+                }
+                if later_writes.may_write_register(pc, *index) {
+                    wanted.insert((pc, *index));
+                }
+            }
+        }
+        let writers = later_writers(
+            self.instructions,
+            self.cfg,
+            self.parent_captures.closure_writes,
+            &wanted,
+        );
+
+        let single = writers
+            .iter()
+            .filter_map(|(&(_, register), writers)| match writers {
+                Writers::One(pc) => Some((*pc, register)),
+                _ => None,
+            });
+        let mut written: BTreeMap<_, _> = own
+            .iter()
+            .copied()
+            .chain(single)
+            .map(|write| (write, FlowValue::Bottom))
+            .collect();
+        let mut cursor = StateCursor::new(
+            self.cfg,
+            &self.dataflow.in_states,
+            self.instructions,
+            self.parent_captures,
+            self.proto.maxstacksize as usize,
+        );
+        let places = self
+            .cfg
+            .blocks
+            .iter()
+            .filter(|block| block.is_reachable)
+            .flat_map(|block| {
+                let pcs = block.instruction_pcs.iter().enumerate();
+                pcs.map(|(position, &pc)| (pc, (block.index, position)))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mutable = FlowValue::Unknown(CalleeUnresolvedReason::MutableCapture);
+        for (&(pc, register), value) in &mut written {
+            *value = places.get(&pc).map_or(mutable.clone(), |&(block, at)| {
+                get_register(cursor.before(block, at + 1), register)
+            });
+        }
+
+        own.union(&wanted)
+            .map(|&(closure, register)| {
+                let first = written
+                    .get(&(closure, register))
+                    .filter(|_| own.contains(&(closure, register)))
+                    .unwrap_or(&FlowValue::Bottom);
+                let later = match writers.get(&(closure, register)) {
+                    Some(Writers::One(pc)) => &written[&(*pc, register)],
+                    Some(Writers::Several) => &mutable,
+                    // A `CLOSURE` in no block has no answer, though it may be written to.
+                    None if wanted.contains(&(closure, register)) => &mutable,
+                    Some(Writers::None) | None => &FlowValue::Bottom,
+                };
+                ((closure, register), meet_value(first, later))
+            })
+            .collect()
+    }
+}
+
 struct CaptureDerivation<'a> {
     closure: &'a SemanticInstruction,
     closure_dest: Option<u8>,
     state: &'a RegisterState,
-    later_writes: &'a LaterWrites,
+    shared: &'a BTreeMap<(usize, u8), FlowValue>,
     parent_captures: Captures<'a, CaptureValue>,
 }
 
-fn captured_by_closure(
-    captured: &Captured<'_>,
-    context: &CaptureDerivation<'_>,
-    child_mutates_capture: bool,
-    summary: &crate::capture_mutation::CaptureMutationSummary,
-    parent_path: &luad_core::ProtoPath,
-) -> CaptureValue {
-    if child_mutates_capture {
-        return CaptureValue::Unknown {
-            reason: CalleeUnresolvedReason::MutableCapture,
-        };
-    }
+fn captured_by_closure(captured: &Captured<'_>, context: &CaptureDerivation<'_>) -> CaptureValue {
     let mut value = match captured.variable {
         EffectTarget::Register { index } => {
-            if Some(*index) == context.closure_dest
-                || summary.is_local_register_mutated(parent_path, *index)
-                || context
-                    .later_writes
-                    .may_write_register(context.closure.pc, *index)
+            let mutable = CalleeUnresolvedReason::MutableCapture;
+            if context
+                .parent_captures
+                .closure_writes
+                .may_write_captured(context.closure.pc, *index)
             {
-                CaptureValue::Unknown {
-                    reason: CalleeUnresolvedReason::MutableCapture,
-                }
+                CaptureValue::Unknown { reason: mutable }
             } else {
-                capture_from_flow(get_register(context.state, *index))
+                // The closure cannot run before it is stored, so where it goes into the
+                // variable itself, it never sees what was there before.
+                let first = if Some(*index) == context.closure_dest {
+                    FlowValue::Bottom
+                } else {
+                    get_register(context.state, *index)
+                };
+                match context.shared.get(&(context.closure.pc, *index)) {
+                    None => capture_from_flow(first),
+                    Some(later) => match meet_value(&first, later) {
+                        FlowValue::Unknown(reason) if !reason.is_limit() => {
+                            CaptureValue::Unknown { reason: mutable }
+                        }
+                        value => capture_from_flow(value),
+                    },
+                }
             }
         }
-        EffectTarget::Upvalue { index, .. } => {
-            if summary.is_upvalue_slot_mutated(parent_path, *index)
-                || context
-                    .later_writes
-                    .may_write_upvalue(context.closure.pc, *index)
-            {
-                CaptureValue::Unknown {
-                    reason: CalleeUnresolvedReason::MutableCapture,
-                }
-            } else {
-                context
-                    .parent_captures
-                    .upvalues
-                    .get(index)
-                    .cloned()
-                    .unwrap_or(CaptureValue::Unknown {
-                        reason: CalleeUnresolvedReason::AmbiguousCapture,
-                    })
-            }
-        }
+        // Assignments to it, also those in this function and in the functions inside it, were
+        // seen where the variable was captured first.
+        EffectTarget::Upvalue { index, .. } => context
+            .parent_captures
+            .upvalues
+            .get(index)
+            .cloned()
+            .unwrap_or(CaptureValue::Unknown {
+                reason: CalleeUnresolvedReason::AmbiguousCapture,
+            }),
         _ => CaptureValue::Unknown {
             reason: CalleeUnresolvedReason::AmbiguousCapture,
         },
@@ -2185,7 +2331,7 @@ fn capture_from_flow(value: FlowValue) -> CaptureValue {
             evidence: evidence.into_iter().collect(),
         },
         UnsharedValue::Known(KnownValue {
-            kind: ValueKind::NonClosure,
+            kind: ValueKind::NonClosure | ValueKind::Empty,
             ..
         }) => CaptureValue::Unknown {
             reason: CalleeUnresolvedReason::UnsupportedValue,

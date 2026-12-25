@@ -587,10 +587,20 @@ prototype identity and evidence; `unresolved` carries one typed reason.
 Lookup labels and global/module paths are symbolic lookup selectors, not runtime object
 identities. Module labels require an exactly shaped literal `require` call. Analysis
 retains values across CFG joins only when all reachable predecessors agree, tracks
-closure bindings across prototype levels, and rejects captures that may be mutated after
-closure construction. Dynamic keys, conflicts, open register windows, overwritten
+closure bindings across prototype levels, and rejects captures that may hold different
+values while the closure exists. Dynamic keys, conflicts, open register windows, overwritten
 values, unreachable calls, ambiguity, and analysis bounds are reported rather than
 omitted.
+
+Calling or indexing nil or a boolean is an error, so these do not count as a different value.
+After `local run; if fast then run = os.execute end`, the target of `run()` is `os.execute`.
+The target says what is called if the call works, not that it always does. The same holds for a
+local variable that is declared first and given its function later, as in
+`local walk; local function visit(t) walk(t) end; walk = function(t) visit(t) end`: a closure
+that shares the variable may see any value it has from then on, and the call has a target when
+all of them agree. Up to one assignment after the closure is followed. With more, or when a
+closure may assign to the variable, the reason is `mutable-capture`. `origins` does count nil as
+a value, because an argument can be nil.
 
 A call of what another call returned, such as `get_logger()("ready")`, is unresolved with the
 reason `call-result`. A call of a parameter, such as `callback(data)`, has the reason

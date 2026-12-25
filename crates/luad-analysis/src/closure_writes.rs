@@ -17,8 +17,10 @@ use crate::ControlFlowGraph;
 /// or passed on. Closures run by a metamethod are not modeled.
 #[derive(Default)]
 pub(crate) struct ClosureWrites {
-    /// Before each call, and before each `CLOSE`.
+    /// Before each call, `CLOSE` and `CLOSURE`.
     before: BTreeMap<usize, CapturedRegisters>,
+    /// What each `CLOSURE` captures.
+    captured: BTreeMap<usize, CapturedRegisters>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -143,7 +145,9 @@ impl ClosureWrites {
             let mut set = before[block.index];
             for &pc in &block.instruction_pcs {
                 let asked = instructions.get(pc).is_some_and(|instruction| {
-                    is_close(instruction) || invalidation_start(instruction).is_some()
+                    is_close(instruction)
+                        || instruction.mnemonic == "CLOSURE"
+                        || invalidation_start(instruction).is_some()
                 });
                 if asked && set != CapturedRegisters::default() {
                     before_instruction.insert(pc, set);
@@ -153,6 +157,7 @@ impl ClosureWrites {
         }
         Self {
             before: before_instruction,
+            captured,
         }
     }
 
@@ -165,6 +170,20 @@ impl ClosureWrites {
     /// call can reach a table in one of them. After the `CLOSE`, the closure keeps the table.
     pub(crate) fn registers_captured_at(&self, pc: usize) -> IndexSet {
         self.captured_at(pc).all
+    }
+
+    /// The registers that running the closure made at `pc` may assign to.
+    pub(crate) fn registers_written_by(&self, pc: usize) -> IndexSet {
+        self.captured
+            .get(&pc)
+            .map_or_else(IndexSet::default, |set| set.written)
+    }
+
+    /// Whether a closure that exists where the closure at `pc` is made, or that closure itself,
+    /// may assign to the variable in `register`.
+    pub(crate) fn may_write_captured(&self, pc: usize, register: u8) -> bool {
+        self.captured_at(pc).written.contains(register)
+            || self.registers_written_by(pc).contains(register)
     }
 
     fn captured_at(&self, pc: usize) -> CapturedRegisters {

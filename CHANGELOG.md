@@ -107,6 +107,11 @@ is promoted to a supported tier and no interface carries a compatibility promise
   and `origins`. After `for i = 1, 3 do local run = os.execute; function f() run() end end`,
   the call in `f` was `mutable-capture`, because the variable's register is used again. In
   2,500 ordinary scripts, 1,297 more of 128,706 calls have a name.
+- `callees` names calls of a local function that is declared first and given its body later,
+  such as `local walk; local function visit(t) walk(t) end; walk = function(t) visit(t) end`,
+  and of one that calls itself. It also no longer lets nil count as another possible function,
+  and tells apart two variables that had the same register when an inner function changes one.
+  In 2,500 ordinary scripts, 1,100 calls are now `mutable-capture`, down from 1,719.
 - `callees` gives the reason `call-result` for a call of what another call returned, such as
   `get_logger()("ready")`. It said `overwritten`.
 - `origins` says that a Lua 5.1 local without a value, such as `local path` at the top of a
