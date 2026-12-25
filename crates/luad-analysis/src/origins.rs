@@ -1496,7 +1496,7 @@ fn transfer(
     // The result still shows its operands as they were given.
     if captures
         .handed_tables
-        .is_some_and(|handed| handed.contains(&instruction.pc))
+        .is_some_and(|handed| handed.contains_key(&instruction.pc))
     {
         cost += invalidate_table_values(state, instruction, captures);
     }
@@ -3041,7 +3041,12 @@ fn collect_calls(
         .collect();
     for block in cfg.blocks.iter().filter(|block| block.is_reachable) {
         let mut state = in_states[block.index].clone();
-        let mut tables = BlockTables::new(block, instructions, captures.closure_writes);
+        let mut tables = BlockTables::new(
+            block,
+            instructions,
+            captures.closure_writes,
+            captures.handed_tables,
+        );
         for &pc in &block.instruction_pcs {
             let Some(instruction) = instructions.get(pc) else {
                 continue;
