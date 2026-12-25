@@ -670,3 +670,33 @@ fn test_only_a_hidden_table_makes_parameter_fields_incomplete() {
         assert_eq!(json_lines(&source, &origins).0, Some(5), "{source:.80}");
     }
 }
+
+#[test]
+fn test_looking_for_copies_of_a_table_counts_towards_the_limit() {
+    // Each write changes one entry in 15 lists of 100, whose entries carry a long history.
+    let copied = format!(
+        "return function(c) local v if c then v = 1 {} else v = 1 end
+            local x = {{}} local y = x local a1 = {{x{}}} {} {} sink(c) end",
+        "elseif c then v = 1 ".repeat(1_999),
+        ", v".repeat(99),
+        (2..16)
+            .map(|n| format!("local a{n} = a1 "))
+            .collect::<String>(),
+        "if c then x.a = 1 return end ".repeat(80),
+    );
+    // Lists of 500 that differ only in the last entry.
+    let zeros = "0, ".repeat(499);
+    let each = |text: &dyn Fn(usize) -> String, count| (1..=count).map(text).collect::<String>();
+    let writes = each(&|n| format!("x{n}.a = 1 "), 20);
+    let compared = format!(
+        "return function(c) local t = {{{zeros} 0}} {} local y {} {} {} sink(c) end",
+        each(&|n| format!("local x{n} = {{{zeros} {n}}} "), 20),
+        each(&|n| format!("y = x{n} "), 20),
+        each(&|n| format!("local a{n} = t "), 170),
+        format!("if c then {writes} return end ").repeat(100),
+    );
+    for source in [copied, compared] {
+        let (code, _) = json_lines(&source, &["origins", "-f", "jsonl"]);
+        assert_eq!(code, Some(5));
+    }
+}
