@@ -4,7 +4,8 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use luad_analysis::{
-    list_calls, visit_calls, CallFilter, CallListing, CallNameMatch, ListedCall, MAX_CALL_NAME,
+    list_calls, visit_calls, CallFilter, CallListing, CallNameMatch, CalleeResolution,
+    CalleeUnresolvedReason, ListedCall, MAX_CALL_NAME,
 };
 use luad_core::diagnostic::Verdict;
 use luad_core::model::{Chunk, ConstantValue};
@@ -2129,4 +2130,38 @@ fn calls_left_out_do_not_use_up_the_text_limit() {
     };
     assert!(warns("jsonl"));
     assert!(!warns("text"));
+}
+
+/// A loop can lead back to the first instruction, with other values than the call brought.
+#[test]
+fn a_loop_at_the_start_of_a_function_brings_its_values_back() {
+    let source =
+        |body: &str| format!("local function run(other) local f repeat {body} until stop end");
+    let callees = |body: &str| {
+        let chunk = compile_and_parse_lua51(&source(body), true).unwrap();
+        let mut listing = list_calls(&chunk, &[], false);
+        assert_eq!(listing.calls.len(), 1, "{body}");
+        let call = listing.calls.remove(0);
+        (call.expression, call.callee)
+    };
+    let is_named = |callee: &CalleeResolution| {
+        matches!(callee, CalleeResolution::ResolvedPath { segments, .. }
+            if segments.iter().map(|part| &**part).eq(["os", "execute"]))
+    };
+
+    // Without `flag`, only `other` is ever called.
+    let (expression, callee) =
+        callees("if flag then f = os.execute end if f then f('id') end f = other");
+    assert!(expression.contains("param[0]"), "{expression}");
+    assert!(matches!(
+        callee,
+        CalleeResolution::Unresolved {
+            reason: CalleeUnresolvedReason::ControlFlowConflict
+        }
+    ));
+    let (_, callee) = callees("other('id') other = os.execute");
+    assert!(!is_named(&callee), "{callee:?}");
+    // The nil before the first pass can't be called, so one name is left.
+    let (_, callee) = callees("if f then f('id') end f = os.execute");
+    assert!(is_named(&callee), "{callee:?}");
 }

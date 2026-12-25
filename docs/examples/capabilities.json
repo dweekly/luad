@@ -76,7 +76,11 @@
       "features": [
         "lossless parse (experimental)",
         "disasm",
-        "validate"
+        "validate",
+        "symbolic callees (experimental)",
+        "call-argument origins (experimental)",
+        "provable call relations (experimental)",
+        "typed structured retrieval (experimental)"
       ],
       "status": "experimental",
       "required_gates": [
