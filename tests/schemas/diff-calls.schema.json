@@ -112,7 +112,7 @@
       ],
       "properties": {
         "fewer_places": {
-          "description": "Calls without an unknown part that the new file makes in fewer places than the old one. It still makes each.",
+          "description": "Calls that the new file surely makes in fewer places than the old one. It still makes each.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/RepeatedCall"
@@ -161,7 +161,7 @@
           }
         },
         "unsure_old": {
-          "description": "Calls of either file whose only match has a part that luad can't tell, or that have such a part themselves and match nothing in the same words. Also calls with several choices of which the other file has each value, but not every combination, and calls with an unknown part that the new file has in fewer places.",
+          "description": "Calls of either file whose only match has a part that luad can't tell, or that have such a part themselves and match nothing in the same words. Also calls with several choices of which the other file has each value, but not every combination, and calls that may be in fewer places in the new file.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/UnmatchedCall"

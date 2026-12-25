@@ -278,6 +278,39 @@ fn a_call_with_an_unknown_part_in_fewer_places_is_not_certain() {
 }
 
 #[test]
+fn a_call_that_may_be_in_fewer_places_is_found_in_any_order() {
+    let (chosen, plain) = ("local fn = g if q then fn = f end fn(a[i])", "f(b[j])");
+    for body in [
+        format!("{chosen} {plain}"),
+        format!("do {plain} end {chosen}"),
+    ] {
+        let old = format!("function run(q, a, b, i, j) {body} end");
+        let found = compare(&old, "function run(q, a, b, i, j) f(a[i]) end");
+        assert_eq!(
+            (found.only_old.len(), found.unsure_old.len()),
+            (1, 1),
+            "{old}"
+        );
+        assert!(found.fewer_places.is_empty());
+    }
+    // A condition, and a combination that never happens.
+    for (old, new) in [
+        (
+            "if q then f(a == 1) else f(b == 2) end",
+            "local v if q then v = a == 1 else v = b == 2 end f(v)",
+        ),
+        (
+            "local x = 1 if q then x = 2 end f(x, x) f(1, 2)",
+            "if q then f(2, 2) else f(1, 1) end f(1, 2)",
+        ),
+    ] {
+        let found = compare(old, new);
+        assert!(found.fewer_places.is_empty() && found.only_old.is_empty());
+        assert!(!found.unsure_old.is_empty());
+    }
+}
+
+#[test]
 fn what_a_condition_compares_is_not_known() {
     for old in [
         "assert(type(x) == 'string')",

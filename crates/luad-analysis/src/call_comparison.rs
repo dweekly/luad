@@ -67,13 +67,12 @@ pub struct CallComparison {
     pub only_old: Vec<UnmatchedCall>,
     /// Calls that only the new file makes.
     pub only_new: Vec<UnmatchedCall>,
-    /// Calls without an unknown part that the new file makes in fewer places than the old one. It
-    /// still makes each.
+    /// Calls that the new file surely makes in fewer places than the old one. It still makes each.
     pub fewer_places: Vec<RepeatedCall>,
     /// Calls of either file whose only match has a part that luad can't tell, or that have such
     /// a part themselves and match nothing in the same words. Also calls with several choices of
-    /// which the other file has each value, but not every combination, and calls with an unknown
-    /// part that the new file has in fewer places.
+    /// which the other file has each value, but not every combination, and calls that may be in
+    /// fewer places in the new file.
     pub unsure_old: Vec<UnmatchedCall>,
     pub unsure_new: Vec<UnmatchedCall>,
     /// Calls of the old file that read the same in the new one but have a part that luad can't
@@ -618,20 +617,44 @@ pub fn compare_calls(old: &Chunk, new: &Chunk) -> CallComparison {
         comparison.partly_known,
     ) = compare(&old, &new_index);
     (comparison.only_new, comparison.unsure_new, _) = compare(&new, &old_index);
-    let mut seen = HashSet::new();
-    let mut perhaps_fewer = HashSet::new();
+    // Forms of which two calls in the old file may not be two of the same. They can differ in a
+    // part that is not known, or be a combination of choices that never happens.
+    let uncertain: HashSet<&str> = old
+        .calls
+        .iter()
+        .flat_map(|(_, forms, has_condition)| forms.iter().map(move |form| (form, *has_condition)))
+        .filter(|(form, has_condition)| {
+            *has_condition || form.options.len() > 1 || form.text.contains(UNKNOWN)
+        })
+        .map(|(form, _)| &form.text[..])
+        .collect();
+    let listed = comparison.only_old.iter().chain(&comparison.unsure_old);
+    let listed: HashSet<StableId> = listed.map(|call| call.call_id.clone()).collect();
+    let (mut seen, mut perhaps_fewer) = (HashSet::new(), HashSet::new());
     for (call, forms, _) in &old.calls {
         for form in forms {
             let old_places = old_index.all[&form.text[..]];
             let new_places = new_index.all.get(&form.text[..]).copied().unwrap_or(0);
-            if new_places == 0 || new_places >= old_places || !seen.insert(&form.text) {
+            if new_places == 0 || new_places >= old_places || seen.contains(&form.text) {
                 continue;
             }
-            // Two different calls can read the same here, so perhaps none is missing.
-            if form.text.contains(UNKNOWN) {
-                perhaps_fewer.insert(call.call_id.clone());
+            if uncertain.contains(&form.text[..]) {
+                // Another call with this form can say so if this one is listed already.
+                if listed.contains(&call.call_id) {
+                    continue;
+                }
+                seen.insert(&form.text);
+                if perhaps_fewer.insert(call.call_id.clone()) {
+                    comparison.unsure_old.push(UnmatchedCall {
+                        call_id: call.call_id.clone(),
+                        byte_offset: call.byte_offset,
+                        expression: call.expression.clone(),
+                        missing_forms: Vec::new(),
+                    });
+                }
                 continue;
             }
+            seen.insert(&form.text);
             comparison.fewer_places.push(RepeatedCall {
                 call_id: call.call_id.clone(),
                 byte_offset: call.byte_offset,
@@ -644,12 +667,9 @@ pub fn compare_calls(old: &Chunk, new: &Chunk) -> CallComparison {
             });
         }
     }
-    let partly_known = std::mem::take(&mut comparison.partly_known);
-    let (perhaps_fewer, partly_known) = partly_known
-        .into_iter()
-        .partition(|call| perhaps_fewer.contains(&call.call_id));
-    comparison.partly_known = partly_known;
-    comparison.unsure_old.extend::<Vec<_>>(perhaps_fewer);
+    comparison
+        .partly_known
+        .retain(|call| !perhaps_fewer.contains(&call.call_id));
     comparison.unsure_old.sort_by_key(|call| call.byte_offset);
     comparison.is_limited = left == 0;
     comparison
