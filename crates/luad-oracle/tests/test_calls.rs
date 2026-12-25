@@ -8,7 +8,8 @@ use luad_core::diagnostic::Verdict;
 use luad_core::model::{Chunk, ConstantValue};
 use luad_dialect_lua51::{validate_chunk_lua51, Opcode51 as Op, RawInstruction51 as Raw};
 use luad_oracle::{
-    compile_and_parse_lua51, compile_source_lua51, find_workspace_root, luad_binary_path,
+    compile_and_parse_lua51, compile_and_parse_lua54, compile_source_lua51, find_workspace_root,
+    luad_binary_path,
 };
 use serde_json::Value;
 
@@ -18,10 +19,26 @@ fn list(source: &str, names: &[&str]) -> CallListing {
     list_calls(&chunk, &names, false)
 }
 
-/// Descriptions of the calls to `sink`, in file order.
+fn descriptions(listing: CallListing) -> Vec<String> {
+    let calls = listing.calls.into_iter();
+    calls.map(|call| call.expression).collect()
+}
+
+/// [`sinks`], for what Lua 5.4 does differently.
+fn sinks_lua51(source: &str) -> Vec<String> {
+    descriptions(list(source, &["sink"]))
+}
+
+/// Descriptions of the calls to `sink`, in file order. The same script compiled for Lua 5.4
+/// has to give the same ones, except that its whole numbers are integers.
 fn sinks(source: &str) -> Vec<String> {
-    let calls = list(source, &["sink"]).calls;
-    calls.into_iter().map(|call| call.expression).collect()
+    let found = sinks_lua51(source);
+    let newer = compile_and_parse_lua54(source, true).expect("required official Lua 5.4");
+    let newer = descriptions(list_calls(&newer, &["sink".to_string()], false));
+    let without_fraction = |text: &String| text.replace(".0", "");
+    let expected: Vec<_> = found.iter().map(without_fraction).collect();
+    assert_eq!(newer, expected, "Lua 5.4 differs on {source}");
+    found
 }
 
 #[test]
@@ -451,14 +468,14 @@ fn loop_variables_are_described_by_what_the_loop_goes_over() {
             "local x if y then x = 'a' end sink(x)",
             r#"sink(<nil | "a">)"#,
         ),
-        // Lua 5.1 puts a table called `arg` after the parameters.
-        (
-            "function f(...) sink(arg) end",
-            "sink(<missing-definition>)",
-        ),
     ] {
         assert_eq!(sinks(source), [expected], "{source}");
     }
+    // Lua 5.1 puts a table called `arg` after the parameters. In 5.4 it is a global.
+    assert_eq!(
+        sinks_lua51("function f(...) sink(arg) end"),
+        ["sink(<missing-definition>)"]
+    );
     let listing = list("for _, f in ipairs(t) do f(x) end", &["os.execute"]);
     let unnamed: Vec<_> = listing.unnamed.into_iter().collect();
     assert_eq!(unnamed, [("loop-variable".to_string(), 1)]);
@@ -831,11 +848,14 @@ fn descriptions_are_bounded() {
         .iter()
         .all(|one| one.len() < 2_010 && one.ends_with('…')));
     let nested = format!("sink({}x{})", "f(".repeat(100), ")".repeat(100));
-    let [one] = &sinks(&nested)[..] else { panic!() };
+    // It ends in the position of an instruction, which depends on the version.
+    let [one] = &sinks_lua51(&nested)[..] else {
+        panic!()
+    };
     assert!(one.contains("<result of proto:0:pc:"), "{one}");
     // Each result feeds the next call twice, so a full description would have 2^40 parts.
     let doubling = "local a = x ".to_string() + &"a = f(a, a) ".repeat(40) + "sink(a)";
-    let [one] = &sinks(&doubling)[..] else {
+    let [one] = &sinks_lua51(&doubling)[..] else {
         panic!()
     };
     assert!(one.ends_with('…'), "{}", one.len());
@@ -1008,7 +1028,7 @@ fn unreadable_files_are_named_and_counted() {
     assert!(String::from_utf8(vague.stderr)
         .unwrap()
         .contains("Ambiguous"));
-    let other = run(&["calls", good, "--dialect", "lua5.4"]);
+    let other = run(&["calls", good, "--dialect", "lua5.3"]);
     assert_eq!(other.status.code(), Some(4));
 
     let schema = run(&["schema", "calls", "--schema-version", "2"]);

@@ -139,7 +139,7 @@ $ luad calls rootfs/ --to os.execute --to io.popen --to exec
 ```
 
 `param[1]` is the second parameter of the function making the call. The text is a
-description of the bytecode, not recovered source. `calls` only works on Lua 5.1 for now.
+description of the bytecode, not recovered source. `calls` works on Lua 5.1 and 5.4.
 
 ### Decompile a router's Lua
 

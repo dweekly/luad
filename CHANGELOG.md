@@ -6,7 +6,7 @@ is promoted to a supported tier and no interface carries a compatibility promise
 ## Unreleased
 
 - `calls` lists every call to a function you name, such as `os.execute`, across files and
-  whole folders of Lua 5.1 bytecode. Each line shows the arguments in Lua terms, following
+  whole folders of Lua 5.1 and 5.4 bytecode. Each line shows the arguments in Lua terms, following
   local variables, string building and the results of other calls. It says how many calls
   have a function it couldn't name. `luad schema calls` prints the schema of its JSONL.
 - `origins`, `callers` and `export` keep the contents of a list built inside a call's
@@ -15,9 +15,7 @@ is promoted to a supported tier and no interface carries a compatibility promise
   last entry is now `open-result-window` and stands for any number of values.
 - `origins`, `calls`, `callers` and `export` describe the variables of `for` loops as a new
   `loop-variable` kind that says what the loop goes over, such as the call to `ipairs(t)`, or
-  a numeric loop's start, limit and step. They used to report `overwritten`. A local variable
-  declared without a value at the start of a function is now `nil` instead of
-  `missing-definition`.
+  a numeric loop's start, limit and step. They used to report `overwritten`.
 - luad reads big-endian files of every supported Lua version, such as those in VLC packages
   for s390x, PowerPC and older MIPS systems. The same program gives the same answers in either
   byte order, and `convert` writes a little-endian copy of a Lua 5.1 one. Before, luad refused

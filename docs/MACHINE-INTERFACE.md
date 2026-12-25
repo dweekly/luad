@@ -665,7 +665,7 @@ reachability, execution order, or immunity from unobserved external mutation.
 ### `calls`
 
 `luad calls PATH... [--to NAME]... [--unnamed] [--computed] [--input-list FILE]` lists calls
-in Lua 5.1 files. A folder is searched for files that start like compiled Lua, with or
+in Lua 5.1 and 5.4 files. A folder is searched for files that start like compiled Lua, with or
 without a `#!` line. Symbolic links inside it are not followed. Without `--to` it lists
 every call.
 
@@ -783,11 +783,11 @@ across a call, except entries that are tables. A list such as `{a, f()}` ends in
 `open-result-window` entry, which stands for every value of the call or `...` named in its
 evidence.
 
-A `loop-variable` names the loop by the ID of its `FORPREP` or `TFORLOOP`. For `loop_kind:
+A `loop-variable` names the loop by the ID of its `FORPREP` or `TFORLOOP` (`TFORCALL` in Lua 5.4). For `loop_kind:
 numeric`, `over` holds the start, limit and step. For `generic` it holds the iterator and its
 state, or only the iterator when one call such as `pairs(t)` returned both, and
-`variable_index` counts the declared variables from 0. Registers that are neither parameters
-nor written yet are `nil`, as Lua sets them.
+`variable_index` counts the declared variables from 0. In Lua 5.1, registers that are neither
+parameters nor written yet are `nil`, as Lua sets them.
 
 When bounded definitions reach a control-flow join, `alternatives`
 emits a deduplicated, deterministically ordered list of candidate origin expressions

@@ -514,8 +514,9 @@ impl Describer<'_> {
                 self.list(&over[..over.len().min(2)], " to ", |d, part| {
                     d.value(part, depth);
                 });
-                let by_one = |step: &&OriginExpression| !matches!(&step.kind, Kind::Literal { value, .. } if value.render() == "1.0");
-                if let Some(step) = over.get(2).filter(by_one) {
+                // A step of 1, which Lua 5.4 stores as an integer, is what a loop has without one.
+                let is_one = |step: &OriginExpression| matches!(&step.kind, Kind::Literal { value, .. } if matches!(value.render().as_str(), "1" | "1.0"));
+                if let Some(step) = over.get(2).filter(|step| !is_one(step)) {
                     self.push(" by ");
                     self.value(step, depth);
                 }
