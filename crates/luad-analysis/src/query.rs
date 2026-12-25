@@ -695,6 +695,7 @@ fn validate_expr(expr: &QueryExpr, chunk: &Chunk) -> Result<(), QueryError> {
                         "global",
                         "field",
                         "call-result",
+                        "loop-variable",
                         "concat",
                         "table",
                         "table-literal",

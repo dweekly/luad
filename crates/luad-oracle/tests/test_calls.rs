@@ -546,6 +546,66 @@ fn a_numeric_loop_that_never_runs_leaves_its_variable_alone() {
     );
 }
 
+/// Valid bytecode can use a loop's registers in ways that the compiler never does.
+#[test]
+fn loops_that_a_compiler_would_not_write_are_not_misdescribed() {
+    let strings = ["sink", "x", "y"];
+    type Code = fn(&dyn Fn(&str) -> u32) -> Vec<u32>;
+    let cases: [(Code, &str); 3] = [
+        // `FORPREP` leaves the start minus the step in the counter.
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("sink")),
+                    Raw::encode_iabx(Op::GetGlobal, 1, k("x")),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("x")),
+                    Raw::encode_iabx(Op::GetGlobal, 3, k("x")),
+                    Raw::encode_iasbx(Op::ForPrep, 1, 0),
+                    Raw::encode_iabc(Op::Call, 0, 2, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            "sink(<overwritten>)",
+        ),
+        // The step taken off is not the step added, so the first value is not the start.
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("x")),
+                    Raw::encode_iabx(Op::GetGlobal, 1, k("x")),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("x")),
+                    Raw::encode_iasbx(Op::ForPrep, 0, 0),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("y")),
+                    Raw::encode_iasbx(Op::ForLoop, 0, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("sink")),
+                    Raw::encode_iabc(Op::Call, 2, 2, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            "sink(<overwritten>)",
+        ),
+        // The loop has ended, so its first variable is nil.
+        (
+            |k| {
+                vec![
+                    Raw::encode_iabx(Op::GetGlobal, 0, k("x")),
+                    Raw::encode_iabx(Op::GetGlobal, 1, k("y")),
+                    Raw::encode_iabc(Op::TForLoop, 0, 0, 1),
+                    Raw::encode_iasbx(Op::Jmp, 0, -2),
+                    Raw::encode_iabx(Op::GetGlobal, 2, k("sink")),
+                    Raw::encode_iabc(Op::Call, 2, 2, 1),
+                    Raw::encode_iabc(Op::Return, 0, 1, 0),
+                ]
+            },
+            "sink(nil)",
+        ),
+    ];
+    for (code, expected) in cases {
+        assert_eq!(expressions(&chunk_with(&strings, code)), [expected]);
+    }
+}
+
 /// Arguments that could not be followed keep their place.
 #[test]
 fn an_open_argument_list_keeps_its_fixed_arguments() {

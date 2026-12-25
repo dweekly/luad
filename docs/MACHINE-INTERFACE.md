@@ -787,7 +787,8 @@ A `loop-variable` names the loop by the ID of its `FORPREP` or `TFORLOOP` (`TFOR
 numeric`, `over` holds the start, limit and step. For `generic` it holds the iterator and its
 state, or only the iterator when one call such as `pairs(t)` returned both, and
 `variable_index` counts the declared variables from 0. In Lua 5.1, registers that are neither
-parameters nor written yet are `nil`, as Lua sets them.
+parameters nor written yet are `nil`, as Lua sets them, except the one that holds the `arg`
+table in a vararg function built for Lua 5.0's `arg`.
 
 When bounded definitions reach a control-flow join, `alternatives`
 emits a deduplicated, deterministically ordered list of candidate origin expressions
