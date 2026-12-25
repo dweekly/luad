@@ -568,9 +568,6 @@ fn run_dataflow(
     let bottom = vec![FlowValue::Bottom; frame_size];
     let mut in_states = vec![bottom.clone(); cfg.blocks.len()];
     let mut out_states = vec![bottom; cfg.blocks.len()];
-    if let Some(entry) = cfg.blocks.iter().position(|block| block.is_entry) {
-        in_states[entry] = entry_state;
-    }
 
     // The lowest block goes first. Compiled code puts a loop body before what follows the
     // loop, so each loop settles before its results travel on. In any other order a chain of
@@ -591,12 +588,16 @@ fn run_dataflow(
             continue;
         }
 
-        let incoming = if block.is_entry {
-            in_states[block_idx].clone()
-        } else {
-            work.charge_meet(block.predecessors.len(), frame_size);
-            meet_predecessors(block, &out_states, frame_size, &work)
-        };
+        work.charge_meet(block.predecessors.len(), frame_size);
+        let mut incoming = meet_predecessors(block, &out_states, frame_size, &work);
+        // A loop may lead back to the first instruction, so the call is one of several ways in.
+        if block.is_entry {
+            for (slot, initial) in incoming.iter_mut().zip(&entry_state) {
+                work.charge_compared(comparison_cost(slot, initial));
+                *slot = meet_value(slot, initial);
+                work.charge(value_cost(slot));
+            }
+        }
         work.charge_compared(states_comparison_cost(&incoming, &in_states[block_idx]));
         if work.exceeded() {
             exhausted = true;
