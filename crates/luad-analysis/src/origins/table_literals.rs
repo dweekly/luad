@@ -13,7 +13,7 @@ use super::{
     OriginUnknownReason, TableLiteralField, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES,
     NODES_LOOKED_AT_PER_WORK,
 };
-use crate::call_frame::runs_functions_from;
+use crate::call_frame::{changed_in_place, runs_functions_from};
 use crate::closure_writes::ClosureWrites;
 use crate::later_writes::IndexSet;
 use crate::value_view::{captured_variables, hex, immediate_constant, is_close};
@@ -23,6 +23,9 @@ const MAX_TABLE_SCAN_STEPS: usize = 64;
 const MAX_TABLE_FIELDS: usize = 64;
 /// Bytes of a key that take about as long to compare with others as going past an instruction.
 const KEY_BYTES_PER_STEP: usize = 64;
+/// Steps that a copied node or evidence ID counts for. This bounds the memory that the copies
+/// for one file take, not only the time.
+const COPIED_NODE_STEPS: usize = 4;
 
 /// What an instruction puts in a table from registers. Constants are in the instruction itself.
 pub(super) enum Stored {
@@ -160,6 +163,11 @@ impl<'a> BlockTables<'a> {
             }
             _ => None,
         };
+        // `CONCAT` calls `__concat` for a table, and leaves what that returns in the register.
+        if let Some((start, end)) = changed_in_place(inst) {
+            self.created_at
+                .retain(|register, _| !(start..=end).contains(register));
+        }
         for target in &inst.writes {
             match target {
                 EffectTarget::Register { index } => {
@@ -353,13 +361,13 @@ impl TableScan {
             _ => 0,
         };
         let work = |value: &StoredValue| {
-            // Forgetting a table in it later copies it.
-            let part = if value.has_table {
-                2
+            // Forgetting a table in it later copies it, and the copy stays for as long as the
+            // table is followed.
+            if value.has_table {
+                value.cost * COPIED_NODE_STEPS
             } else {
-                NODES_LOOKED_AT_PER_WORK
-            };
-            value.cost / part
+                value.cost / NODES_LOOKED_AT_PER_WORK
+            }
         };
         let (loaded, values) = match stored.get(&inst.pc) {
             Some(Stored::Field { key, value }) => (
@@ -613,6 +621,15 @@ impl TableScan {
                 };
             }
         } else {
+            if let Some((start, end)) = changed_in_place(inst) {
+                for register in start..=end {
+                    self.aliases.remove(register);
+                    self.newer_tables.remove(&register);
+                    if self.reachable_elsewhere {
+                        self.possible_aliases.insert(register);
+                    }
+                }
+            }
             for target in &inst.writes {
                 match target {
                     EffectTarget::Register { index } => {

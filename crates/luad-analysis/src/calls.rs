@@ -11,7 +11,7 @@ use luad_core::{EffectTarget, ProtoPath, SemanticInstruction, StableId, TypedOpe
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::call_frame::runs_functions_from;
+use crate::call_frame::{changed_in_place, runs_functions_from};
 use crate::closure_writes::ClosureWrites;
 use crate::value_view::{self, is_closure_binding};
 use crate::{
@@ -144,7 +144,9 @@ fn lowest_write(instruction: &SemanticInstruction) -> Option<u8> {
         }
         _ => None,
     });
-    written.chain(runs_functions_from(instruction)).min()
+    let changed = changed_in_place(instruction).map(|(start, _)| start);
+    let clobbered = runs_functions_from(instruction);
+    written.chain(changed).chain(clobbered).min()
 }
 
 /// The first and last instruction that can continue at each position other than from the

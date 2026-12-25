@@ -1040,6 +1040,15 @@ fn run_dataflow(
     }
 }
 
+fn is_overwritten(value: &OriginExpression) -> bool {
+    matches!(
+        value.kind,
+        OriginExpressionKind::Unknown {
+            reason: OriginUnknownReason::Overwritten,
+        }
+    )
+}
+
 fn nil_from(evidence: StableId) -> FlowValue {
     let nil = OriginExpressionKind::Literal {
         constant_id: None,
@@ -1172,8 +1181,8 @@ fn includes(all: &[StableId], part: &[StableId]) -> bool {
 /// A predecessor ending in an instruction whose write is conditional has two distinct
 /// out-states, and which one reaches this block is a property of the edge, not of the
 /// predecessor. Stops early, with a result that means nothing, once `work` is used up.
-/// `skip_states` holds the state for the one kind of edge that differs, where
-/// there is one; every other edge takes the ordinary out-state.
+/// `skip_states` holds the state for the one kind of edge that differs, where there is one;
+/// every other edge takes the ordinary out-state.
 fn meet_predecessors(
     block: &crate::BasicBlock,
     blocks: &[crate::BasicBlock],
@@ -1307,6 +1316,20 @@ fn meet_value(left: &FlowValue, right: &FlowValue, work: &ValueWork) -> FlowValu
             let is_same_loop = || left.counts == right.counts;
             if Arc::ptr_eq(&left.expression, &right.expression) && is_same_loop() {
                 return FlowValue::Origin(Arc::clone(known));
+            }
+            // Where ways out of a loop meet, its variables may hold anything. Nothing that a
+            // compiler writes reads them there, so only say that.
+            let is_loop_variable = |value: &OriginExpression| {
+                matches!(value.kind, OriginExpressionKind::LoopVariable { .. })
+            };
+            if (is_loop_variable(left) && is_overwritten(right))
+                || (is_overwritten(left) && is_loop_variable(right))
+            {
+                let known = if is_overwritten(left) { left } else { right };
+                if known.counts.is_none() {
+                    return FlowValue::Origin(Arc::clone(known));
+                }
+                return FlowValue::origin(OriginExpression::clone(known));
             }
             work.charge_compared(left.comparison_cost() + right.comparison_cost());
             if left.expression == right.expression && is_same_loop() {
