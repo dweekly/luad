@@ -17,10 +17,12 @@ const BUDGET_KIB: u32 = 384 * 1024;
 const OP_MOVE: u32 = 0;
 const OP_LOADK: u32 = 1;
 const OP_GETGLOBAL: u32 = 5;
+const OP_CONCAT: u32 = 21;
 const OP_JMP: u32 = 22;
 const OP_SETGLOBAL: u32 = 7;
 const OP_CALL: u32 = 28;
 const OP_RETURN: u32 = 30;
+const OP_TFORLOOP: u32 = 33;
 const OP_CLOSURE: u32 = 36;
 
 fn i_abx(op: u32, a: u32, bx: u32) -> u32 {
@@ -469,4 +471,45 @@ fn test_lists_of_values_with_a_long_history_are_not_copied_per_branch() {
         let bytes = luad_oracle::compile_source_lua51(&source, true).expect("compile");
         assert_commands("lists.luac", &bytes, BUDGET_KIB, 0, &[&["origins"]]);
     }
+}
+
+#[test]
+fn test_what_a_loop_goes_over_is_not_copied_per_variable_without_limit() {
+    // Loops with 245 variables each, over a state joined from 200 values.
+    let mut code = vec![i_abx(OP_GETGLOBAL, 0, 0)];
+    code.extend((1..=200).map(|register| i_abx(OP_LOADK, register, 0)));
+    code.push(i_abc(OP_CONCAT, 1, 1, 200));
+    for _ in 0..800 {
+        // The jump goes to the next instruction.
+        code.extend([i_abc(OP_TFORLOOP, 0, 0, 245), i_abx(OP_JMP, 0, 131_071)]);
+    }
+    let main = with_return(code);
+    let commands: [&[&str]; 2] = [&["origins", "-f", "json"], &["calls"]];
+    assert_commands(
+        "loop-variables.luac",
+        &chunk(function_with_registers(
+            250,
+            true,
+            &main,
+            &[string_constant(b"f")],
+            &[],
+        )),
+        BUDGET_KIB,
+        0,
+        &commands,
+    );
+}
+
+#[test]
+fn test_one_loop_does_not_copy_a_long_history_into_every_variable() {
+    let variables: Vec<_> = (0..180).map(|n| format!("v{n}")).collect();
+    let source = format!(
+        "local x, y = a, b {} {} for {} in f, x do sink(v1) end",
+        "y = x x = y ".repeat(700),
+        "x = x + x ".repeat(7),
+        variables.join(", ")
+    );
+    let bytes = luad_oracle::compile_source_lua51(&source, true).expect("compile");
+    let commands: [&[&str]; 2] = [&["origins", "-f", "json"], &["calls"]];
+    assert_commands("one-loop.luac", &bytes, SMALL_KIB, 0, &commands);
 }

@@ -13,6 +13,11 @@ is promoted to a supported tier and no interface carries a compatibility promise
   arguments when a later entry is itself a call, as in `f({a, g(b), c})`. They used to
   report `unsupported-value`, or `open-argument-window` when the last entry was a call. That
   last entry is now `open-result-window` and stands for any number of values.
+- `origins`, `calls`, `callers` and `export` describe the variables of `for` loops as a new
+  `loop-variable` kind that says what the loop goes over, such as the call to `ipairs(t)`, or
+  a numeric loop's start, limit and step. They used to report `overwritten`. A local variable
+  declared without a value at the start of a function is now `nil` instead of
+  `missing-definition`.
 - The commands that follow values through Lua 5.1 code (`callees`, `callgraph`, `origins`,
   `xrefs`, `callers`, `query` and `export`) are faster. `export` takes 0.03 s on LuCI's
   `util.lua`, where 0.6.0 took 0.2 s, and 0.1 s on a 166 KB file that took 3.4 s. The gain

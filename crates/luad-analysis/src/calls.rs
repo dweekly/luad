@@ -14,8 +14,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    analyze_chunk_callees, CallArgumentWindow, CallOriginFact, CalleeResolution, OriginExpression,
-    OriginExpressionKind, OriginLiteral, OriginUnknownReason, SymbolicPathBasis,
+    analyze_chunk_callees, CallArgumentWindow, CallOriginFact, CalleeResolution, LoopKind,
+    OriginExpression, OriginExpressionKind, OriginLiteral, OriginUnknownReason, SymbolicPathBasis,
 };
 
 /// Longest description in bytes. A cut description ends in `…`.
@@ -485,6 +485,31 @@ impl Describer<'_> {
                     self.push(&format!("<result {}>", result_index + 1));
                 }
             }
+            Kind::LoopVariable {
+                loop_kind: LoopKind::Numeric,
+                over,
+                ..
+            } => {
+                self.push("<number from ");
+                self.list(&over[..over.len().min(2)], " to ", |d, part| {
+                    d.value(part, depth);
+                });
+                let by_one = |step: &&OriginExpression| !matches!(&step.kind, Kind::Literal { value, .. } if matches!(value.render().as_str(), "1" | "1.0"));
+                if let Some(step) = over.get(2).filter(by_one) {
+                    self.push(" by ");
+                    self.value(step, depth);
+                }
+                self.push(">");
+            }
+            Kind::LoopVariable {
+                variable_index,
+                over,
+                ..
+            } => {
+                self.push(&format!("<item {} of ", variable_index + 1));
+                self.list(over, ", ", |d, part| d.value(part, depth));
+                self.push(">");
+            }
             Kind::Concat { parts } => self.list(parts, " .. ", |d, part| d.value(part, depth)),
             Kind::Table { entries } => {
                 self.push("{");
@@ -710,6 +735,7 @@ fn unnamed_reason(call: &Call<'_>, calls: &Calls<'_>) -> Option<String> {
         Kind::Parameter { .. } => Some("parameter".to_string()),
         Kind::Upvalue { .. } => Some("upvalue".to_string()),
         Kind::CallResult { .. } => Some("call-result".to_string()),
+        Kind::LoopVariable { .. } => Some("loop-variable".to_string()),
         Kind::Unknown { reason } => Some(kebab(reason)),
         _ => Some("other-value".to_string()),
     })
