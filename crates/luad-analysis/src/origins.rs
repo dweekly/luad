@@ -717,6 +717,11 @@ fn analyze_proto_tree(
         key_loads: &key_loads,
         captured,
         handed_tables: Some(&handed_tables),
+        loses_stack_top: crate::call_frame::can_lose_stack_top(
+            luad_dialect_lua51::is_lua51_profile(dialect),
+            &instructions,
+            &cfg,
+        ),
         limited: summary.exhausted,
         // Not if the file assigns something else to it.
         globals_are_an_upvalue: value_view::globals_are_an_upvalue(dialect)
@@ -819,7 +824,10 @@ fn run_dataflow(
     // Reused by `transfer`.
     let mut before = RegisterState::new();
     let frame_size = usize::from(proto.maxstacksize);
-    if frame_size > MAX_REGISTER_WINDOW || exceeds_state_slots(cfg, frame_size) {
+    if frame_size > MAX_REGISTER_WINDOW
+        || exceeds_state_slots(cfg, frame_size)
+        || captures.loses_stack_top
+    {
         return DataflowResult {
             in_states: vec![vec![]; cfg.blocks.len()],
             exhausted: true,

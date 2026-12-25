@@ -473,6 +473,7 @@ pub fn analyze_callees(
         key_loads: &key_loads,
         captured: IndexSet::default(),
         handed_tables: None,
+        loses_stack_top: crate::call_frame::can_lose_stack_top(true, instructions, cfg),
         limited: false,
         globals_are_an_upvalue: false,
     };
@@ -548,7 +549,7 @@ fn run_dataflow(
     // Reused by `transfer`.
     let mut before = RegisterState::new();
     let frame_size = entry_state.len();
-    if exceeds_state_slots(cfg, frame_size) {
+    if exceeds_state_slots(cfg, frame_size) || captures.loses_stack_top {
         return DataflowResult {
             in_states: vec![vec![]; cfg.blocks.len()],
             exhausted: true,
@@ -1799,6 +1800,11 @@ pub(crate) fn analyze_root_global_stores(
         key_loads: &key_loads,
         captured: IndexSet::default(),
         handed_tables: None,
+        loses_stack_top: crate::call_frame::can_lose_stack_top(
+            luad_dialect_lua51::is_lua51_profile(&chunk.dialect),
+            &instructions,
+            &cfg,
+        ),
         limited: summary.exhausted,
         globals_are_an_upvalue: globals_are_an_upvalue(&chunk.dialect),
     };
@@ -2115,6 +2121,11 @@ fn analyze_proto_tree(
         key_loads: &key_loads,
         captured: IndexSet::default(),
         handed_tables: None,
+        loses_stack_top: crate::call_frame::can_lose_stack_top(
+            luad_dialect_lua51::is_lua51_profile(dialect),
+            &instructions,
+            &cfg,
+        ),
         limited: summary.exhausted,
         globals_are_an_upvalue: globals_are_an_upvalue(dialect),
     };

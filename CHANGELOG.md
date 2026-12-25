@@ -91,7 +91,11 @@ is promoted to a supported tier and no interface carries a compatibility promise
   twice, or although another table holds it too.
 - In bytecode that `luac` would not write, two kinds of old value are no longer reported: one
   that string joining (`CONCAT`) had replaced, such as the name passed to `require` or a method's
-  object, and one that `LOADNIL` had cleared in a register below its first.
+  object, and one that `LOADNIL` had cleared in a register below its first. A function that can
+  reach a `TAILCALL` for a fixed number of results is not followed, and its values are
+  `analysis-limit`: what Lua calls after it can overwrite any register. With
+  `--link-convention luci-module-trusted-init`, such bytecode can no longer make luad link calls
+  to a module that the file doesn't declare.
 - `origins` no longer shows what a table held before something else may have changed it: a call
   that can reach it through a closure or another table, a write through a value loaded from
   elsewhere, or a write under an unknown key. What was computed from the table earlier, such as

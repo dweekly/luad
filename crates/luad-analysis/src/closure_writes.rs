@@ -62,6 +62,8 @@ pub(crate) struct Captures<'a, T> {
     /// The instructions that may hand a table of the function to a metamethod. The callee
     /// analysis leaves this out as well.
     pub(crate) handed_tables: Option<&'a BTreeSet<usize>>,
+    /// Whether later calls may overwrite any register. See `call_frame::can_lose_stack_top`.
+    pub(crate) loses_stack_top: bool,
     /// Whether a limit stopped the search for the closures that change variables.
     pub(crate) limited: bool,
 }

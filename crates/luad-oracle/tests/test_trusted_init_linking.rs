@@ -336,3 +336,62 @@ fn test_trusted_init_does_not_take_a_module_name_that_concat_replaced() {
     assert_eq!(link(&identity, &chunk), LinkStatus::Resolved);
     assert_ne!(link(&identity, &changed), LinkStatus::Resolved);
 }
+
+#[test]
+fn test_trusted_init_refuses_hand_written_code_that_does_not_declare_the_module() {
+    use luad_dialect_lua51::opcodes::{Opcode51 as Op, RawInstruction51 as Raw};
+    let source = "local a, b, c, d, e = iter, 'other', module, 'luci.sys', f function exec() end";
+    let status = |code: &[u32]| {
+        let (identity, mut chunk) = compiled("provider.luac", source);
+        let template = chunk.main_proto.instructions[0].clone();
+        let words = code.iter().enumerate().map(|(pc, &raw_word)| {
+            let mut word = template.clone();
+            word.id = luad_core::StableId::instruction(chunk.main_proto.path.clone(), pc);
+            (word.pc, word.raw_word) = (pc, raw_word);
+            word
+        });
+        chunk.main_proto.instructions = words.collect();
+        let chunks = [(identity, chunk), compiled("caller.luac", CALLER)];
+        let links = analyze_corpus_links(&chunks, LinkConvention::LuciModuleTrustedInit);
+        let mut links = links.into_iter();
+        let link = links.find(|link| link.caller_path == "caller.luac");
+        link.unwrap().status
+    };
+    // Constants in the order of the source.
+    let [iter, other, module, name, f, exec] = [0, 1, 2, 3, 4, 5];
+    let define = [
+        Raw::encode_iabx(Op::Closure, 0, 0),
+        Raw::encode_iabx(Op::SetGlobal, 0, exec),
+        Raw::encode_iabc(Op::Return, 0, 1, 0),
+    ];
+    let with = |start: &[u32]| [start, &define[..]].concat();
+
+    let plain = with(&[
+        Raw::encode_iabx(Op::GetGlobal, 0, module),
+        Raw::encode_iabx(Op::LoadK, 1, name),
+        Raw::encode_iabc(Op::Call, 0, 2, 1),
+    ]);
+    assert_eq!(status(&plain), LinkStatus::Resolved);
+    // The iterator is called with `other` in R(4), which stays there for `module`.
+    let iterator = with(&[
+        Raw::encode_iabx(Op::GetGlobal, 0, iter),
+        Raw::encode_iabx(Op::LoadK, 1, other),
+        Raw::encode_iabc(Op::LoadNil, 2, 2, 0),
+        Raw::encode_iabx(Op::LoadK, 4, name),
+        Raw::encode_iabc(Op::TForLoop, 0, 0, 1),
+        Raw::encode_iasbx(Op::Jmp, 0, 0),
+        Raw::encode_iabx(Op::GetGlobal, 3, module),
+        Raw::encode_iabc(Op::Call, 3, 2, 1),
+    ]);
+    assert_ne!(status(&iterator), LinkStatus::Resolved);
+    // A Lua function in `f` returns for this one, and `module` is never called.
+    let tail_call = with(&[
+        Raw::encode_iabx(Op::GetGlobal, 0, module),
+        Raw::encode_iabx(Op::LoadK, 1, name),
+        Raw::encode_iabx(Op::GetGlobal, 2, f),
+        Raw::encode_iabc(Op::TailCall, 2, 1, 0),
+        Raw::encode_iabc(Op::Call, 2, 0, 1),
+        Raw::encode_iabc(Op::Call, 0, 2, 1),
+    ]);
+    assert_ne!(status(&tail_call), LinkStatus::Resolved);
+}
