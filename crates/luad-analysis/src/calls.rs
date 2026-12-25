@@ -15,9 +15,9 @@ use crate::call_frame::{changed_in_place, runs_functions_from};
 use crate::closure_writes::ClosureWrites;
 use crate::value_view::{self, is_closure_binding};
 use crate::{
-    analyze_chunk_callees, analyze_chunk_origins, CallArgumentWindow, CallOriginFact,
-    CalleeResolution, CalleeUnresolvedReason, ControlFlowGraph, LoopKind, OriginExpression,
-    OriginExpressionKind, OriginLiteral, OriginUnknownReason, SymbolicPathBasis,
+    analyze_chunk_callees, CallArgumentWindow, CallOriginFact, CalleeResolution,
+    CalleeUnresolvedReason, ControlFlowGraph, LoopKind, OriginExpression, OriginExpressionKind,
+    OriginLiteral, OriginUnknownReason, SymbolicPathBasis,
 };
 
 /// Longest description in bytes. A cut description ends in `…`.
@@ -372,6 +372,32 @@ fn is_joined(expression: &OriginExpression) -> bool {
     }
 }
 
+/// Whether this is written with a minus sign in front.
+fn is_negative(expression: &OriginExpression) -> bool {
+    match &expression.kind {
+        OriginExpressionKind::Unary { operator, .. } => operator == "UNM",
+        OriginExpressionKind::Literal { value, .. } => {
+            number(value).is_some_and(f64::is_sign_negative)
+        }
+        _ => false,
+    }
+}
+
+/// Whether this has to be in parentheses to be called or looked into. As in Lua, that is all but
+/// a name, a lookup or a call: `(a .. b):find(c)` is not `a .. b:find(c)`.
+fn is_not_a_prefix(expression: &OriginExpression) -> bool {
+    use OriginExpressionKind as Kind;
+    matches!(
+        expression.kind,
+        Kind::Literal { .. }
+            | Kind::Prototype { .. }
+            | Kind::Table { .. }
+            | Kind::TableLiteral { .. }
+            | Kind::Concat { .. }
+            | Kind::Unary { .. }
+    )
+}
+
 fn is_constant(expression: &OriginExpression) -> bool {
     match &expression.kind {
         OriginExpressionKind::Literal { .. } => true,
@@ -484,8 +510,14 @@ impl Describer<'_> {
     }
 
     /// The values that a branch chooses between, each once. They are sorted, because their
-    /// order in the file depends on how the branches are laid out.
-    fn choice(&mut self, options: &[OriginExpression], depth: usize) {
+    /// order in the file depends on how the branches are laid out. Options that all read the
+    /// same are one value, in parentheses if `needs_parentheses` says so of any.
+    fn choice(
+        &mut self,
+        options: &[OriginExpression],
+        depth: usize,
+        needs_parentheses: &dyn Fn(&OriginExpression) -> bool,
+    ) {
         let before = std::mem::take(&mut self.out);
         let mut texts = Vec::new();
         for option in options {
@@ -499,6 +531,13 @@ impl Describer<'_> {
         texts.sort();
         texts.dedup();
         match &texts[..] {
+            [(only, _)]
+                if options
+                    .iter()
+                    .any(|option| self.is_grouped(option, needs_parentheses)) =>
+            {
+                self.push(&format!("({only})"));
+            }
             [(only, _)] => self.push(only),
             _ if self.comparing => {
                 self.push(&CHOICE_START.to_string());
@@ -578,59 +617,94 @@ impl Describer<'_> {
         }
     }
 
-    fn grouped(&mut self, expression: &OriginExpression, depth: usize, in_parentheses: bool) {
-        if in_parentheses {
+    /// Whether the description can take one more value, which this counts.
+    fn has_room(&mut self) -> bool {
+        if self.full {
+            return false;
+        }
+        let Some(left) = self.values.checked_sub(1) else {
+            self.push_cut();
+            return false;
+        };
+        self.values = left;
+        true
+    }
+
+    /// Whether `needs_parentheses` says so of the value as it is shown.
+    fn is_grouped(
+        &self,
+        expression: &OriginExpression,
+        needs_parentheses: &dyn Fn(&OriginExpression) -> bool,
+    ) -> bool {
+        match self.folded(expression) {
+            Some(value) => needs_parentheses(&OriginExpression {
+                kind: OriginExpressionKind::Literal {
+                    constant_id: None,
+                    value,
+                },
+                evidence: Vec::new(),
+            }),
+            None => needs_parentheses(expression),
+        }
+    }
+
+    /// A value inside a larger expression, in parentheses if `needs_parentheses` says so of it.
+    fn grouped(
+        &mut self,
+        expression: &OriginExpression,
+        depth: usize,
+        needs_parentheses: &dyn Fn(&OriginExpression) -> bool,
+    ) {
+        if let OriginExpressionKind::Alternatives { options } = &expression.kind {
+            if self.has_room() {
+                self.choice(options, depth, needs_parentheses);
+            }
+            return;
+        }
+        let is_grouped = self.is_grouped(expression, needs_parentheses);
+        if is_grouped {
             self.push("(");
         }
         self.value(expression, depth);
-        if in_parentheses {
+        if is_grouped {
             self.push(")");
         }
     }
 
-    /// A value that is called or looked into. As in Lua, all but a name, a lookup or a call has
-    /// to be in parentheses: `(a .. b):find(c)` is not `a .. b:find(c)`.
+    /// A value that is called or looked into.
     fn prefix(&mut self, expression: &OriginExpression, depth: usize) {
-        use OriginExpressionKind as Kind;
-        let needs = matches!(
-            expression.kind,
-            Kind::Literal { .. }
-                | Kind::Table { .. }
-                | Kind::TableLiteral { .. }
-                | Kind::Concat { .. }
-                | Kind::Unary { .. }
-        );
-        self.grouped(expression, depth, needs);
+        self.grouped(expression, depth, &is_not_a_prefix);
     }
 
     /// Values joined with `..`. Strings next to each other are shown as the one they make.
     fn joined(&mut self, parts: &[OriginExpression], depth: usize) {
         let both = |left: &_, right: &_| string(left).is_some() && string(right).is_some();
         let groups: Vec<_> = parts.chunk_by(both).collect();
-        self.list(&groups, " .. ", |d, group| match group {
-            [only] => d.value(only, depth),
-            strings => {
-                // `quoted` shows no more of it than this.
-                let bytes = strings
-                    .iter()
-                    .filter_map(string)
-                    .flat_map(|s| s.raw_bytes.iter());
-                let text: Vec<u8> = bytes.take(MAX_EXPRESSION + 4).copied().collect();
-                d.quoted(&LuaString::from_bytes(&text));
+        let mut left = groups.len();
+        self.list(&groups, " .. ", |d, group| {
+            left -= 1;
+            match group {
+                // Lua joins from the right, so only the last part can be a join of its own.
+                [only] if left > 0 => d.grouped(only, depth, &is_joined),
+                [only] => d.value(only, depth),
+                strings => {
+                    // `quoted` shows no more of it than this.
+                    let bytes = strings
+                        .iter()
+                        .filter_map(string)
+                        .flat_map(|s| s.raw_bytes.iter());
+                    let text: Vec<u8> = bytes.take(MAX_EXPRESSION + 4).copied().collect();
+                    d.quoted(&LuaString::from_bytes(&text));
+                }
             }
         });
     }
 
     fn value(&mut self, expression: &OriginExpression, depth: usize) {
         use OriginExpressionKind as Kind;
-        if self.full {
+        if !self.has_room() {
             return;
         }
-        let Some(left) = self.values.checked_sub(1) else {
-            self.push_cut();
-            return;
-        };
-        self.values = left;
         if let Some(number) = self.folded(expression) {
             return self.literal(&number);
         }
@@ -755,10 +829,11 @@ impl Describer<'_> {
                     "BNOT" => "~",
                     other => other,
                 });
-                let is_minus = |inner: &OriginExpression| matches!(&inner.kind, Kind::Unary { operator, .. } if operator == "UNM");
                 // `--` would start a comment.
-                let apart = operator == "UNM" && is_minus(operand);
-                self.grouped(operand, depth, apart || is_joined(operand));
+                let is_minus = operator == "UNM";
+                self.grouped(operand, depth, &|operand| {
+                    is_joined(operand) || is_minus && is_negative(operand)
+                });
             }
             Kind::Binary {
                 operator,
@@ -767,8 +842,11 @@ impl Describer<'_> {
             } => {
                 self.push("(");
                 // Only `^` binds more tightly than what stands before a value.
-                let signed = operator == "POW" && matches!(left.kind, Kind::Unary { .. });
-                self.grouped(left, depth, signed || is_joined(left));
+                let is_power = operator == "POW";
+                self.grouped(left, depth, &|left| {
+                    let has_operator = matches!(left.kind, Kind::Unary { .. }) || is_negative(left);
+                    is_joined(left) || is_power && has_operator
+                });
                 self.push(match operator.as_str() {
                     "ADD" => " + ",
                     "SUB" => " - ",
@@ -784,10 +862,10 @@ impl Describer<'_> {
                     "SHR" => " >> ",
                     other => other,
                 });
-                self.grouped(right, depth, is_joined(right));
+                self.grouped(right, depth, &is_joined);
                 self.push(")");
             }
-            Kind::Alternatives { options } => self.choice(options, depth),
+            Kind::Alternatives { options } => self.choice(options, depth, &|_| false),
             // The last entry of a table that takes every result of a call.
             Kind::Unknown {
                 reason: OriginUnknownReason::OpenResultWindow,
@@ -1178,7 +1256,7 @@ fn list(
     mut marked: Option<&mut Vec<String>>,
 ) -> CallListing {
     let callees = analyze_chunk_callees(chunk);
-    let origins = analyze_chunk_origins(chunk);
+    let origins = crate::origins::analyze_origins_with_callees(chunk);
     let origins: HashMap<&StableId, &CallOriginFact> = origins
         .prototypes
         .iter()

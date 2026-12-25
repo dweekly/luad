@@ -9,7 +9,7 @@ use super::{
     any_part, bounded_expression, contains_table, count_operands, expression_operand,
     expression_size, first_cutoff, forget_tables, is_table, number_key, origin_from_flow,
     origin_literal, proto_from_instruction, register_operand, retained_nodes, unknown,
-    ArgumentBudget, FlowValue, OriginExpression, OriginExpressionKind, OriginLiteral,
+    ArgumentBudget, FlowValue, NumberKey, OriginExpression, OriginExpressionKind, OriginLiteral,
     OriginUnknownReason, TableLiteralField, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES,
     NODES_LOOKED_AT_PER_WORK,
 };
@@ -77,6 +77,12 @@ pub(super) struct BlockTables<'a> {
     /// The tables asked for so far, by the position of their `NEWTABLE`. Each goes on from
     /// where the last question about it stopped.
     scans: BTreeMap<usize, TableScan>,
+    /// The tables that something else got, which may have given them a metatable.
+    shared: BTreeSet<usize>,
+    /// For each table that is not shared, the tables stored in it.
+    holds: BTreeMap<usize, Vec<usize>>,
+    /// Where each table was first handed to an instruction that can run a metamethod with it.
+    handed_over: BTreeMap<usize, usize>,
 }
 
 impl<'a> BlockTables<'a> {
@@ -94,6 +100,117 @@ impl<'a> BlockTables<'a> {
             stored: BTreeMap::new(),
             listed: BTreeMap::new(),
             scans: BTreeMap::new(),
+            shared: BTreeSet::new(),
+            holds: BTreeMap::new(),
+            handed_over: BTreeMap::new(),
+        }
+    }
+
+    /// Note that `table`, and with it every table stored in it, is within reach of other code.
+    /// `handed_over` says that the instruction at that position can run such code right away.
+    fn share(&mut self, table: usize, handed_over: Option<usize>) {
+        let mut tables = vec![table];
+        while let Some(table) = tables.pop() {
+            if let Some(pc) = handed_over {
+                self.handed_over.entry(table).or_insert(pc);
+            }
+            self.shared.insert(table);
+            tables.extend(self.holds.remove(&table).unwrap_or_default());
+        }
+    }
+
+    /// Put the tables in `registers` in the one in `target`. A table without a metatable just
+    /// holds them. Any other may have a `__newindex`, which a `SETLIST` does not look for.
+    fn hold(&mut self, inst: &SemanticInstruction, target: u8, registers: IndexSet) {
+        let outer = self.created_at.get(&target).copied();
+        let outer = outer.filter(|table| !self.shared.contains(table));
+        let stored: Vec<usize> = self.tables_in(registers).collect();
+        match outer {
+            Some(outer) => self.holds.entry(outer).or_default().extend(stored),
+            None => {
+                let runs = (inst.mnemonic != "SETLIST").then_some(inst.pc);
+                for table in stored {
+                    self.share(table, runs);
+                }
+            }
+        }
+    }
+
+    fn tables_in(&self, registers: IndexSet) -> impl Iterator<Item = usize> + '_ {
+        let held = self.created_at.iter();
+        held.filter(move |(register, _)| registers.contains(**register))
+            .map(|(_, table)| *table)
+    }
+
+    /// Follow which tables other code can reach after `inst`.
+    fn follow_sharing(&mut self, inst: &SemanticInstruction) {
+        if self.created_at.is_empty() {
+            return;
+        }
+        let one = |register: Option<u8>| {
+            register.map_or_else(IndexSet::default, |r| IndexSet::range(r, r))
+        };
+        let mut read = IndexSet::default();
+        for target in &inst.reads {
+            read = read.union(match target {
+                EffectTarget::Register { index } => one(Some(*index)),
+                EffectTarget::RegisterRange { start, end } => IndexSet::range(*start, *end),
+                EffectTarget::RegisterRangeToTop { start } => IndexSet::range(*start, u8::MAX),
+                _ => IndexSet::default(),
+            });
+        }
+        let mut reachable = IndexSet::default();
+        let mut handed_over = Some(inst.pc);
+        match inst.mnemonic.as_str() {
+            // These call nothing for a table that has no metatable.
+            "MOVE" | "TEST" | "TESTSET" | "NOT" | "LEN" => {}
+            "SETTABLE" | "SETLIST" => {
+                let target = register_operand(inst, 0);
+                let mut stored = IndexSet::default();
+                if inst.mnemonic == "SETLIST" {
+                    stored = read;
+                    stored.remove(target.unwrap_or(0));
+                } else {
+                    for position in 1..=2 {
+                        stored = stored.union(one(register_operand(inst, position)));
+                    }
+                }
+                if let Some(target) = target {
+                    self.hold(inst, target, stored);
+                }
+            }
+            "GETTABLE" | "SELF" => {
+                // The table read from may give out one that it holds.
+                let source = register_operand(inst, 1).and_then(|r| self.created_at.get(&r));
+                let held = source.and_then(|table| self.holds.remove(table));
+                for table in held.unwrap_or_default() {
+                    self.share(table, None);
+                }
+                reachable = one(register_operand(inst, 2));
+            }
+            "SETUPVAL" | "RETURN" => {
+                reachable = read;
+                handed_over = None;
+            }
+            _ if runs_functions_from(inst).is_some() => {
+                let first = match inst.mnemonic.as_str() {
+                    "CALL" | "TAILCALL" | "TFORLOOP" | "TFORCALL" => register_operand(inst, 0),
+                    _ => runs_functions_from(inst),
+                };
+                let above = first.map_or_else(IndexSet::default, |r| IndexSet::range(r, u8::MAX));
+                reachable = above.union(self.closure_writes.registers_captured_at(inst.pc));
+                handed_over = None;
+            }
+            _ => reachable = read,
+        }
+        if is_close(inst) {
+            let kept = self.closure_writes.registers_captured_at(inst.pc);
+            for table in self.tables_in(kept).collect::<Vec<_>>() {
+                self.share(table, None);
+            }
+        }
+        for table in self.tables_in(reachable).collect::<Vec<_>>() {
+            self.share(table, handed_over);
         }
     }
 
@@ -155,6 +272,7 @@ impl<'a> BlockTables<'a> {
         if let Some(stored) = stored {
             self.stored.insert(inst.pc, stored);
         }
+        self.follow_sharing(inst);
         let destination = register_operand(inst, 0);
         let table = match inst.mnemonic.as_str() {
             "NEWTABLE" => Some(self.position),
@@ -227,6 +345,8 @@ impl<'a> BlockTables<'a> {
                         self.closure_writes,
                         &created.id,
                     );
+                    // A metamethod may have changed any field, or how later ones are written.
+                    scan.lost |= self.handed_over.get(&created_at) == Some(&inst.pc);
                 }
             }
             scan.next += 1;
@@ -278,7 +398,7 @@ struct TableScan {
     /// Fields that hold a table, in the order of the writes.
     nested: Vec<(OriginLiteral, usize)>,
     /// By value, the number that each numeric key was last written as.
-    number_keys: BTreeMap<u64, OriginLiteral>,
+    number_keys: BTreeMap<NumberKey, OriginLiteral>,
     /// Whether an instruction other than a `SETLIST` wrote a field.
     seen_settable: bool,
 }
@@ -777,11 +897,7 @@ impl TableScan {
         }
         if more {
             // The others may replace any entry from here on.
-            #[allow(clippy::cast_precision_loss)]
-            let next = position as f64;
-            let replaced = |key: &OriginLiteral| {
-                number_key(key).is_some_and(|number| f64::from_bits(number) >= next)
-            };
+            let replaced = |key: &OriginLiteral| matches!(number_key(key), Some(NumberKey::Whole(number)) if number >= position);
             self.fields.retain(|key, _| !replaced(key));
             self.nested.retain(|(key, _)| !replaced(key));
             self.incomplete = true;

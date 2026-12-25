@@ -768,3 +768,15 @@ fn test_loop_variables_can_be_found_by_kind() {
     assert_eq!(code, Some(0));
     assert_eq!(records.last().expect("summary")["total_records"], 2);
 }
+
+#[test]
+fn test_describing_the_called_values_for_calls_takes_nothing_from_origins() {
+    let double = "f = f + f ".repeat(8);
+    let calls = "if r then return f() end ".repeat(3_000);
+    let source = format!("local r, f = r, x {double} {calls} sink('x')");
+    let (code, records) = json_lines(&source, &["origins", "--format", "jsonl"]);
+    assert_eq!(code, Some(0));
+    let mut origins = records.iter().filter(|r| r["record_type"] == "origin");
+    let last = origins.next_back().expect("a call").to_string();
+    assert!(last.contains(r#""display":"x""#), "{last}");
+}

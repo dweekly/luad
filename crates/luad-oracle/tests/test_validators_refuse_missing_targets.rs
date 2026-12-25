@@ -432,3 +432,34 @@ fn an_open_count_needs_an_open_call_or_vararg_right_before_it() {
         }
     }
 }
+
+/// Every version refuses a jump that skips what sets the stack top for the next instruction.
+#[test]
+fn no_jump_goes_past_what_leaves_open_values() {
+    // The JMP after the test goes past `h()`, to the first word of `f(...)`.
+    let source = "local a = ... if a then h() end f(...)";
+    for (version, compile, validate) in CHECKS {
+        let chunk = compile(source);
+        let is_refused = |chunk: &Chunk| {
+            let (_, diagnostics) = validate(chunk);
+            let mut found = diagnostics.iter();
+            found.any(|found| {
+                found.code.ends_with("-OPEN-001") && found.message.contains("JMP at PC")
+            })
+        };
+        assert!(!is_refused(&chunk), "{version}");
+        // f, its open VARARG and the call itself are two words further on.
+        let step = if matches!(version, "5.4" | "5.5") {
+            7
+        } else {
+            14
+        };
+        let refused = (0..chunk.main_proto.instructions.len()).filter(|&pc| {
+            let mut changed = chunk.clone();
+            let word = &mut changed.main_proto.instructions[pc].raw_word;
+            *word = word.wrapping_add(2 << step);
+            is_refused(&changed)
+        });
+        assert_eq!(refused.count(), 1, "{version}");
+    }
+}

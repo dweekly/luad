@@ -1,6 +1,6 @@
 //! Which local variables a call may use or change through a closure that captured them.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use luad_core::{EffectTarget, ProtoPath, SemanticInstruction, TypedOperand};
 
@@ -59,6 +59,9 @@ pub(crate) struct Captures<'a, T> {
     /// The registers that any closure of the function keeps. The callee analysis leaves it
     /// empty, because it does not follow tables.
     pub(crate) captured: IndexSet,
+    /// The instructions that may hand a table of the function to a metamethod. The callee
+    /// analysis leaves this out as well.
+    pub(crate) handed_tables: Option<&'a BTreeSet<usize>>,
     /// Whether a limit stopped the search for the closures that change variables.
     pub(crate) limited: bool,
 }

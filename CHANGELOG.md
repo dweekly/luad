@@ -51,11 +51,7 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - `validate` refuses a `CALL`, `TAILCALL`, `RETURN` or `SETLIST` that takes every value up to
   the stack top, as in `f(g())`, without an open call or `VARARG` right before it. Lua then
   counts to wherever an earlier call left the top, so luad can't tell which values are taken.
-- `callees`, `callgraph` and `origins` no longer describe a register by its old value after a
-  `CONCAT` joined it. Lua joins values in their own registers. Compiled code doesn't read
-  them again, but altered code can.
-- Lua 5.1's `LOADNIL` with its last register below its first sets that last register, as in
-  Lua. luad said that it sets none. No compiler writes that either.
+  It also refuses a jump to one of these, past the instruction that supplies the values.
 - `validate --strict` no longer refuses Lua 5.3 and 5.5 functions that use more than 250
   registers. Those versions allow up to 255, though the 5.3 compiler stops at 254.
 - `cfg`, `xrefs`, `query` and `diff` no longer say that a good Lua 5.2, 5.3 or 5.5 file "failed
@@ -91,6 +87,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - `origins` no longer reports a field written after another function could reach the table, as in
   `setmetatable(t, mt) t.a = 1 f(t)`. A `__newindex` can store something else, so luad could be
   wrong. In 665 ordinary scripts that leaves out the contents of 3 tables in 33,399 calls.
+- `origins` no longer shows what a table held before an operation that could give it to another
+  value's metamethod, such as `other.k = t`, `other[t]` or `other + t`. In the same scripts, 6
+  more calls have a table without its contents.
 - `origins` leaves out `incomplete` for a table that is fully known although a field was written
   twice, or although another table holds it too.
 - In bytecode that `luac` would not write, two kinds of old value are no longer reported: one

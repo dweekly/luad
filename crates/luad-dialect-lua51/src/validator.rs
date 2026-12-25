@@ -186,6 +186,24 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                 .with_source(inst.source.clone()),
             );
         }
+        let target = raw.jump_target(pc);
+        let reached = target.and_then(|target| proto.instructions.get(target));
+        let reached = reached.map(RawInstruction51::from_word);
+        if let (Some(target), Some(taker)) = (target, reached.filter(|r| r.takes_open_values())) {
+            diags.push(
+                Diagnostic::error(
+                    "L51-OPEN-001",
+                    DiagnosticCategory::Instruction,
+                    inst.id.clone(),
+                    format!(
+                        "{} at PC {pc} goes to the {} at PC {target}, which takes every value up to the stack top, without the instruction before it that sets that top",
+                        op.name(),
+                        taker.opcode.map_or("instruction", |op| op.name()),
+                    ),
+                )
+                .with_source(inst.source.clone()),
+            );
+        }
         // Conditional skip checks
         let is_conditional_skip = match op {
             Opcode51::Eq
