@@ -732,6 +732,7 @@ What to know about the result:
 - The last lines say how many calls look the same but have a part that `luad` can't tell, such as
   an argument `a == b` or a table that changed after it was made. A change there goes unseen.
   `-f json` lists these calls under `partly_known`.
+- In `f(a == 1 and "x" or "y")` only `"x"` and `"y"` are compared, not the condition that chooses.
 - `luad` can't tell two captured variables apart, the variables of two loops over the same values,
   or two functions of the file with the same parameters and constants. If one was swapped for the
   other, that goes unseen.

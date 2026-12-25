@@ -243,6 +243,12 @@ fn a_function_that_only_one_file_has_can_be_any_other() {
     let new = "local function used(x) return x + 112 end on(used)";
     let [certain, ..] = counts(old, new);
     assert_eq!(certain, 0);
+    // Calls to two of them are not one call in two places.
+    let old = "local function a(x) local n = 25 return x + n * 8 end
+        local function b(x) local m = 30 return x + m * 10 end if q then a(1) else b(1) end";
+    let new = "local function a(x) return x + 200 end local function b(x) return x + 300 end
+        local g = a if not q then g = b end g(1)";
+    assert!(compare(old, new).fewer_places.is_empty());
 }
 
 #[test]
@@ -257,8 +263,18 @@ fn a_chosen_function_is_called_like_any_other() {
 
 #[test]
 fn what_a_condition_compares_is_not_known() {
-    let old = "assert(type(x) == 'string')";
-    assert_eq!(counts(old, &old.replace("string", "number")), [0, 0, 1]);
+    for old in [
+        "assert(type(x) == 'string')",
+        "assert(x and type(x) == 'string')",
+    ] {
+        let found = compare(old, &old.replace("string", "number"));
+        let listed: Vec<_> = found
+            .partly_known
+            .iter()
+            .map(|c| &c.expression[..7])
+            .collect();
+        assert_eq!(listed, ["assert("]);
+    }
 }
 
 #[test]

@@ -187,7 +187,24 @@ fn forms_of(parts: &[Part<'_>]) -> Vec<Form> {
     forms
 }
 
-fn forms(marked: &str) -> Vec<Form> {
+/// Whether one of the values can be `true` or `false`. A condition such as `a == b` gives that, and
+/// what it compares is not known.
+fn has_condition(parts: &[Part<'_>]) -> bool {
+    parts.iter().any(|part| {
+        let Part::Choice(options) = part else {
+            return false;
+        };
+        let has = |value| {
+            let is_value =
+                |parts: &[Part<'_>]| matches!(parts, [Part::Text(text)] if *text == value);
+            options.iter().any(|(_, parts)| is_value(parts))
+        };
+        has("true") && has("false") || options.iter().any(|(_, parts)| has_condition(parts))
+    })
+}
+
+/// The forms of a call, and whether it has a condition.
+fn forms(marked: &str) -> (Vec<Form>, bool) {
     // A cut description can end inside a choice. What is chosen there is not known.
     let mut open = Vec::new();
     for (at, mark) in marked.char_indices() {
@@ -207,7 +224,8 @@ fn forms(marked: &str) -> Vec<Form> {
         }
         None => marked,
     };
-    forms_of(&parts(&mut text, &mut 0))
+    let parts = parts(&mut text, &mut 0);
+    (forms_of(&parts), has_condition(&parts))
 }
 
 /// How a form is shown.
@@ -448,11 +466,7 @@ impl File {
         let mut left = MAX_FORM_BYTES;
         let mut calls = Vec::new();
         let visited: Result<(), ()> = visit_comparable_calls(chunk, numbers, |mut call| {
-            let marked = std::mem::take(&mut call.marked);
-            // `a == b` is one of these. What it compares is not known.
-            let condition = format!("{CHOICE_START}false{CHOICE_NEXT}true{CHOICE_END}");
-            let has_condition = marked.contains(&condition);
-            let forms = forms(&marked);
+            let (forms, has_condition) = forms(&std::mem::take(&mut call.marked));
             let bytes: usize = forms.iter().map(|form| form.text.len()).sum();
             left = left
                 .checked_sub(bytes + call.expression.len() + BYTES_PER_CALL)
@@ -604,7 +618,13 @@ pub fn compare_calls(old: &Chunk, new: &Chunk) -> CallComparison {
     (comparison.only_new, comparison.unsure_new, _) = compare(&new, &old_index);
     let mut seen = HashSet::new();
     for (call, forms, _) in &old.calls {
-        for form in forms {
+        // Functions that only one file has read the same, so calls to two of them can look like one
+        // call in two places.
+        let other_function = format!("function{UNKNOWN}");
+        for form in forms
+            .iter()
+            .filter(|form| !form.text.contains(&other_function))
+        {
             let old_places = old_index.all[&form.text[..]];
             let new_places = new_index.all.get(&form.text[..]).copied().unwrap_or(0);
             if new_places == 0 || new_places >= old_places || !seen.insert(&form.text) {
@@ -633,17 +653,16 @@ mod tests {
     #[test]
     fn every_choice_gives_a_form() {
         let texts =
-            |marked| -> Vec<String> { forms(marked).into_iter().map(|form| form.text).collect() };
+            |marked| -> Vec<String> { forms(marked).0.into_iter().map(|form| form.text).collect() };
         let text = "f(\u{1}a\u{2}g(\u{1}b\u{2}c\u{3})\u{3}, d)";
         assert_eq!(texts(text), ["f(a, d)", "f(g(b), d)", "f(g(c), d)"]);
         // Cut inside a choice.
         assert_eq!(texts("f(\u{1}a\u{2}b"), [format!("f({UNKNOWN}")]);
         // Too many.
         let choice = "\u{1}a\u{2}b\u{3}".repeat(7);
-        assert_eq!(forms(&choice).len(), 64);
-        assert!(forms(&choice)
-            .iter()
-            .all(|form| form.text.ends_with(UNKNOWN)));
+        let forms = forms(&choice).0;
+        assert_eq!(forms.len(), 64);
+        assert!(forms.iter().all(|form| form.text.ends_with(UNKNOWN)));
     }
 
     #[test]
