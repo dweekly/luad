@@ -553,7 +553,11 @@ loads a compiled file. Loading is all those checks cover: `luac -l` also prints 
 and crashes on a loadable file that lists only some of them. Compilers don't write such files.
 
 Whole numbers that OpenWrt's compiler stored as integers become floating-point numbers of
-the same value. A file has no faithful copy, and `convert` exits 4, when it holds an integer
+the same value. That compiler stores `1.0` as a float and `1` as an integer, unless one
+function has both, which then share whichever form the compiler stored first. The copy holds the same number for
+either, so a decompiler can show `1`. `convert` counts the whole numbers stored as floats that
+would have fit a 32-bit integer; larger ones can also lose their `.0` in decompiled source.
+A file has no faithful copy, and `convert` exits 4, when it holds an integer
 beyond 2^53, uses numbers that aren't 8 bytes wide, or was built for integer-only
 arithmetic. It also exits 4 when Lua 5.1.5 would refuse to load the copy, which can happen to
 a file that `validate` passes: Lua's loader has rules about code that never runs. An existing

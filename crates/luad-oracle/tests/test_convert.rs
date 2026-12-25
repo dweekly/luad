@@ -614,3 +614,40 @@ fn folders_that_differ_in_case_stay_apart() {
     assert!(convert(&from, &to, &[]).status.success());
     assert!(to.join("A/x").exists() && to.join("a/x").exists());
 }
+
+/// OpenWrt's compiler keeps `1.0` apart from `1`, and the standard format cannot.
+#[test]
+fn whole_numbers_stored_as_floats_are_mentioned() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("files");
+    std::fs::create_dir(&from).unwrap();
+    let stock = compile_source_lua51("return 1.5, 2, 4294967296", true).unwrap();
+    let (vendor, _) = vendor_build(&stock, false);
+    let at = vendor.windows(8).position(|w| w == 1.5f64.to_le_bytes());
+    let mut whole = vendor.clone();
+    whole[at.unwrap()..][..8].copy_from_slice(&1f64.to_le_bytes());
+    std::fs::write(from.join("whole"), whole).unwrap();
+    let mut other = vendor;
+    other[at.unwrap()..][..8].copy_from_slice(&(-0f64).to_le_bytes());
+    std::fs::write(from.join("other"), other).unwrap();
+    for (name, expected) in [
+        (
+            "files/whole",
+            Some("Whole numbers stored as floats though they fit an integer, like 1.0: 1."),
+        ),
+        ("files/other", None),
+        (
+            "files",
+            Some("Whole numbers stored as floats though they fit an integer, like 1.0, are in 1 file."),
+        ),
+    ] {
+        let to = dir.path().join(name.replace('/', "-") + ".out");
+        let result = convert(&dir.path().join(name), &to, &[]);
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert_eq!(result.status.code(), Some(0), "{text}");
+        match expected {
+            Some(expected) => assert!(text.contains(expected), "{text}"),
+            None => assert!(!text.contains("1.0"), "{text}"),
+        }
+    }
+}
