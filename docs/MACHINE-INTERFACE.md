@@ -52,12 +52,14 @@ Available schema names are:
 - `cfg`
 - `callees`
 - `callgraph`
+- `callers`
 - `calls`
 - `origins`
 - `xrefs`
 - `query`
 - `analysis`
 - `diff`
+- `diff-calls`
 - `capabilities`
 - `manifest`
 - `export`
@@ -166,7 +168,7 @@ The following outcome rules apply at the process boundary:
 | Input/output failure | 3 | Empty, except a framed batch export described below |
 | Unsupported, unrecognized, or ambiguous input format | 4 | Empty, except a framed batch export described below |
 | Analysis limit that may have left something out (`ANA-LIMIT-003` to `ANA-LIMIT-005`) | 5 | Complete output of what was found, with a warning on stderr |
-| Resource ceiling reached | 5 | Empty, except a bounded export that reports truncation, and `inspect`, `disasm`, `explain` or `validate` when only validation hit its diagnostic limit. After `CORE-LIMIT-005`, `explain` and `disasm --effects` print nothing |
+| Resource ceiling reached | 5 | Empty, except a bounded export that reports truncation, and `inspect`, `disasm`, `explain` or `validate` when only validation hit its diagnostic limit. After `CORE-LIMIT-005`, `explain` and `disasm --effects` print nothing. `export` and `query --input-list` skip a file that is too large to read and exit 1 if no other file succeeds |
 | Internal defect | 6 | No result may be trusted |
 
 A chunk fails validation when it has an error-severity diagnostic. `inspect`, `disasm` and
@@ -255,7 +257,7 @@ offsets still describe the whole file, and `detection_evidence` records the skip
 
 `--strict` requests fail-fast parsing or stricter validation where exposed. Without `--strict`, parsing is permissive where recovery is implemented. Strict and permissive interpretations can produce different object trees; persistent references must therefore include parse interpretation, not only input SHA-256.
 
-Default resource ceilings are part of `ResourceLimits` and may evolve before 1.0. Limit failures return exit code 5 rather than attempting an unbounded allocation or traversal. Besides per-prototype bounds, `max_total_instructions` (default 2,000,000) charges every prototype's declared code size to one chunk-wide budget before allocation; crossing it is `CORE-LIMIT-004`. The functions, instructions, constants, upvalues and debug entries of one file may need about 1 GB of memory together; past that it is `CORE-LIMIT-006`. On Lua 5.4, repeated `CLOSURE` instructions may add at most 100,000 captures to the analysis of one file; past that it is `CORE-LIMIT-005`.
+Default resource ceilings are part of `ResourceLimits` and may evolve before 1.0. Limit failures return exit code 5 rather than attempting an unbounded allocation or traversal; `export` and `query --input-list` skip a file that reaches one while it is read, and go on with the next. Besides per-prototype bounds, `max_total_instructions` (default 2,000,000) charges every prototype's declared code size to one chunk-wide budget before allocation; crossing it is `CORE-LIMIT-004`. The functions, instructions, constants, upvalues and debug entries of one file may need about 1 GB of memory together; past that it is `CORE-LIMIT-006`. On Lua 5.4, repeated `CLOSURE` instructions may add at most 100,000 captures to the analysis of one file; past that it is `CORE-LIMIT-005`.
 
 ## Stable IDs
 
@@ -1210,8 +1212,8 @@ It cannot prove sequence ordering, terminal completion, aggregate counters or id
 joins across records.
 
 Each requested input produces exactly one terminal `file_end` status: `succeeded` for a
-complete recognized chunk, `skipped` for readable source or unsupported/malformed
-formats, and `failed` when input, a selected fact family, or an internal required export analysis cannot
+complete recognized chunk, `skipped` for readable source, unsupported/malformed
+formats or a file that reaches a safety limit while it is read, and `failed` when input, a selected fact family, or an internal required export analysis cannot
 complete. Duplicate paths are processed per occurrence. Every non-success is
 path-qualified in both its records and stderr.
 `export_end` is the completeness marker and reports `files_processed`,
@@ -1242,8 +1244,9 @@ Stream framing uses:
   `files_skipped`, `files_failed`, and `total_matches`.
 
 Input files are processed in order and duplicate paths are preserved. Uncompiled Lua source
-text, corrupted bytecode, or unsupported dialects produce explicit `skipped` outcomes with
-diagnostics. Unreadable or missing files produce `failed` outcomes. No skipped or failed
+text, corrupted bytecode, unknown formats and files that reach a safety limit while they are read
+produce explicit `skipped` outcomes with diagnostics. Unreadable or missing files, and files of a
+Lua version that `query` does not support, such as 5.3, produce `failed` outcomes. No skipped or failed
 file becomes an apparently clean zero-match result.
 
 Predicate syntax errors fail closed immediately with exit code 2 (`UsageError`) and empty stdout

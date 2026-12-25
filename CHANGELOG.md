@@ -5,8 +5,10 @@ is promoted to a supported tier and no interface carries a compatibility promise
 
 ## Unreleased
 
-- `calls` lists every call to a function you name, such as `os.execute`, across files and
-  whole folders of Lua 5.1 and 5.4 bytecode. Each line shows the arguments in Lua terms, following
+## 0.7.0 — 2026-12-25
+
+- `luad calls FOLDER --to os.execute` lists the calls to a function you name in every compiled
+  Lua 5.1 and 5.4 file of a folder. Each line shows the arguments in Lua terms, following
   local variables, string building and the results of other calls. It says how many calls
   have a function it couldn't name, how many an analysis limit may have affected, and how many
   LuaJIT files it skipped. `luad schema calls` prints the schema of its JSONL.
@@ -17,10 +19,10 @@ is promoted to a supported tier and no interface carries a compatibility promise
   arguments when a later entry is itself a call, as in `f({a, g(b), c})`. They used to
   report `unsupported-value`, or `open-argument-window` when the last entry was a call. That
   last entry is now `open-result-window` and stands for any number of values.
-- `origins`, `calls`, `callers` and `export` describe the variables of `for` loops as a new
+- `origins`, `callers` and `export` describe the variables of `for` loops as a new
   `loop-variable` kind that says what the loop goes over, such as the call to `ipairs(t)`, or
   a numeric loop's start, limit and step. They used to report `overwritten`.
-- luad reads big-endian files of every supported Lua version, such as those in VLC packages
+- luad reads big-endian files of every Lua version it reads, such as those in VLC packages
   for s390x, PowerPC and older MIPS systems. The same program gives the same answers in either
   byte order, and `convert` writes a little-endian copy of a Lua 5.1 one. Before, luad refused
   them.
@@ -34,13 +36,14 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - Source citations of Lua 5.1, 5.2, 5.3 and 5.5 instructions name the opcode's case in
   `lvm.c`, as on 5.4. The line numbers they gave before were wrong.
 - Validation reports more damage in Lua 5.2, 5.3 and 5.5 files: extended instructions without
-  their extension, captures of variables that don't exist, register numbers over 255 and
-  string constants without a value. On 5.5 it also checks that arithmetic is followed by its
-  metamethod instruction, and that stored constants and table sizes are possible.
+  their extension, captures of variables that don't exist and string constants without a
+  value. On 5.2 and 5.3 it also reports register numbers over 255. On 5.5 it also checks that
+  arithmetic is followed by its metamethod instruction, and that stored constants and table sizes are possible.
 - `validate` refuses instructions that use more registers than their function has. On Lua 5.4 it
   checked one register of each instruction and only warned. On 5.2 and 5.3, `CALL`, `TAILCALL`,
-  `TFORCALL` and `SETLIST` could go one register too far, and on 5.5 `SETLIST` and `VARARG`
-  weren't checked. `cfg`, `xrefs` and `query` refuse such Lua 5.4 files too.
+  `TFORCALL` and `SETLIST` could go one or two registers too far, and on 5.5 `SETLIST` and `VARARG`
+  weren't checked. The other commands that
+  analyze instructions, such as `cfg`, `xrefs`, `query` and `export`, refuse such Lua 5.4 files too.
 - `validate` refuses Lua 5.4 and 5.5 files with a `VARARGPREP` anywhere but at the start of a
   function with variable arguments. No compiler writes that, and the function would lose its
   registers there, so what luad said of them could be wrong. It also refuses a function with
@@ -57,19 +60,23 @@ is promoted to a supported tier and no interface carries a compatibility promise
   It also refuses a jump to one of these, past the instruction that supplies the values.
 - `validate --strict` no longer refuses Lua 5.3 and 5.5 functions that use more than 250
   registers. Those versions allow up to 255, though the 5.3 compiler stops at 254.
-- `cfg`, `xrefs`, `query` and `diff` no longer say that a good Lua 5.2, 5.3 or 5.5 file "failed
-  validation checks". They say that the command doesn't support its Lua version.
+- Given a good Lua 5.2, 5.3 or 5.5 file, `cfg`, `xrefs`, `query`, `diff` and `convert` no longer
+  say that it "failed validation checks". They say that the command doesn't support its Lua
+  version. `query --input-list` still says that validation failed.
 - On damaged Lua 5.4 files, `companion_pc` in `disasm` links two instructions only when their
   opcodes form a pair. It linked `LOADKX` or a metamethod instruction to any neighbor.
 - `disasm -f json` no longer labels the upvalue number of Lua 5.4 `GETUPVAL`, `SETUPVAL`,
   `GETTABUP` and `SETTABUP` as a register.
-- The commands that follow values through Lua 5.1 code (`callees`, `callgraph`, `origins`,
+- On Lua 5.1, the commands that follow values through code (`callees`, `callgraph`, `origins`,
   `xrefs`, `callers`, `query` and `export`) are faster. `export` takes 0.03 s on LuCI's
   `util.lua`, where 0.6.0 took 0.2 s, and 0.1 s on a 166 KB file that took 3.4 s. The gain
   grows with the number of functions: on a file of 4,000 small ones, `export` went from 24 s
   to 0.3 s. `origins` on 250 loops in a row went from 17 s to 0.2 s, and on
   12,800 `elseif` branches from 25 s to 0.3 s. Long runs of calls no longer make it slow either:
   4,000 in a row took 69 s and now take 0.3 s.
+- On Lua 5.4, `xrefs` and `export` now follow values too, so they take about twice as long on
+  ordinary files: 0.06 s instead of 0.04 s for `export` on a 50 KB file. On a file built to be
+  hard to analyze they can stop at a limit (exit 5) where 0.6.0 finished.
 - The same commands need far less memory on small hostile files. On a 400 KB file of 100,000
   tiny blocks, `origins` went from 2.6 GB to about 150 MB. On a 96 KB file that stores and
   calls one global name 8,000 times, `export` went from 2 GB to about 60 MB.
@@ -77,7 +84,7 @@ is promoted to a supported tier and no interface carries a compatibility promise
   luad could not follow is reported as `analysis-limit`. When a limit may have left something
   out of a list, the command says so and exits 5: `ANA-LIMIT-003` for parameter fields,
   `ANA-LIMIT-004` for the targets of calls, and `ANA-LIMIT-005` for `query` on
-  `origin.kind`. No limit was reached by the ordinary files we tried.
+  `origin.kind`. `calls` instead prints how many calls a limit may have affected and exits 0.
   One of the limits is for a whole file: `origins` takes 1 s on an 81 KB file of 40 functions
   with 48 nested loops each, where 0.6.0 took over 40 s.
   Strings count toward the limits. A 620 KB file that passes one 500 KB string to 10,000
@@ -87,8 +94,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - `callers` uses less memory on many files: searching 655 ordinary files takes 22 MB instead of
   133 MB. Files with very long strings or lists of constants can take twice as long.
 - luad refuses a file whose contents would need more than about 1 GB of memory, with
-  `CORE-LIMIT-006` and exit 5. An 8 MB file of empty constants took 1 GB in every command, and
-  a larger one could take many times that.
+  `CORE-LIMIT-006`. Commands that read one file exit 5. `export`,
+  `calls` and `query --input-list` leave the file out, say so and go on with the others. An 8 MB
+  file of empty constants took 1 GB in every command, and a larger one could take many times that.
 - An invalid string reference in a Lua 5.5 file exits 1, and a string over the length limit
   exits 5. They were the wrong way round.
 - `origins` treats values that change inside a loop differently: it gives up on one register at
@@ -126,10 +134,6 @@ is promoted to a supported tier and no interface carries a compatibility promise
   `{"-n", timeout = 5}`, and tables inside such tables. They used to report `unsupported-value`.
 - `origins` describes lists of tables that look alike, such as `{{1, 2}, {3, 4}}`, which it
   gave up on before. Writing to a new table no longer makes it forget others that look the same.
-- Together, these changes to `origins` affect 1,286 of 87,320 arguments in 655 ordinary files.
-  Of these, 449 were unknown and now have at least part of a description, and 144 had one and
-  are now unknown, most of them because an inner function may have changed the value. The other
-  693 differ in detail, reason or evidence.
 - A chain of more than 24 field names, such as `p.a.b.c`, now gives `ANA-LIMIT-003` in `origins`
   and `export` when it starts at a parameter. The rest of the chain was left out silently.
 - `require` of a name longer than 1,024 bytes, counted with its escapes, no longer gives its

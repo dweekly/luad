@@ -679,9 +679,7 @@ independently.
 Decompilers can drop or change code without saying so. To check one, compile its source and
 compare the calls in both files, with their arguments. `original.luac` is the file you
 decompiled, and `decompiled.lua` is what came back. This works on Lua 5.1 and, with `luac5.4`,
-on 5.4. `diff --calls` isn't in 0.6.0. Until the next release,
-[build luad from source](../../README.md#install) or use the
-[check for 0.6.0](#the-check-with-luad-060) below.
+on 5.4. `diff --calls` needs luad 0.7.0 or later.
 
 ```bash
 luac5.1 -s -o rebuilt.luac decompiled.lua && luad diff --calls original.luac rebuilt.luac
@@ -729,9 +727,12 @@ What to know about the result:
 
 - No difference isn't proof that nothing was lost. Only calls and their arguments are compared,
   not their order, assignments, conditions or return values.
-- The last lines say how many calls look the same but have a part that `luad` can't tell, such as
+- If there are any, the last lines say how many calls look the same but have a part that `luad` can't tell, such as
   an argument `a == b` or a table that changed after it was made. A change there goes unseen.
   `-f json` lists these calls under `partly_known`.
+- `f("a") f("b")` rewritten as `f(c and "a" or "b")` isn't listed either. Only the totals show
+  it: `Compared 2 calls with 1`.
+- `f(g())` and `f((g()))` look the same, though the second passes on only one value.
 - In `f(a == 1 and "x" or "y")` or `f(a == 1 and x)` only the values are compared, not the
   condition that chooses between them.
 - `luad` can't tell two captured variables apart, the variables of two loops over the same values,
@@ -754,24 +755,3 @@ Lua 5.1, 37 files had calls that only the original makes. For 950 of the scripts
 call on purpose, and the check reported each of them. When we changed a string or number in one
 call of 728 scripts, it listed 690. The others were nearly all in comparisons such as
 `assert(type(x) == "string")`.
-
-### The check with luad 0.6.0
-
-This compares which functions are called and in how many places, not their arguments, and only
-on Lua 5.1. Each line is a call that the original makes in more places than the decompiled
-source does:
-
-```bash
-calls() { luad callees "$1" | sed -E 's/^[^)]* R\([0-9]+\) //; s/ \[[^[]*$//' | sort; }
-luac5.1 -s -o rebuilt.luac decompiled.lua &&
-  diff <(calls original.luac) <(calls rebuilt.luac) | grep '^<'
-```
-
-- Where `luad` can't tell which function is called, it prints a reason such as
-  `unresolved:DynamicKey`, and only the number for each reason is compared.
-- A lost call goes unseen if the decompiled source has an extra one with the same name. Leave out
-  `| grep '^<'` to see those too.
-- A line such as `< proto:0/1` is a call to a function in the same file. `luad` numbers those
-  functions, so when the decompiler leaves one out, calls to later ones can show up too.
-- On 13 LuCI files decompiled with unluac-rs, one of 1,017 calls was listed, and it was a lookup
-  written another way.

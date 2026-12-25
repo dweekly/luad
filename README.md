@@ -29,7 +29,7 @@ For your own scripts, `luad` gives each file's instructions, constants and calls
 where each one sits in the original bytes. It's a Rust command-line tool and library, written
 without `unsafe` code. It doesn't decompile, so you still need a decompiler for source code.
 
-## Status: 0.6.0, experimental
+## Status: 0.7.0, experimental
 
 This is an early release of a tool built for fun. It works and gives real answers on
 real firmware, but no Lua version is officially supported yet, and you shouldn't base
@@ -126,7 +126,7 @@ luad disasm chunk.luac --raw --effects      # faithful listing with byte provena
 luad validate chunk.luac --strict           # structural and VM-invariant checks
 luad explain chunk.luac 'proto:0:pc:3'      # explain one instruction
 luad export firmware/*.lua --format jsonl   # deterministic batch export
-luad calls rootfs/ --to os.execute          # calls to a function, with arguments (not in 0.6.0)
+luad calls rootfs/ --to os.execute          # calls to a function, with arguments
 luad convert chunk.luac -o copy.luac        # a copy that decompilers can read
 luad convert rootfs/ -o copies/             # the same for a whole folder
 luad diagnostics L51-REG-SPAN-001           # look up a diagnostic code
@@ -149,13 +149,12 @@ proto:0/1:pc:13 CALL     R(2)
 `proto:0/1:pc:13` is instruction 13 of the main code's second function, and `parameter[1]` is
 that function's second parameter. `luad callers nft-qos.luac --proto 0/1` shows who calls it. When `luad` can't tell
 which function is called, or where a value comes from, it gives the reason. `callees` and
-`origins` work on Lua 5.1 and 5.4, `callers` on 5.1 only.
+`origins` work on Lua 5.1 and 5.4, and `callers` only on 5.1.
 
 ### List such calls in a whole firmware
 
 `luad calls` lists the calls to functions you name, in a file or a whole folder, each with its
-arguments on one line. It isn't in 0.6.0: until the next release,
-[build luad from source](#install).
+arguments on one line. These are three of the lines it prints:
 
 ```console
 $ luad calls rootfs/ --to os.execute --to io.popen --to exec
@@ -179,8 +178,7 @@ luac5.1 -s -o rebuilt.luac decompiled.lua && luad diff --calls original.luac reb
 It lists the calls that only one of the files makes, but not harmless rewriting such as one call
 written in both branches of an `if`.
 [This recipe](docs/examples/RECIPES.md#14-check-a-decompilers-source-against-the-original) has
-an example, says what the check misses, and has a version for 0.6.0, which doesn't have
-`diff --calls`. No difference isn't proof that the source is right.
+an example and says what the check misses. No difference isn't proof that the source is right.
 
 ### Decompile a router's Lua
 
@@ -215,13 +213,16 @@ Not every command supports every output format:
 |---|:--:|:--:|:--:|
 | `inspect`, `disasm`, `explain` | yes | yes | yes |
 | `cfg`, `xrefs`, `query`, `diff` | yes | yes | yes |
+| `callees`, `callgraph`, `callers`, `origins` | yes | yes | yes |
+| `diff --calls` | yes | yes | no |
 | `validate` | yes | yes | no |
 | `diagnostics` | yes | yes | no |
 | `calls` | yes | no | yes |
 | `convert` | yes | no | no |
 | `export` | no | no | **jsonl only** |
 
-`export` is the batch interface and only writes JSONL, one record per line.
+`export` is the batch interface and only writes JSONL, one record per line. So does
+`query --input-list`.
 
 The repository includes precompiled test files, so you can try it without a Lua
 compiler:
@@ -313,16 +314,16 @@ spells out the assumption.
 
 The callee and argument-origin analysis throws away a call frame's temporary values
 before it keeps a call's results. It also refuses to use a captured value that might be
-stale across overlapping calls, or a generic `for` loop's control variables. Ordinary
+stale across overlapping calls. For a loop variable, `origins` says what the loop goes over,
+not which value the variable has in a given pass. Ordinary
 live locals, new definitions and the results of literal `require` calls keep their
 facts, except that a call discards the value of a local that an inner function may have
 changed. The [call-frame tests](crates/luad-oracle/tests/test_symbolic_callees_lua51.rs)
 show the cases. All of these are static facts that hold only under the normal Lua VM
-calling rules and luad's assumptions about name lookup. Changes made from C, through
-reflection or the debug library aren't covered. For metamethods, only what they might do to
+calling rules and luad's assumptions about name lookup. Changes made from C, or through
+reflection or the debug library, aren't covered. For metamethods, only what they might do to
 a table that the function made is.
-Capture analysis can also get less precise after a closed-over variable's register is
-reused. None of these records promise that a call actually happens at run time.
+None of these records promise that a call actually happens at run time.
 
 A few embedded formats can't be told apart from the header alone. luad marks its choice
 `inferred` when it settles on TP-Link's opcode numbering or OpenTX's constant types. A file
@@ -346,10 +347,10 @@ includes instruction facts, so it reports these files as failed; asking for a
 fact type that a version doesn't have does the same. When sorting files from mixed Lua
 versions, use the `--facts` list above. The analysis commands refuse these versions outright.
 
-Regression tests cover the fixes made through 0.6.0 to layout handling, operands, which
+Regression tests cover the fixes made through 0.7.0 to layout handling, operands, which
 files get analyzed, caller attribution and malformed input. They don't prove every instruction is
 interpreted correctly or that every vendor layout works. The
-[changelog](CHANGELOG.md#060--2026-12-24) has release details.
+[changelog](CHANGELOG.md#070--2026-12-25) has release details.
 
 `luad` also doesn't extract firmware, decompile, rebuild source, judge whether
 something is exploitable, or keep notes between runs. Other tools do those jobs, and
@@ -357,8 +358,8 @@ something is exploitable, or keep notes between runs. Other tools do those jobs,
 
 A small file can still need far more memory than its size. In our tests, a 4 MB file that
 holds nothing but a million calls took 180 MB in `disasm`, 1.4 GB in `callees` and
-`origins`, and 1.8 GB in `export`. Output can also be far larger than the input, because each
-instruction repeats the constant it uses: a 124 KB file made `origins -f json` write 7.7 GB.
+`origins`, and about 2 GB in `export` and `calls`. Output can also be far larger than the input, because each
+instruction repeats the constant it uses: a 124 KB file made `disasm -f json` write 1.6 GB.
 Run luad under time, memory and output limits on files you don't trust.
 
 "Valid" from `luad validate` means the file fits the selected format and passes the
@@ -378,7 +379,7 @@ luad schema chunk
 If you're writing code against luad, read
 [docs/MACHINE-INTERFACE.md](docs/MACHINE-INTERFACE.md) for exit codes, which IDs stay
 stable and across what, what happens when output is cut short, and what goes to stdout versus stderr.
-Schemas have version numbers, but as of 0.6.0 none of them is promised to stay
+Schemas have version numbers, but as of 0.7.0 none of them is promised to stay
 compatible.
 
 [docs/examples/RECIPES.md](docs/examples/RECIPES.md) has recipes for combining
@@ -408,11 +409,11 @@ delete the document in the same change and update this index.
 
 | Document | Purpose | Fresh as of | Revalidate or delete when |
 |---|---|---:|---|
-| [`README.md`](README.md) | What luad is, installation, current limitations, first workflows, and the documentation index. | 2026-12-24 | Public scope, known analysis defects, support status, setup, workflows, or the documentation set changes. |
-| [`luad-inspect skill`](.agents/skills/luad-inspect/SKILL.md) | Instructions for coding agents: find calls, check decompiled source, convert files and trace strings. | 2026-12-24 | Commands, their output, supported Lua versions or recipe 14 change. |
+| [`README.md`](README.md) | What luad is, installation, current limitations, first workflows, and the documentation index. | 2026-12-25 | Public scope, known analysis defects, support status, setup, workflows, or the documentation set changes. |
+| [`luad-inspect skill`](.agents/skills/luad-inspect/SKILL.md) | Instructions for coding agents: find calls, check decompiled source, convert files and trace strings. | 2026-12-25 | Commands, their output, supported Lua versions or recipe 14 change. |
 | [`AGENTS.md`](AGENTS.md) | Binding instructions, bounded implementation scope, completeness discipline, and safety constraints. | 2026-10-22 | Development workflow, proof policy, current priority, or repository invariants change. |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Crate responsibilities, representations, completeness and context boundaries, and evidence layers. | 2026-10-22 | Crates, ownership, effect completeness, identity/context boundaries, or evidence layers change. |
-| [`CHANGELOG.md`](CHANGELOG.md) | Backward-facing record of released and unreleased user-visible changes. | 2026-12-24 | Every user-visible change or release; never use it as a forward plan. |
+| [`CHANGELOG.md`](CHANGELOG.md) | Backward-facing record of released and unreleased user-visible changes. | 2026-12-25 | Every user-visible change or release; never use it as a forward plan. |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributor verification commands, test taxonomy, fixture provenance, and definition of done. | 2026-10-22 | Toolchain, test commands, gates, fixture policy, or contribution workflow changes. |
 | [`PRD.md`](PRD.md) | Community and firmware users, factual-composition requirements, scope, and release outcomes. | 2026-10-22 | Target users, workflows, factual boundary, prior-art claims, or product requirements change. |
 | [`ROADMAP.md`](ROADMAP.md) | Ordered outcomes for reliable answers, the firmware consumer, public workflows, outside utility trials, announcement, and stabilization. | 2026-12-24 | A milestone closes, user evidence changes priorities, or scope, dependencies, release boundaries, or stop conditions change. |
@@ -424,14 +425,14 @@ delete the document in the same change and update this index.
 | [`docs/EMBEDDED-FIRMWARE-REQUIREMENTS.md`](docs/EMBEDDED-FIRMWARE-REQUIREMENTS.md) | Present factual-tool requirements derived from the TP-Link/OpenWrt reverse-engineering use case. | 2026-10-20 | New corpus evidence changes target authority, fact boundaries, or workflows, or all unique requirements move into the PRD. |
 | [`docs/TRIALS.md`](docs/TRIALS.md) | Outside-trial kit: participant roles, inputs to hand over, pre-registered questions with hashed answer keys, and what to record. | 2026-11-22 | A trial is run, the trial inputs or questions change, or roadmap D closes. |
 | [`docs/PRIOR-ART-AND-CORPORA.md`](docs/PRIOR-ART-AND-CORPORA.md) | Dated executed comparisons and source observations, corpus candidates, provenance, and research leads. | 2026-12-24 | A comparison is executed, a cited project/profile changes, or a candidate corpus is selected; source checks do not refresh older experiments. |
-| [`docs/MACHINE-INTERFACE.md`](docs/MACHINE-INTERFACE.md) | Machine formats, identities, schemas, limits, completion, current analysis caveats, and exit behavior. | 2026-12-24 | Public commands, schemas, known limitations, identities, diagnostics, or completion/exit contracts change. |
+| [`docs/MACHINE-INTERFACE.md`](docs/MACHINE-INTERFACE.md) | Machine formats, identities, schemas, limits, completion, current analysis caveats, and exit behavior. | 2026-12-25 | Public commands, schemas, known limitations, identities, diagnostics, or completion/exit contracts change. |
 | [`docs/TPLINK-ARCHER-PROFILE.md`](docs/TPLINK-ARCHER-PROFILE.md) | TP-Link Archer opcode order, its published source and hashes, and what the profile changes in output. | 2026-12-24 | The profile changes, TP-Link publishes a different order, or the profile is retired. |
 | [`docs/RELEASING.md`](docs/RELEASING.md) | Release policy, packaging, publication, release posts, and rollback. | 2026-12-24 | Release targets, qualification lifecycle, package platforms, publication or blog procedure, compatibility, signing/checksum policy, ownership, or rollback changes. |
 | [`docs/LUA51-LNUM32-CANDIDATE.md`](docs/LUA51-LNUM32-CANDIDATE.md) | Archived verification and firmware-handoff guide for the immutable, non-promoting Lua 5.1 LNUM32 RC1 artifact. | 2026-08-27 | RC1 evidence is retired, its retained artifacts become unverifiable, or a new LNUM32 candidate guide replaces it. |
 | [`examples/export_reader/README.md`](examples/export_reader/README.md) | Bounded capture and schema/context/completion verification before consuming corpus facts. | 2026-10-23 | Reader behavior, bundle format, dependencies, limits, verified profiles, or commands change. |
 | [`tests/corpus/luci-23.05/NOTICE.md`](tests/corpus/luci-23.05/NOTICE.md) | Provenance, license and per-file SHA-256 of the unmodified LuCI subset used for source-checked caller answers. | 2026-10-23 | A vendored file, the upstream commit or the license changes, or the corpus is retired. |
 | [`tests/corpus/luci-22.03/NOTICE.md`](tests/corpus/luci-22.03/NOTICE.md) | Provenance, license and SHA-256 of the unmodified LuCI 22.03 `util.lua` used to test release comparison. | 2026-10-23 | The vendored file, its upstream commit or the license changes, or the comparison corpus is retired. |
-| [`docs/examples/RECIPES.md`](docs/examples/RECIPES.md) | Practical command-line and composition recipes for consuming machine JSON and JSONL output. | 2026-12-24 | Machine interface envelopes, export records, CLI subcommands, or external handoff guidance change. |
+| [`docs/examples/RECIPES.md`](docs/examples/RECIPES.md) | Practical command-line and composition recipes for consuming machine JSON and JSONL output. | 2026-12-25 | Machine interface envelopes, export records, CLI subcommands, or external handoff guidance change. |
 | [`docs/reviews/2026-08-25-roadmap-review.md`](docs/reviews/2026-08-25-roadmap-review.md) | Archived point-in-time roadmap and release-readiness critique retained as planning provenance, not current status. | 2026-08-27 | Delete only when its planning provenance is intentionally retired; never revalidate it as current release evidence. |
 
 ## Contributing
