@@ -374,7 +374,7 @@ fn count_matches(version: &str, file: &str, query: &str) -> u64 {
 fn queries_find_the_same_facts_as_on_lua51() {
     for (file, query, expected) in [
         ("hello", "callee.path == \"print\"", 1),
-        ("tables", "callee.status == \"resolved-path\"", 1),
+        ("tables", "callee.path == \"setmetatable\"", 1),
         ("closures", "call.target == \"proto:0/0\"", 1),
         ("closures", "origin.kind == \"literal\"", 2),
         ("tables", "origin.argument.index == 1", 1),
