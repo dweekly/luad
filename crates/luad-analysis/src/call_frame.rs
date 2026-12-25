@@ -1,6 +1,6 @@
 //! Analysis lifetime invalidation, separate from encoded instruction result writes.
 
-use luad_core::{EffectTarget, SemanticInstruction, TypedOperand};
+use luad_core::{SemanticInstruction, TypedOperand};
 
 /// First register whose pre-instruction value cannot be retained across this call.
 ///
@@ -29,11 +29,4 @@ pub(crate) fn invalidation_start(instruction: &SemanticInstruction) -> Option<u8
         }
         _ => None,
     }
-}
-
-pub(crate) fn may_clobber(instruction: &SemanticInstruction, target: &EffectTarget) -> bool {
-    matches!(
-        (invalidation_start(instruction), target),
-        (Some(start), EffectTarget::Register { index }) if start <= *index
-    )
 }

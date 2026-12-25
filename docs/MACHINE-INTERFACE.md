@@ -554,7 +554,11 @@ loads a compiled file. Loading is all those checks cover: `luac -l` also prints 
 and crashes on a loadable file that lists only some of them. Compilers don't write such files.
 
 Whole numbers that OpenWrt's compiler stored as integers become floating-point numbers of
-the same value. A file has no faithful copy, and `convert` exits 4, when it holds an integer
+the same value. That compiler stores `1.0` as a float and `1` as an integer, unless one
+function has both, which then share whichever form the compiler stored first. The copy holds the same number for
+either, so a decompiler can show `1`. `convert` counts the whole numbers stored as floats that
+would have fit a 32-bit integer; larger ones can also lose their `.0` in decompiled source.
+A file has no faithful copy, and `convert` exits 4, when it holds an integer
 beyond 2^53, uses numbers that aren't 8 bytes wide, or was built for integer-only
 arithmetic. It also exits 4 when Lua 5.1.5 would refuse to load the copy, which can happen to
 a file that `validate` passes: Lua's loader has rules about code that never runs. An existing
@@ -614,6 +618,10 @@ open windows, unsupported boundaries, and limits remain explicit.
 Relations through global stores share a budget for the evidence they copy from those stores.
 A relation past the budget keeps its result and is marked `evidence_incomplete: true`; it cites
 the one store without the instructions behind the stored value, or none of several stores.
+
+Cross-chunk links have such a budget for the evidence they copy from the index of modules, for
+each calling file. A link past it keeps its status and target and is marked
+`evidence_incomplete: true`; it cites only the instructions at the calling site.
 
 When a limit stops an analysis, what depends on it is unknown for the same reason, also in the
 functions nested inside. `callees`, `callgraph` and `origins` give the reason with each call: it
@@ -815,6 +823,10 @@ not come from the parameter. It is also set when a constant key is read or writt
 field of the parameter that a limit left unknown: its path is more than 24 keys long, or its key
 is a captured value that a limit hides. If a limit stopped the search for the variables that
 inner functions change, any table that a limit left unknown counts.
+
+The work of following values is limited for each function and for the whole file. Once the file
+reaches its limit, the functions after that point stop as described above, and those before it
+keep their facts.
 
 One file also has a budget for the arguments it reports. A call past that budget still lists
 its arguments, each `unknown` with the reason `analysis-limit`. Past another 500,000 such

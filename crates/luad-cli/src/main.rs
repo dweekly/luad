@@ -394,11 +394,42 @@ fn looks_like_text(bytes: &[u8]) -> bool {
     !start.starts_with(b"\x1b") && (start.starts_with(b"--") || is_text && !start.contains(&0))
 }
 
+/// Whether this is LuaJIT bytecode, which can also follow a `#!` line.
+fn is_luajit(bytes: &[u8]) -> bool {
+    let mut code = bytes;
+    if bytes.starts_with(b"#") {
+        let line = bytes.iter().position(|&byte| byte == b'\n');
+        code = line.map_or(&[], |end| &bytes[end + 1..]);
+    }
+    code.starts_with(b"\x1bLJ")
+}
+
+/// Why luad doesn't read a file that is neither text nor any kind of official bytecode, to
+/// follow the file's name.
+fn unread_reason(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.is_empty() {
+        Some("is empty")
+    } else if is_luajit(bytes) {
+        Some("is LuaJIT bytecode, which luad doesn't read")
+    } else {
+        None
+    }
+}
+
+/// Why a file in a batch could not be read, with what to do instead when it is a folder.
+fn unreadable_reason(path: &str) -> &'static str {
+    if std::path::Path::new(path).is_dir() {
+        "is a folder; list the files in it for --input-list instead"
+    } else {
+        "failed to read input file"
+    }
+}
+
 /// What a file with no known Lua header most likely is, to follow an error about its format.
 fn unknown_format_hint(bytes: &[u8]) -> &'static str {
     if bytes.is_empty() {
         ": the file is empty"
-    } else if bytes.starts_with(b"\x1bLJ") {
+    } else if is_luajit(bytes) {
         ": this is LuaJIT bytecode, which luad doesn't read"
     } else if looks_like_text(bytes) {
         ": this looks like plain text, such as Lua source, not compiled Lua"
@@ -2172,7 +2203,7 @@ fn handle_batch_query(
                     available_fact_count: 0,
                 };
                 render::print_json_line(&end_rec, writer)?;
-                eprintln!("error: {path_str}: failed to read input file");
+                eprintln!("error: {path_str}: {}", unreadable_reason(path_str));
                 continue;
             }
         };
@@ -2197,7 +2228,7 @@ fn handle_batch_query(
                     interpretation: None,
                 };
                 render::print_json_line(&start_rec, writer)?;
-                let is_source = looks_like_text(&bytes);
+                let is_source = looks_like_text(&bytes) && unread_reason(&bytes).is_none();
                 let (diag, msg) = if is_source {
                     let msg = format!("'{path_str}' looks like plain text, such as Lua source, not compiled Lua; compile Lua source with luac first");
                     let diag = Diagnostic::error(
@@ -2207,8 +2238,13 @@ fn handle_batch_query(
                         msg.clone(),
                     );
                     (diag, msg)
-                } else if parse_code == ExitCode::UnsupportedFormat {
-                    let msg = format!("Unknown or unsupported bytecode format: '{path_str}'");
+                } else if parse_code == ExitCode::UnsupportedFormat
+                    || unread_reason(&bytes).is_some()
+                {
+                    let msg = match unread_reason(&bytes) {
+                        Some(reason) => format!("'{path_str}' {reason}"),
+                        None => format!("Unknown or unsupported bytecode format: '{path_str}'"),
+                    };
                     let mut diag = Diagnostic::error(
                         "PARSE-UNKNOWN-001",
                         DiagnosticCategory::Parse,
@@ -2244,7 +2280,9 @@ fn handle_batch_query(
                     "PARSE-SOURCE-001" => {
                         "looks like plain text, such as Lua source, not compiled Lua"
                     }
-                    "PARSE-UNKNOWN-001" => "unknown or unsupported bytecode format",
+                    "PARSE-UNKNOWN-001" => {
+                        unread_reason(&bytes).unwrap_or("unknown or unsupported bytecode format")
+                    }
                     _ => "failed to parse Lua bytecode chunk",
                 };
                 let parse_identity = InputIdentity {
@@ -2465,6 +2503,7 @@ fn handle_convert(args: &ConvertArgs, writer: &mut impl io::Write) -> io::Result
     }
     let dialect = chunk.dialect.clone();
     let has_trailing_bytes = chunk.trailing_bytes.is_some();
+    let whole_floats = luad_dialect_lua51::whole_number_floats(&chunk);
     let copy = match luad_dialect_lua51::write_stock_chunk_lua51(chunk, args.size_t) {
         Ok(copy) => copy,
         Err(error) => {
@@ -2487,6 +2526,12 @@ fn handle_convert(args: &ConvertArgs, writer: &mut impl io::Write) -> io::Result
     )?;
     if has_trailing_bytes {
         writeln!(writer, "Left out the bytes after the end of the chunk.")?;
+    }
+    if whole_floats > 0 {
+        writeln!(
+            writer,
+            "Whole numbers stored as floats though they fit an integer, like 1.0: {whole_floats}. A decompiler can leave out the .0, because stock Lua 5.1 stores 1 and 1.0 alike."
+        )?;
     }
     Ok(ExitCode::Success)
 }
@@ -3115,7 +3160,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     available_fact_count: 0,
                 };
                 render::print_json_line(&end_rec, writer)?;
-                eprintln!("error: {path_str}: failed to read input file");
+                eprintln!("error: {path_str}: {}", unreadable_reason(path_str));
                 continue;
             }
         };
@@ -3140,7 +3185,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     interpretation: None,
                 };
                 render::print_json_line(&start_rec, writer)?;
-                let is_source = looks_like_text(&bytes);
+                let is_source = looks_like_text(&bytes) && unread_reason(&bytes).is_none();
                 let (diag, msg) = if is_source {
                     let msg = format!("'{path_str}' looks like plain text, such as Lua source, not compiled Lua; compile Lua source with luac first");
                     let diag = Diagnostic::error(
@@ -3150,8 +3195,13 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                         msg.clone(),
                     );
                     (diag, msg)
-                } else if parse_code == ExitCode::UnsupportedFormat {
-                    let msg = format!("Unknown or unsupported bytecode format: '{path_str}'");
+                } else if parse_code == ExitCode::UnsupportedFormat
+                    || unread_reason(&bytes).is_some()
+                {
+                    let msg = match unread_reason(&bytes) {
+                        Some(reason) => format!("'{path_str}' {reason}"),
+                        None => format!("Unknown or unsupported bytecode format: '{path_str}'"),
+                    };
                     let mut diag = Diagnostic::error(
                         "PARSE-UNKNOWN-001",
                         DiagnosticCategory::Parse,
@@ -3187,7 +3237,9 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     "PARSE-SOURCE-001" => {
                         "looks like plain text, such as Lua source, not compiled Lua"
                     }
-                    "PARSE-UNKNOWN-001" => "unknown or unsupported bytecode format",
+                    "PARSE-UNKNOWN-001" => {
+                        unread_reason(&bytes).unwrap_or("unknown or unsupported bytecode format")
+                    }
                     _ => "failed to parse Lua bytecode chunk",
                 };
                 let parse_identity = InputIdentity {

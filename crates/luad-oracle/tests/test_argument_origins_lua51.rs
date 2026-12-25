@@ -2823,6 +2823,26 @@ fn a_full_table_still_takes_a_new_value_for_a_known_field() {
 }
 
 #[test]
+fn a_long_run_of_calls_does_not_reach_a_limit() {
+    // Each call gets a value and a table from before the first call.
+    let calls = "f(p, t) ".repeat(6_000);
+    let source = format!("local f, p = ... local t = {{}} t.x = 'old' {calls}");
+    let chunk = luad_oracle::compile_and_parse_lua51(&source, false).expect("compile");
+    let analysis = analyze_chunk_origins(&chunk);
+    let calls = &analysis.prototypes[0].calls;
+    assert_eq!(calls.len(), 6_000);
+    let kinds = |call: usize| match &calls[call].argument_window {
+        CallArgumentWindow::Fixed { arguments } => {
+            assert!(!format!("{arguments:?}").contains("Limit"), "{call}");
+            root_kind(&arguments[1].origin)
+        }
+        CallArgumentWindow::Open { .. } => panic!("fixed window"),
+    };
+    assert_eq!(kinds(0), "table-literal");
+    assert_eq!([kinds(1), kinds(5_999)], ["unknown", "unknown"]);
+}
+
+#[test]
 fn a_loop_in_one_of_many_branches_decides_what_they_join_to() {
     let changed = "while w do r = r + 1 end";
     for count in [8, 16, 23, 24, 40] {
@@ -2995,4 +3015,44 @@ fn branches_that_leave_beside_large_tables_cost_little_or_reach_a_limit() {
             reason: OriginUnknownReason::AnalysisLimit
         }
     ));
+}
+
+#[test]
+fn joins_of_many_large_values_and_copies_of_table_fields_reach_a_limit() {
+    let large = "local a = {1, 2} local b = {a, a} local c = {b, b} local d = {c, c}
+        local e = {d, d} local f = {e, e} local g = {f, f}";
+    // Every call describes a table after many writes to it.
+    let fields = format!(
+        "{large} local t = {{}} {} t.y = g {}",
+        "t.x = g ".repeat(1_000),
+        "sink(t) ".repeat(1_000)
+    );
+    // Paths meet with 80 registers that hold one of 17 tables, which differ only at the end.
+    let names = (0..80)
+        .map(|i| format!("r{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let set = |table: usize| format!("{names} = {}", vec![format!("t{table}"); 80].join(","));
+    let mut joins = large.to_string();
+    for table in 0..17 {
+        joins += &format!(" local t{table} = {{g, {table}}}");
+    }
+    joins += &format!(" local {} if q == 0 then x = 0", set(16));
+    for branch in 0..1_500 {
+        let body = if branch < 16 {
+            set(branch)
+        } else {
+            "x = 1".to_string()
+        };
+        joins += &format!(" elseif q == {branch} then {body}");
+    }
+    joins += " end sink(r0)";
+    for source in [fields, joins] {
+        let chunk = luad_oracle::compile_and_parse_lua51(&source, false).expect("compile");
+        let analysis = analyze_chunk_origins(&chunk);
+        assert!(matches!(
+            fixed_origins(&analysis)[0].kind,
+            OriginExpressionKind::Unknown { reason } if reason.is_limit()
+        ));
+    }
 }
