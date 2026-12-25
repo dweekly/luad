@@ -66,6 +66,7 @@ fn test_all_schema_exports_return_valid_json_schema() {
         "query",
         "analysis",
         "diff",
+        "diff-calls",
         "capabilities",
         "manifest",
         "export",
@@ -116,6 +117,7 @@ fn test_schema_goldens_consistency() {
         ("origins", "origins.schema.json"),
         ("xrefs", "xrefs.schema.json"),
         ("diff", "diff.schema.json"),
+        ("diff-calls", "diff-calls.schema.json"),
         ("diagnostic", "diagnostic.schema.json"),
         ("export", "export.schema.json"),
     ];

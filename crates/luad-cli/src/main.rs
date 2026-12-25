@@ -1315,6 +1315,14 @@ fn handle_schema(args: SchemaArgs, writer: &mut impl io::Write) -> io::Result<Ex
                 serde_json::to_string_pretty(&schema).unwrap_or_default()
             )?;
         }
+        "diff-calls" => {
+            let schema = schema_for!(MachineDocument<luad_analysis::CallComparison>);
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string_pretty(&schema).unwrap_or_default()
+            )?;
+        }
         "capabilities" | "manifest" => {
             let schema = schema_for!(luad_core::CapabilityManifest);
             writeln!(
@@ -1357,7 +1365,7 @@ fn handle_schema(args: SchemaArgs, writer: &mut impl io::Write) -> io::Result<Ex
         }
         other => {
             eprintln!(
-                "{}: Unknown schema '{other}'. Supported: chunk, disasm, validate, diagnostic, diagnostics, instruction, cfg, callees, callgraph, callers, calls, origins, xrefs, query, analysis, diff, capabilities, manifest, export, link",
+                "{}: Unknown schema '{other}'. Supported: chunk, disasm, validate, diagnostic, diagnostics, instruction, cfg, callees, callgraph, callers, calls, origins, xrefs, query, analysis, diff, diff-calls, capabilities, manifest, export, link",
                 "error".red()
             );
             return Ok(ExitCode::UsageError);
@@ -2588,6 +2596,12 @@ fn handle_diff(args: DiffArgs, writer: &mut impl io::Write) -> io::Result<ExitCo
         return Ok(handle_analysis_validation_failure("new chunk", &diags));
     }
 
+    if args.calls {
+        return diff_calls(&args, (&old_chunk, &new_chunk), writer, |comparison| {
+            wrap_document(identity, interp, config, comparison, vec![])
+        });
+    }
+
     if old_chunk.dialect != new_chunk.dialect && !args.semantic {
         eprintln!(
             "{}: Cross-dialect diff between '{}' and '{}' requires --semantic flag",
@@ -2666,6 +2680,60 @@ fn handle_diff(args: DiffArgs, writer: &mut impl io::Write) -> io::Result<ExitCo
     }
 
     Ok(ExitCode::Success)
+}
+
+/// `luad diff --calls`: the calls that only one of two files makes.
+fn diff_calls<D: serde::Serialize>(
+    args: &DiffArgs,
+    (old, new): (&Chunk, &Chunk),
+    writer: &mut impl io::Write,
+    document: impl FnOnce(luad_analysis::CallComparison) -> D,
+) -> io::Result<ExitCode> {
+    if !matches!(args.format, OutputFormat::Text | OutputFormat::Json) {
+        eprintln!(
+            "{}: diff --calls supports --format text or json",
+            "error".red()
+        );
+        return Ok(ExitCode::UsageError);
+    }
+    for (path, chunk) in [(&args.old_file, old), (&args.new_file, new)] {
+        if !luad_analysis::follows_values(&chunk.dialect) {
+            eprintln!(
+                "{}: diff --calls needs Lua 5.1 or 5.4 files; {path} is {}",
+                "error".red(),
+                chunk.dialect
+            );
+            return Ok(ExitCode::UnsupportedFormat);
+        }
+    }
+    let is_lua54 = |chunk: &Chunk| chunk.dialect == "lua5.4";
+    if is_lua54(old) != is_lua54(new) {
+        eprintln!(
+            "{}: diff --calls needs two files for the same Lua version; these are {} and {}",
+            "error".red(),
+            old.dialect,
+            new.dialect
+        );
+        return Ok(ExitCode::UsageError);
+    }
+    let comparison = luad_analysis::compare_calls(old, new);
+    if comparison.is_limited {
+        eprintln!(
+            "{}: these files are too large to compare every call",
+            "error".red()
+        );
+    }
+    let code = if comparison.is_limited {
+        ExitCode::LimitExceeded
+    } else {
+        ExitCode::Success
+    };
+    if args.format == OutputFormat::Json {
+        render::print_json(&document(comparison), writer)?;
+    } else if code == ExitCode::Success {
+        render::render_call_comparison(&comparison, &args.old_file, &args.new_file, writer)?;
+    }
+    Ok(code)
 }
 
 fn export_family_available(dialect: &str, family: ExportFactFamily) -> bool {

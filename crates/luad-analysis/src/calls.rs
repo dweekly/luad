@@ -17,9 +17,9 @@ use crate::closure_writes::ClosureWrites;
 use crate::origins::{has_unsettled_argument, text_cost, unknown};
 use crate::value_view::{self, is_closure_binding};
 use crate::{
-    analyze_chunk_callees, CallArgumentWindow, CallOriginFact, CalleeResolution, ControlFlowGraph,
-    LoopKind, OriginExpression, OriginExpressionKind, OriginLiteral, OriginUnknownReason,
-    SymbolicPathBasis,
+    analyze_chunk_callees, CallArgumentWindow, CallOriginFact, CalleeResolution,
+    CalleeUnresolvedReason, ControlFlowGraph, LoopKind, OriginExpression, OriginExpressionKind,
+    OriginLiteral, OriginUnknownReason, SymbolicPathBasis,
 };
 
 /// Longest description in bytes. A cut description ends in `…`.
@@ -29,6 +29,17 @@ pub const MAX_CALL_NAME: usize = 1_000;
 /// Values looked at for one description. Those of a choice that turn out the same don't count
 /// towards its length.
 const MAX_VALUES: usize = 8_000;
+/// The same as [`MAX_EXPRESSION`] for a description that is only compared with others.
+const MAX_COMPARED_EXPRESSION: usize = 8_000;
+/// Marks in a description made for comparing. Text from a file can't hold them, because control
+/// characters in it are escaped.
+pub(crate) const CHOICE_START: char = '\u{1}';
+pub(crate) const CHOICE_NEXT: char = '\u{2}';
+pub(crate) const CHOICE_END: char = '\u{3}';
+/// Something that is not known.
+pub(crate) const UNKNOWN: char = '\u{4}';
+/// Before and after a part that is compared but not shown.
+pub(crate) const HIDDEN: char = '\u{5}';
 /// How deeply results of other calls are described inside an argument.
 const MAX_NESTING: usize = 12;
 /// Text in the arguments listed for one file, in units of `text_cost`: about 16 MB.
@@ -467,6 +478,11 @@ struct Describer<'a> {
     caller: &'a ProtoPath,
     out: String,
     full: bool,
+    /// Set when the text is only compared with that of another file. Then what can't be known is
+    /// marked, equivalent forms look the same, and nothing depends on names for debugging or on
+    /// the numbers of functions and upvalues. It has a number for each function that both files
+    /// have.
+    comparing: Option<&'a HashMap<ProtoPath, usize>>,
     /// How many more values this description may look at.
     values: usize,
     /// The calls whose description is under way, one inside the other.
@@ -474,19 +490,67 @@ struct Describer<'a> {
 }
 
 impl Describer<'_> {
+    fn is_comparing(&self) -> bool {
+        self.comparing.is_some()
+    }
+
+    /// Longest description in bytes.
+    fn most(&self) -> usize {
+        if self.is_comparing() {
+            MAX_COMPARED_EXPRESSION
+        } else {
+            MAX_EXPRESSION
+        }
+    }
+
     fn push(&mut self, text: &str) {
         if self.full {
             return;
         }
-        if self.out.len() + text.len() > MAX_EXPRESSION {
-            let room = MAX_EXPRESSION - self.out.len();
+        let most = self.most();
+        if self.out.len() + text.len() > most {
+            let room = most.saturating_sub(self.out.len());
             let cut = (0..=room).rev().find(|&at| text.is_char_boundary(at));
             self.out.push_str(&text[..cut.unwrap_or(0)]);
-            self.out.push('…');
-            self.full = true;
+            self.push_cut();
         } else {
             self.out.push_str(text);
         }
+    }
+
+    /// End the description here, because it is too long or has too many values.
+    fn push_cut(&mut self) {
+        self.out
+            .push(if self.is_comparing() { UNKNOWN } else { '…' });
+        self.full = true;
+    }
+
+    /// Something that luad can't tell, and how to show that.
+    fn push_unknown(&mut self, shown: &str) {
+        let mark = UNKNOWN.to_string();
+        self.push(if self.is_comparing() { &mark } else { shown });
+    }
+
+    /// A function of the file. `label` is how it is shown.
+    fn function(&mut self, label: &str, prototype: &ProtoPath) {
+        match self.comparing.map(|numbers| numbers.get(prototype)) {
+            Some(Some(number)) => self.push(&format!("{label}{HIDDEN}{number}{HIDDEN}")),
+            // Which of the others it is.
+            Some(None) => self.push(&format!("{label}{UNKNOWN}")),
+            None => self.push(&format!("{label} {prototype}")),
+        }
+    }
+
+    fn called_function(&mut self, prototype: &ProtoPath) {
+        // The same as for one that a branch chooses.
+        let (start, end) = if self.is_comparing() {
+            ("(", ")")
+        } else {
+            ("<", ">")
+        };
+        self.push(start);
+        self.function("function", prototype);
+        self.push(end);
     }
 
     fn literal(&mut self, value: &OriginLiteral) {
@@ -503,7 +567,8 @@ impl Describer<'_> {
 
     /// The values that a branch chooses between, each once. They are sorted, because their
     /// order in the file depends on how the branches are laid out. Options that all read the
-    /// same are one value, in parentheses if `needs_parentheses` says so of any.
+    /// same are one value, in parentheses if `needs_parentheses` says so of any. Text that is
+    /// compared has them for each option, because the other file can have each on its own.
     fn choice(
         &mut self,
         options: &[OriginExpression],
@@ -513,7 +578,11 @@ impl Describer<'_> {
         let before = std::mem::take(&mut self.out);
         let mut texts = Vec::new();
         for option in options {
-            self.value(option, depth);
+            if self.is_comparing() {
+                self.grouped(option, depth, needs_parentheses);
+            } else {
+                self.value(option, depth);
+            }
             // Values that differ only after a cut are still two.
             let cut = self.full.then_some(texts.len());
             texts.push((std::mem::take(&mut self.out), cut));
@@ -523,10 +592,21 @@ impl Describer<'_> {
         texts.sort();
         texts.dedup();
         match &texts[..] {
-            [(only, _)] if options.iter().any(needs_parentheses) => {
+            [(only, _)]
+                if !self.is_comparing()
+                    && options
+                        .iter()
+                        .any(|option| self.is_grouped(option, needs_parentheses)) =>
+            {
                 self.push(&format!("({only})"));
             }
             [(only, _)] => self.push(only),
+            _ if self.is_comparing() => {
+                self.push(&CHOICE_START.to_string());
+                let next = CHOICE_NEXT.to_string();
+                self.list(&texts, &next, |d, (text, _)| d.push(text));
+                self.push(&CHOICE_END.to_string());
+            }
             _ => {
                 self.push("<");
                 self.list(&texts, " | ", |d, (text, _)| d.push(text));
@@ -538,12 +618,12 @@ impl Describer<'_> {
     /// Escapes only as much of a long string as the description can hold.
     fn quoted(&mut self, value: &LuaString) {
         // Four more bytes, so that a character cut in half lies past the end of the output.
-        let end = value.raw_bytes.len().min(MAX_EXPRESSION + 4);
+        let end = value.raw_bytes.len().min(self.most() + 4);
         self.push(&render_byte_string_full(&value.raw_bytes[..end]));
     }
 
     fn unknown(&mut self, reason: OriginUnknownReason) {
-        self.push(&format!("<{}>", kebab(reason)));
+        self.push_unknown(&format!("<{}>", kebab(reason)));
     }
 
     fn key(&mut self, key: &OriginLiteral) {
@@ -577,7 +657,12 @@ impl Describer<'_> {
     /// A value of another function shows which one.
     fn owned(&mut self, owner: &ProtoPath, text: &str) {
         if owner != self.caller {
-            self.push(&format!("{owner}:"));
+            if self.is_comparing() {
+                let levels = self.caller.depth().abs_diff(owner.depth());
+                self.push(&format!("{levels} out:"));
+            } else {
+                self.push(&format!("{owner}:"));
+            }
         }
         self.push(text);
     }
@@ -600,12 +685,29 @@ impl Describer<'_> {
             return false;
         }
         let Some(left) = self.values.checked_sub(1) else {
-            self.push("…");
-            self.full = true;
+            self.push_cut();
             return false;
         };
         self.values = left;
         true
+    }
+
+    /// Whether `needs_parentheses` says so of the value as it is shown.
+    fn is_grouped(
+        &self,
+        expression: &OriginExpression,
+        needs_parentheses: &dyn Fn(&OriginExpression) -> bool,
+    ) -> bool {
+        match self.folded(expression) {
+            Some(value) => needs_parentheses(&OriginExpression {
+                kind: OriginExpressionKind::Literal {
+                    constant_id: None,
+                    value,
+                },
+                evidence: Vec::new(),
+            }),
+            None => needs_parentheses(expression),
+        }
     }
 
     /// A value inside a larger expression, in parentheses if `needs_parentheses` says so of it.
@@ -621,7 +723,7 @@ impl Describer<'_> {
             }
             return;
         }
-        let is_grouped = needs_parentheses(expression);
+        let is_grouped = self.is_grouped(expression, needs_parentheses);
         if is_grouped {
             self.push("(");
         }
@@ -653,7 +755,7 @@ impl Describer<'_> {
                         .iter()
                         .filter_map(string)
                         .flat_map(|s| s.raw_bytes.iter());
-                    let text: Vec<u8> = bytes.take(MAX_EXPRESSION + 4).copied().collect();
+                    let text: Vec<u8> = bytes.take(d.most() + 4).copied().collect();
                     d.quoted(&LuaString::from_bytes(&text));
                 }
             }
@@ -665,15 +767,19 @@ impl Describer<'_> {
         if !self.has_room() {
             return;
         }
+        if let Some(number) = self.folded(expression) {
+            return self.literal(&number);
+        }
         match &expression.kind {
             Kind::Literal { value, .. } => self.literal(value),
             Kind::Parameter { owner, index } => self.owned(owner, &format!("param[{index}]")),
             Kind::Upvalue { owner, index, name } => match name {
-                Some(name) => self.push(name),
-                None if self.has_env && owner.depth() == 0 && *index == 0 => self.push("_ENV"),
-                None => self.owned(owner, &format!("upvalue[{index}]")),
+                Some(name) if !self.is_comparing() => self.push(name),
+                _ if self.has_env && owner.depth() == 0 && *index == 0 => self.push("_ENV"),
+                _ if self.is_comparing() => self.owned(owner, "upvalue"),
+                _ => self.owned(owner, &format!("upvalue[{index}]")),
             },
-            Kind::Prototype { prototype } => self.push(&format!("function {prototype}")),
+            Kind::Prototype { prototype } => self.function("function", prototype),
             Kind::Global { name } => self.push(&name.display),
             Kind::Field { base, key, .. } => {
                 self.prefix(base, depth);
@@ -684,8 +790,15 @@ impl Describer<'_> {
                 result_index,
             } => {
                 match self.calls.get(call_id) {
+                    // The callee of a call names a module like this too.
+                    Some(call) if self.is_comparing() && *result_index == 0 => {
+                        match required_module(call) {
+                            Some(module) => self.push(prefix(&module.display)),
+                            None => self.call(call_id, call, depth + 1),
+                        }
+                    }
                     Some(call) => self.call(call_id, call, depth + 1),
-                    None => self.push(&format!("<result of {call_id}>")),
+                    None => self.push_unknown(&format!("<result of {call_id}>")),
                 }
                 if *result_index > 0 {
                     self.push(&format!("<result {}>", result_index + 1));
@@ -730,6 +843,11 @@ impl Describer<'_> {
             }
             Kind::TableLiteral { fields, incomplete } => {
                 self.push("{");
+                if self.is_comparing() && *incomplete {
+                    // The others could be anywhere among these.
+                    self.push_unknown("");
+                    return self.push("}");
+                }
                 let mut fields: Vec<_> = fields.iter().map(|f| (number(&f.key), f)).collect();
                 // By number, then the other keys in their own order.
                 fields.sort_by(|(left, _), (right, _)| match (left, right) {
@@ -821,6 +939,18 @@ impl Describer<'_> {
         }
     }
 
+    /// The result of arithmetic on constants, which the compiler or a decompiler may have worked
+    /// out for one of two files that are compared.
+    fn folded(&self, expression: &OriginExpression) -> Option<OriginLiteral> {
+        let is_arithmetic = matches!(
+            expression.kind,
+            OriginExpressionKind::Binary { .. } | OriginExpressionKind::Unary { .. }
+        );
+        (self.is_comparing() && is_arithmetic)
+            .then(|| worked_out(expression, self.has_env))
+            .flatten()
+    }
+
     /// All values that a call or `...` supplies at the end of a list.
     fn tail(&mut self, producer: &StableId, depth: usize) {
         match self.calls.get(producer) {
@@ -831,6 +961,9 @@ impl Describer<'_> {
 
     fn call(&mut self, call_id: &StableId, call: &Call<'_>, depth: usize) {
         // A loop can pass a result back to the call it came from.
+        if self.is_comparing() && (depth > MAX_NESTING || self.inside.contains(call_id)) {
+            return self.push_unknown("");
+        }
         if depth > MAX_NESTING || self.inside.contains(call_id) {
             match call.callee {
                 CalleeResolution::ResolvedPath { segments, .. } => match segments.as_slice() {
@@ -865,7 +998,9 @@ impl Describer<'_> {
         if let Some(count) = call.window.argument_count() {
             arguments.resize(count.max(arguments.len()), None);
         }
-        let is_method = call.is_method && matches!(arguments.first(), Some(Some(_)));
+        // `a:f(x)` and `a.f(a, x)` are the same call, but for a name that has no such form.
+        let is_method =
+            !self.is_comparing() && call.is_method && matches!(arguments.first(), Some(Some(_)));
         match call.callee {
             CalleeResolution::ResolvedPath { segments, .. } => match &segments[..] {
                 [object @ .., method] if is_method && !object.is_empty() && is_name(method) => {
@@ -876,7 +1011,7 @@ impl Describer<'_> {
                 _ => self.path(segments),
             },
             CalleeResolution::ResolvedPrototype { prototype, .. } => {
-                self.push(&format!("<function {prototype}>"));
+                self.called_function(prototype);
             }
             CalleeResolution::LookupLabel { key, .. } => {
                 let name = match key {
@@ -895,9 +1030,13 @@ impl Describer<'_> {
                         arguments.remove(0);
                     }
                     (.., Some(origin)) => self.prefix(origin, depth),
-                    (Some(name), ..) => self.push(&format!("<unknown>.{name}")),
+                    (Some(name), ..) => {
+                        self.push_unknown("<unknown>");
+                        self.push(&format!(".{name}"));
+                    }
                     (None, ..) => {
-                        self.push("<unknown>[");
+                        self.push_unknown("<unknown>");
+                        self.push("[");
                         match key {
                             ConstantValue::ShortString(key) | ConstantValue::LongString(key) => {
                                 self.quoted(key);
@@ -911,11 +1050,11 @@ impl Describer<'_> {
             CalleeResolution::Unresolved { reason } => match call.origin {
                 Some(origin) => match &origin.kind {
                     OriginExpressionKind::Prototype { prototype } => {
-                        self.push(&format!("<function {prototype}>"));
+                        self.called_function(prototype);
                     }
                     _ => self.prefix(origin, depth),
                 },
-                None => self.push(&format!("<{}>", kebab(reason))),
+                None => self.push_unknown(&format!("<{}>", kebab(reason))),
             },
         }
         self.push("(");
@@ -923,7 +1062,7 @@ impl Describer<'_> {
             match (argument, call.window) {
                 (Some(argument), _) => d.value(argument, depth),
                 (None, CallArgumentWindow::Open { reason, .. }) => d.unknown(*reason),
-                (None, CallArgumentWindow::Fixed { .. }) => d.push("<unknown>"),
+                (None, CallArgumentWindow::Fixed { .. }) => d.push_unknown("<unknown>"),
             }
         });
         let is_open = matches!(call.window, CallArgumentWindow::Open { .. });
@@ -933,11 +1072,62 @@ impl Describer<'_> {
             }
             match call.tail {
                 Some(tail) => self.tail(&tail.producer, depth),
-                None => self.push("<more>"),
+                None => self.push_unknown("<more>"),
             }
         }
         self.push(")");
         self.inside.pop();
+    }
+}
+
+/// What Lua works out for `+`, `-`, `*` and `/` on constants. The other operators can fail or
+/// depend on the C library.
+fn worked_out(expression: &OriginExpression, has_integers: bool) -> Option<OriginLiteral> {
+    let float = |value: f64| OriginLiteral::Float {
+        raw_hex: value_view::hex(value.to_le_bytes()),
+        is_nan: value.is_nan(),
+        is_inf: value.is_infinite(),
+    };
+    let integer = |value: i64| OriginLiteral::Integer {
+        value,
+        raw_hex: value_view::hex(value.to_le_bytes()),
+    };
+    let as_integer = |value: &OriginLiteral| match value {
+        OriginLiteral::Integer { value, .. } if has_integers => Some(*value),
+        _ => None,
+    };
+    let part = |part: &OriginExpression| match &part.kind {
+        OriginExpressionKind::Literal { value, .. } => number(value).map(|_| value.clone()),
+        _ => worked_out(part, has_integers),
+    };
+    match &expression.kind {
+        OriginExpressionKind::Unary { operator, operand } if operator == "UNM" => {
+            let operand = part(operand)?;
+            Some(match as_integer(&operand) {
+                Some(value) => integer(value.wrapping_neg()),
+                None => float(-number(&operand)?),
+            })
+        }
+        OriginExpressionKind::Binary {
+            operator,
+            left,
+            right,
+        } => {
+            let (left, right) = (part(left)?, part(right)?);
+            let integers = as_integer(&left).zip(as_integer(&right));
+            let (x, y) = (number(&left)?, number(&right)?);
+            Some(match (operator.as_str(), integers) {
+                ("ADD", Some((x, y))) => integer(x.wrapping_add(y)),
+                ("SUB", Some((x, y))) => integer(x.wrapping_sub(y)),
+                ("MUL", Some((x, y))) => integer(x.wrapping_mul(y)),
+                ("ADD", None) => float(x + y),
+                ("SUB", None) => float(x - y),
+                ("MUL", None) => float(x * y),
+                ("DIV", _) => float(x / y),
+                _ => return None,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -951,7 +1141,7 @@ fn number(key: &OriginLiteral) -> Option<f64> {
 
 /// As much of a long name as a description can hold.
 fn prefix(text: &str) -> &str {
-    let end = text.len().min(MAX_EXPRESSION + 4);
+    let end = text.len().min(MAX_COMPARED_EXPRESSION + 4);
     let end = (0..=end).rev().find(|&at| text.is_char_boundary(at));
     &text[..end.unwrap_or(0)]
 }
@@ -1093,7 +1283,7 @@ pub struct CallFilter<'a> {
     pub without_arguments: bool,
 }
 
-/// List the calls of a validated Lua 5.1 chunk to any of `requested`, or every call when it
+/// List the calls of a validated Lua 5.1 or 5.4 chunk to any of `requested`, or every call when it
 /// is empty. `unnamed` adds the calls whose function has no known name.
 #[must_use]
 pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallListing {
@@ -1111,12 +1301,64 @@ pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallLis
     CallListing { calls, ..listing }
 }
 
+/// A call that can run, in a form for comparing it with those of another file.
+pub(crate) struct ComparableCall {
+    pub call_id: StableId,
+    pub byte_offset: usize,
+    /// As `luad calls` shows it.
+    pub expression: String,
+    /// With [`CHOICE_START`] and the other marks.
+    pub marked: String,
+}
+
+/// Pass every call of a chunk that can run to `visit`, until that returns an error. `numbers` are
+/// those of the functions that both files have.
+pub(crate) fn visit_comparable_calls<E>(
+    chunk: &Chunk,
+    numbers: &HashMap<ProtoPath, usize>,
+    mut visit: impl FnMut(ComparableCall) -> Result<(), E>,
+) -> Result<(), E> {
+    let filter = CallFilter {
+        without_arguments: true,
+        ..CallFilter::default()
+    };
+    visit_described(chunk, filter, Some(numbers), |call, marked| {
+        let is_unreachable = matches!(
+            call.callee,
+            CalleeResolution::Unresolved {
+                reason: CalleeUnresolvedReason::Unreachable
+            }
+        );
+        if is_unreachable {
+            return Ok(());
+        }
+        visit(ComparableCall {
+            call_id: call.call_id,
+            byte_offset: call.byte_offset,
+            expression: call.expression,
+            marked,
+        })
+    })?;
+    Ok(())
+}
+
 /// Pass every call that `filter` selects to `visit`, one at a time, because a file can hold many
 /// calls with long descriptions. The listing returned has only the counts.
 pub fn visit_calls<E>(
     chunk: &Chunk,
     filter: CallFilter<'_>,
     mut visit: impl FnMut(ListedCall) -> Result<(), E>,
+) -> Result<CallListing, E> {
+    visit_described(chunk, filter, None, |call, _| visit(call))
+}
+
+/// `visit_calls`, which with `numbers` also passes a description of the call for comparing.
+/// Without them that text is empty.
+fn visit_described<E>(
+    chunk: &Chunk,
+    filter: CallFilter<'_>,
+    numbers: Option<&HashMap<ProtoPath, usize>>,
+    mut visit: impl FnMut(ListedCall, String) -> Result<(), E>,
 ) -> Result<CallListing, E> {
     let CallFilter {
         requested, unnamed, ..
@@ -1188,17 +1430,21 @@ pub fn visit_calls<E>(
         if filter.computed && constant_arguments {
             continue;
         }
-        let mut describer = Describer {
-            calls: &calls,
-            shapes: &shapes,
-            has_env: crate::value_view::globals_are_an_upvalue(&chunk.dialect),
-            caller: &fact.proto_path,
-            out: String::new(),
-            full: false,
-            values: MAX_VALUES,
-            inside: Vec::new(),
+        let describe = |comparing| {
+            let mut describer = Describer {
+                calls: &calls,
+                shapes: &shapes,
+                has_env: crate::value_view::globals_are_an_upvalue(&chunk.dialect),
+                caller: &fact.proto_path,
+                out: String::new(),
+                full: false,
+                comparing,
+                values: MAX_VALUES,
+                inside: Vec::new(),
+            };
+            describer.call(&fact.call_id, call, 0);
+            describer.out
         };
-        describer.call(&fact.call_id, call, 0);
         let (argument_window, left_out) = if filter.without_arguments {
             let arguments = Vec::new();
             (CallArgumentWindow::Fixed { arguments }, false)
@@ -1206,18 +1452,20 @@ pub fn visit_calls<E>(
             bounded_window(window, &mut text_left)
         };
         listing.limited += usize::from(left_out && !is_limited);
-        visit(ListedCall {
+        let marked = numbers.map_or_else(String::new, |_| describe(numbers));
+        let listed = ListedCall {
             call_id: fact.call_id.clone(),
             caller_proto: fact.proto_path.clone(),
             pc: fact.pc,
             byte_offset: byte_offset(chunk, &fact.proto_path, fact.pc),
             call_kind: fact.call_kind.clone(),
             matched,
-            expression: describer.out,
+            expression: describe(None),
             constant_arguments,
             callee: fact.resolution.clone(),
             argument_window,
-        })?;
+        };
+        visit(listed, marked)?;
     }
     Ok(listing)
 }
