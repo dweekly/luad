@@ -126,6 +126,7 @@ luad disasm chunk.luac --raw --effects      # faithful listing with byte provena
 luad validate chunk.luac --strict           # structural and VM-invariant checks
 luad explain chunk.luac 'proto:0:pc:3'      # explain one instruction
 luad export firmware/*.lua --format jsonl   # deterministic batch export
+luad calls rootfs/ --to os.execute          # calls to a function, with arguments (not in 0.6.0)
 luad convert chunk.luac -o copy.luac        # a copy that decompilers can read
 luad convert rootfs/ -o copies/             # the same for a whole folder
 luad diagnostics L51-REG-SPAN-001           # look up a diagnostic code
@@ -149,6 +150,22 @@ proto:0/1:pc:13 CALL     R(2)
 that function's second parameter. `luad callers nft-qos.luac --proto 0/1` shows who calls it. When `luad` can't tell
 which function is called, or where a value comes from, it gives the reason. These commands work
 on Lua 5.1 only.
+
+### List such calls in a whole firmware
+
+`luad calls` lists the calls to functions you name, in a file or a whole folder, each with its
+arguments on one line. It isn't in 0.6.0: until the next release,
+[build luad from source](#install).
+
+```console
+$ luad calls rootfs/ --to os.execute --to io.popen --to exec
+…/controller/lxc.luac proto:0/4:pc:61 luci.util.exec("df /tmp | awk '{if(NR==2)print $4}'")
+…/controller/nft-qos.luac proto:0/1:pc:13 io.popen("nft list chain inet nft-qos-monitor " .. param[1] .. " 2>/dev/null")
+…/luasrc/sys.luac proto:0/3:pc:3 os.execute("reboot >/dev/null 2>&1")
+```
+
+`param[1]` is the second parameter of the function making the call. The text is a
+description of the bytecode, not recovered source. `calls` only works on Lua 5.1 for now.
 
 ### Check what a decompiler left out
 
@@ -201,6 +218,7 @@ Not every command supports every output format:
 | `cfg`, `xrefs`, `query`, `diff` | yes | yes | yes |
 | `validate` | yes | yes | no |
 | `diagnostics` | yes | yes | no |
+| `calls` | yes | no | yes |
 | `convert` | yes | no | no |
 | `export` | no | no | **jsonl only** |
 

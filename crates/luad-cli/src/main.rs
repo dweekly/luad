@@ -23,6 +23,7 @@ macro_rules! eprintln {
 
 mod args;
 mod callers;
+mod calls;
 mod convert;
 mod exit_codes;
 mod folder;
@@ -778,6 +779,7 @@ fn main() {
         Commands::Cfg(args) => handle_cfg(args, &mut writer),
         Commands::Callees(args) => handle_callees(args, &mut writer),
         Commands::Callgraph(args) => handle_callgraph(args, &mut writer),
+        Commands::Calls(args) => calls::handle_calls(args, &mut writer),
         Commands::Callers(args) => callers::handle_callers(args, &mut writer),
         Commands::Origins(args) => handle_origins(args, &mut writer),
         Commands::Xrefs(args) => handle_xrefs(args, &mut writer),
@@ -1179,7 +1181,7 @@ fn handle_diagnostics(args: DiagnosticsArgs, writer: &mut impl io::Write) -> io:
 
 fn handle_schema(args: SchemaArgs, writer: &mut impl io::Write) -> io::Result<ExitCode> {
     let current_version = match args.name.as_str() {
-        "capabilities" | "manifest" | "export" => 2,
+        "capabilities" | "manifest" | "export" | "calls" => 2,
         _ => 1,
     };
     if args
@@ -1246,6 +1248,14 @@ fn handle_schema(args: SchemaArgs, writer: &mut impl io::Write) -> io::Result<Ex
         }
         "callgraph" => {
             let schema = schema_for!(MachineDocument<luad_analysis::ChunkCallRelationAnalysis>);
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string_pretty(&schema).unwrap_or_default()
+            )?;
+        }
+        "calls" => {
+            let schema = schema_for!(calls::CallsRecord);
             writeln!(
                 writer,
                 "{}",
@@ -1334,7 +1344,7 @@ fn handle_schema(args: SchemaArgs, writer: &mut impl io::Write) -> io::Result<Ex
         }
         other => {
             eprintln!(
-                "{}: Unknown schema '{other}'. Supported: chunk, disasm, validate, diagnostic, diagnostics, instruction, cfg, callees, callgraph, callers, origins, xrefs, query, analysis, diff, capabilities, manifest, export, link",
+                "{}: Unknown schema '{other}'. Supported: chunk, disasm, validate, diagnostic, diagnostics, instruction, cfg, callees, callgraph, callers, calls, origins, xrefs, query, analysis, diff, capabilities, manifest, export, link",
                 "error".red()
             );
             return Ok(ExitCode::UsageError);

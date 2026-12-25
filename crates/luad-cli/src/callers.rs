@@ -792,7 +792,7 @@ fn describe_origin(origin: &luad_analysis::OriginExpression, caller_proto: &Prot
     use luad_analysis::OriginExpressionKind as Kind;
     match &origin.kind {
         // Scalars go through the shared text renderer, which uses the scalar authority.
-        Kind::Literal { value, .. } => crate::render::text::format_origin_literal(value),
+        Kind::Literal { value, .. } => value.render(),
         Kind::Parameter { index, .. } => format!("param#{index}"),
         Kind::Field { base, key, .. } => match (&base.kind, key) {
             (Kind::Parameter { owner, index }, luad_analysis::OriginLiteral::String { value })

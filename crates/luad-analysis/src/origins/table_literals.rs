@@ -7,10 +7,11 @@ use luad_core::{model::ConstantValue, EffectTarget, SemanticInstruction, StableI
 
 use super::{
     any_part, bounded_expression, contains_table, count_operands, expression_operand,
-    expression_size, first_cutoff, forget_tables, is_closure_binding, is_table, origin_from_flow,
-    origin_literal, proto_from_instruction, register_operand, unknown, ArgumentBudget, FlowValue,
-    OriginExpression, OriginExpressionKind, OriginLiteral, OriginUnknownReason, TableLiteralField,
-    MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, NODES_LOOKED_AT_PER_WORK,
+    expression_size, first_cutoff, forget_tables, is_closure_binding, is_table, number_key,
+    origin_from_flow, origin_literal, proto_from_instruction, register_operand, unknown,
+    ArgumentBudget, FlowValue, OriginExpression, OriginExpressionKind, OriginLiteral,
+    OriginUnknownReason, TableLiteralField, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES,
+    NODES_LOOKED_AT_PER_WORK,
 };
 use crate::call_frame::invalidation_start;
 use crate::closure_writes::ClosureWrites;
@@ -173,6 +174,8 @@ struct TableScan {
     fields: BTreeMap<OriginLiteral, StoredField>,
     /// Fields that hold a table, in the order of the writes.
     nested: Vec<(OriginLiteral, usize)>,
+    /// By value, the number that each numeric key was last written as.
+    number_keys: BTreeMap<u64, OriginLiteral>,
     seen_settable: bool,
 }
 
@@ -230,6 +233,7 @@ impl TableScan {
             newer_tables: BTreeMap::new(),
             fields: BTreeMap::new(),
             nested: Vec::new(),
+            number_keys: BTreeMap::new(),
             seen_settable: false,
         }
     }
@@ -329,6 +333,14 @@ impl TableScan {
                             let key_id =
                                 Some(StableId::constant(proto_from_instruction(&inst.id), *index));
                             if let Some(key) = origin_literal(value) {
+                                if let Some(number) = number_key(&key) {
+                                    let held = self.number_keys.insert(number, key.clone());
+                                    if let Some(held) = held.filter(|held| *held != key) {
+                                        self.fields.remove(&held);
+                                        self.nested.retain(|(key, _)| *key != held);
+                                        self.incomplete = true;
+                                    }
+                                }
                                 let stored = match stored_values.get(&pc) {
                                     Some(value) => Some(shared_origin(value)),
                                     None => expression_operand(inst, 2, &[]).map(Arc::new),
@@ -435,6 +447,8 @@ impl TableScan {
                 .aliases
                 .iter()
                 .any(|register| captured.contains(register));
+            // A copy in the registers the callee gets may still be there afterwards.
+            self.reachable_elsewhere |= self.aliases.iter().any(|register| register >= start);
             if self.reachable_elsewhere {
                 self.last_escape_pc = Some(pc);
             }
@@ -496,8 +510,16 @@ impl TableScan {
                         }
                     }
                     EffectTarget::RegisterRangeToTop { start } => {
+                        // Fewer values may come than would replace every copy up there.
+                        if self.aliases.iter().any(|register| register >= *start) {
+                            self.reachable_elsewhere = true;
+                            self.incomplete = true;
+                        }
                         self.aliases = self.aliases.below(*start);
-                        self.possible_aliases = self.possible_aliases.below(*start);
+                        if self.reachable_elsewhere {
+                            let above = IndexSet::range(*start, u8::MAX);
+                            self.possible_aliases = self.possible_aliases.union(above);
+                        }
                         self.newer_tables.retain(|r, _| *r < *start);
                     }
                     _ => {}
