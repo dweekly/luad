@@ -2480,18 +2480,21 @@ fn call_fact(
             .checked_add(1)
             .and_then(|first| first.checked_add(argument_index as u8))
             .unwrap_or(u8::MAX);
-        let origin = match &mut context {
-            Ok(tables) => tables
-                .describe(register, budget)
-                .unwrap_or_else(|| origin_from_flow(get_register(state, register))),
-            Err(reason) => unknown(*reason, [instruction.id.clone()]),
-        };
-        let origin = if budget.keep(&origin) {
-            origin
-        } else if budget.keep_placeholder() {
-            unknown(OriginUnknownReason::AnalysisLimit, [])
+        let described = if budget.is_used_up() {
+            None
         } else {
-            return None;
+            let origin = match &mut context {
+                Ok(tables) => tables
+                    .describe(register, budget)
+                    .unwrap_or_else(|| origin_from_flow(get_register(state, register))),
+                Err(reason) => unknown(*reason, [instruction.id.clone()]),
+            };
+            budget.keep(&origin).then_some(origin)
+        };
+        let origin = match described {
+            Some(origin) => origin,
+            None if budget.keep_placeholder() => unknown(OriginUnknownReason::AnalysisLimit, []),
+            None => return None,
         };
         Some(FixedArgumentOrigin {
             argument_index,

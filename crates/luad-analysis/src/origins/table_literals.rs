@@ -180,6 +180,36 @@ struct StoredField {
     /// The instruction that wrote it.
     pc: usize,
     written_by: StableId,
+    /// Levels and nodes in the value, and the limit that hides a part of it.
+    depth: usize,
+    nodes: usize,
+    cutoff: Option<OriginUnknownReason>,
+}
+
+impl StoredField {
+    fn new(
+        key_id: Option<StableId>,
+        value: Arc<OriginExpression>,
+        written_by: &SemanticInstruction,
+    ) -> Self {
+        let (depth, nodes) = expression_size(&value);
+        Self {
+            key_id,
+            cutoff: first_cutoff(&value),
+            value,
+            pc: written_by.pc,
+            written_by: written_by.id.clone(),
+            depth,
+            nodes,
+        }
+    }
+
+    /// Give up the contents of the tables in the value, which `instruction` may have changed.
+    fn forget_tables(&mut self, instruction: &SemanticInstruction) {
+        forget_tables(Arc::make_mut(&mut self.value), &is_table, instruction);
+        (self.depth, self.nodes) = expression_size(&self.value);
+        self.cutoff = first_cutoff(&self.value);
+    }
 }
 
 impl TableScan {
@@ -222,6 +252,8 @@ impl TableScan {
             _ => 0,
         };
         let value = match stored_values.get(&inst.pc) {
+            // Forgetting a table in it later copies it.
+            Some(FlowValue::Origin(held)) if held.has_table => held.cost / 2,
             Some(FlowValue::Origin(held)) => held.cost / NODES_LOOKED_AT_PER_WORK,
             _ => 0,
         };
@@ -326,15 +358,8 @@ impl TableScan {
                                         if contains_table(&val_expr) {
                                             self.nested.push((key.clone(), pc));
                                         }
-                                        self.fields.insert(
-                                            key,
-                                            StoredField {
-                                                key_id,
-                                                value: val_expr,
-                                                pc,
-                                                written_by: inst.id.clone(),
-                                            },
-                                        );
+                                        self.fields
+                                            .insert(key, StoredField::new(key_id, val_expr, inst));
                                     }
                                 } else {
                                     self.fields.remove(&key);
@@ -547,23 +572,23 @@ impl TableScan {
         if !self.seen_settable && !incomplete {
             return None;
         }
-        // Fields that make the table too large to describe are not worth copying.
+        // Decided as in `bounded_expression`, but before anything is copied.
         let (mut depth, mut nodes) = (0, 1usize);
         for (_, field) in &kept {
-            let (field_depth, field_nodes) = expression_size(&field.value);
-            depth = depth.max(field_depth);
-            nodes = nodes.saturating_add(field_nodes).saturating_add(1);
+            depth = depth.max(field.depth);
+            nodes = nodes.saturating_add(field.nodes).saturating_add(1);
         }
-        if nodes > MAX_EXPRESSION_NODES {
-            let hidden = kept
-                .iter()
-                .find_map(|(_, field)| first_cutoff(&field.value));
-            let limit = if depth >= MAX_EXPRESSION_DEPTH {
-                OriginUnknownReason::ExpressionDepthLimit
-            } else {
-                OriginUnknownReason::ExpressionNodeLimit
-            };
-            return Some(unknown(hidden.unwrap_or(limit), [created.id.clone()]));
+        let limit = if let Some(hidden) = kept.iter().find_map(|(_, field)| field.cutoff) {
+            Some(hidden)
+        } else if depth >= MAX_EXPRESSION_DEPTH {
+            Some(OriginUnknownReason::ExpressionDepthLimit)
+        } else if nodes > MAX_EXPRESSION_NODES {
+            Some(OriginUnknownReason::ExpressionNodeLimit)
+        } else {
+            None
+        };
+        if let Some(limit) = limit {
+            return Some(unknown(limit, [created.id.clone()]));
         }
         let fields = kept
             .into_iter()
@@ -596,6 +621,6 @@ fn forget_nested_table(
     instruction: &SemanticInstruction,
 ) {
     if let Some(field) = fields.get_mut(key) {
-        forget_tables(Arc::make_mut(&mut field.value), &is_table, instruction);
+        field.forget_tables(instruction);
     }
 }
