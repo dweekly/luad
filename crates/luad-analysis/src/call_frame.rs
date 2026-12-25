@@ -74,7 +74,7 @@ pub(crate) fn changed_in_place(instruction: &SemanticInstruction) -> Option<(u8,
 /// Lua 5.1 always runs `TAILCALL` for all results, whatever its C operand says, and a C function
 /// that returns few of them leaves the top of the stack there. With C = 0 the bytecode check
 /// makes the next instruction restore it. The compiler never writes another value.
-/// Later versions return right after such a function.
+/// Lua 5.4 and 5.5 return right after such a function.
 pub(crate) fn can_lose_stack_top(
     is_lua51: bool,
     instructions: &[SemanticInstruction],

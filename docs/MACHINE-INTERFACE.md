@@ -786,9 +786,9 @@ that is not a constant, or through a value loaded from elsewhere that may be the
 change any field, so only fields written after it are reported, and the contents are
 `incomplete`. Nothing of the table is reported after an instruction that could hand it to a
 metamethod of another value: `other.k = t`, `other[t]`, `other + t`, or a write to a global.
-The same goes for a table inside one that is handed over. Changes by a metamethod that finds the
-table in some other way, such as in a variable of an outer function, are not covered. Storing the table in an upvalue forgets the
-fields written before. A field that holds a table
+The same goes for a table inside one that is handed over. Once something else refers to the
+table, any instruction that can run a metamethod counts, also reading a global. Storing the
+table in an upvalue forgets the fields written before. A field that holds a table
 which may have changed since is `unknown`. A call that cannot reach the table leaves its other fields as they
 were, but luad does not check whether it could reach a table inside one, so it forgets what those
 hold. A list that no other register, table, closure or variable refers to keeps its entries

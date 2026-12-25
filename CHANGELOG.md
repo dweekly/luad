@@ -85,9 +85,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
   `setmetatable(t, mt) t.a = 1 f(t)`. A `__newindex` can store something else, so luad could be
   wrong. In 665 ordinary scripts that leaves out the contents of 3 tables in 33,399 calls.
 - `origins` no longer shows what a table held before an operation that could give it to another
-  value's metamethod, such as `other.k = t`, `other[t]` or `other + t`. In the same scripts, 26
-  more calls have a table without its contents. A metamethod that finds the table in some other
-  way, such as in a variable of an outer function, is still not covered.
+  value's metamethod, such as `other.k = t`, `other[t]` or `other + t`. Once other code may have the
+  table, the next instruction that can run any metamethod has the same effect. In the same
+  scripts, 65 more calls have a table without its contents.
 - `origins` leaves out `incomplete` for a table that is fully known although a field was written
   twice, or although another table holds it too.
 - In bytecode that `luac` would not write, two kinds of old value are no longer reported: one

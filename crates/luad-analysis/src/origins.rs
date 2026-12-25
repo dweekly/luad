@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::callees::{exceeds_state_slots, FileWork, ValueWork};
 use crate::closure_writes::{Captures, ClosureWrites};
-use crate::handed_tables::handed_tables;
+use crate::escaped_tables::tables_within_reach;
 use crate::key_loads::KeyLoads;
 use crate::later_writes::{later_writers, IndexSet, LaterWrites, Writers};
 use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
@@ -710,13 +710,13 @@ fn analyze_proto_tree(
     });
     let key_loads = KeyLoads::new(&instructions, &cfg);
     let captured = captured_registers(&instructions);
-    let handed_tables = handed_tables(&instructions, &cfg);
+    let tables_within_reach = tables_within_reach(&instructions, &cfg);
     let captures = Captures {
         upvalues: captures,
         closure_writes: &closure_writes,
         key_loads: &key_loads,
         captured,
-        handed_tables: Some(&handed_tables),
+        tables_within_reach: Some(&tables_within_reach),
         loses_stack_top: crate::call_frame::can_lose_stack_top(
             luad_dialect_lua51::is_lua51_profile(dialect),
             &instructions,
@@ -1495,8 +1495,8 @@ fn transfer(
     let before: &RegisterState = before;
     // The result still shows its operands as they were given.
     if captures
-        .handed_tables
-        .is_some_and(|handed| handed.contains_key(&instruction.pc))
+        .tables_within_reach
+        .is_some_and(|within_reach| within_reach.contains_key(&instruction.pc))
     {
         cost += invalidate_table_values(state, instruction, captures);
     }
@@ -3045,7 +3045,7 @@ fn collect_calls(
             block,
             instructions,
             captures.closure_writes,
-            captures.handed_tables,
+            captures.tables_within_reach,
         );
         for &pc in &block.instruction_pcs {
             let Some(instruction) = instructions.get(pc) else {

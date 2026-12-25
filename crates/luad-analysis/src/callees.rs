@@ -472,7 +472,7 @@ pub fn analyze_callees(
         closure_writes: &closure_writes,
         key_loads: &key_loads,
         captured: IndexSet::default(),
-        handed_tables: None,
+        tables_within_reach: None,
         loses_stack_top: crate::call_frame::can_lose_stack_top(true, instructions, cfg),
         limited: false,
         globals_are_an_upvalue: false,
@@ -1799,7 +1799,7 @@ pub(crate) fn analyze_root_global_stores(
         closure_writes: &closure_writes,
         key_loads: &key_loads,
         captured: IndexSet::default(),
-        handed_tables: None,
+        tables_within_reach: None,
         loses_stack_top: crate::call_frame::can_lose_stack_top(
             luad_dialect_lua51::is_lua51_profile(&chunk.dialect),
             &instructions,
@@ -2120,7 +2120,7 @@ fn analyze_proto_tree(
         closure_writes: &closure_writes,
         key_loads: &key_loads,
         captured: IndexSet::default(),
-        handed_tables: None,
+        tables_within_reach: None,
         loses_stack_top: crate::call_frame::can_lose_stack_top(
             luad_dialect_lua51::is_lua51_profile(dialect),
             &instructions,

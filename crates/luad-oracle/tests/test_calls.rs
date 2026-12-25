@@ -229,6 +229,16 @@ fn tables_that_a_metamethod_was_given_are_not_described() {
         "local u = t if b then u = b end local x = o + u",
         "local u = t u = b or u local x = o + u",
         "local u = t u = b and u local x = o[u]",
+        "local u = o or {} u.k = t",
+        "local u = {} if b then u = o end u.k = t",
+        "local x = t < 1",
+        "local x = 1 >= t",
+        // The metamethod finds the table by itself.
+        "local function g() return t end local x = o + 1",
+        "local function g() return t end local x = o.k",
+        "local function g() return t end local x = global",
+        "local g = {function() return t end} local x = -o",
+        "local u = {t} local w = {u} o.k = w local x = #o",
     ];
     for code in given {
         let source = format!("local o = o local t = {{'a'}} {code} sink(t)");
@@ -246,6 +256,15 @@ fn tables_that_a_metamethod_was_given_are_not_described() {
         ("local u = {k = t}", "o.k = t"),
         ("local v = {t} local u = {v}", "local x = o .. t"),
         ("local u = {t}", "local x = o + u[1]"),
+        // Another table has it too.
+        ("local u, w = {t}, {t}", "local x = o + w"),
+        ("local u, w = {t}, {} local x = o + w", "w.k = t"),
+        (
+            "local u, w = {t}, {} for i = 1, 2 do w = {w, t} end",
+            "local x = o + w",
+        ),
+        // In a table, its own `SELF` gives it out.
+        ("local u = {t, m = f}", "local x = o + u:m()"),
     ] {
         let source = format!("local o = o local t = {{'a'}} {setup} {code} sink(u)");
         for chunk in [
@@ -254,6 +273,18 @@ fn tables_that_a_metamethod_was_given_are_not_described() {
         ] {
             let shown = expressions(&chunk).pop().unwrap();
             assert!(!shown.contains(r#""a""#), "{source}: {shown}");
+        }
+    }
+    // By way of a variable of an outer function.
+    for code in [
+        "v = {k = t} local x = o + v.k",
+        "v = t local x = o + 1",
+        "v.k = t local x = o + v.k",
+    ] {
+        let source =
+            format!("local v = {{}} function F() local t = {{'a'}} {code} sink(t) end F()");
+        for found in sinks(&source) {
+            assert_ne!(found, kept, "{source}");
         }
     }
     // A table without a metatable, and what looks at the table alone.
@@ -265,6 +296,10 @@ fn tables_that_a_metamethod_was_given_are_not_described() {
         "local x = #t",
         "local x = not t",
         "o.k = 1",
+        "local x = o + 1 local y = global",
+        "local u = {t} local v = u[1] local x = o + 1",
+        "local u = {} u.k = t local x = o.k",
+        "local u if b then u = {} else u = {1} end u.k = t",
     ];
     for code in kept_by {
         let source = format!("local o = o local t = {{'a'}} {code} sink(t)");
@@ -1314,7 +1349,8 @@ fn a_table_that_holds_itself_is_not_described_inside() {
     );
     assert_eq!(
         sinks("local i = {} local t = {i, 'a'} local function g() return t end i.k = 1 sink(t)"),
-        [r#"sink({<unsupported-value>, "a"})"#]
+        // Reading the global `sink` can run a metamethod, which can call `g`.
+        ["sink(<unsupported-value>)"]
     );
     assert_eq!(
         sinks("local i = {} local t = {i, x and 'v' or 'q', 'a'} i.k = 1 sink(t)"),
