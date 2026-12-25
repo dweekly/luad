@@ -148,8 +148,8 @@ proto:0/1:pc:13 CALL     R(2)
 
 `proto:0/1:pc:13` is instruction 13 of the main code's second function, and `parameter[1]` is
 that function's second parameter. `luad callers nft-qos.luac --proto 0/1` shows who calls it. When `luad` can't tell
-which function is called, or where a value comes from, it gives the reason. These commands work
-on Lua 5.1 only.
+which function is called, or where a value comes from, it gives the reason. `callees` and
+`origins` work on Lua 5.1 and 5.4, and `callers` only on 5.1.
 
 ### List such calls in a whole firmware
 
