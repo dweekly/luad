@@ -79,6 +79,27 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         suggested_action: "Increase max link facts limit or export chunks individually.",
     },
     StaticDiagnosticDescriptor {
+        code: "ANA-LIMIT-003",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Analysis,
+        semantics: "A function reached an analysis limit, so accesses to fields of its parameters may be missing from its origin facts.",
+        suggested_action: "Treat the parameter field facts of functions marked `parameter_fields_incomplete` as incomplete, and use `luad disasm` to read them.",
+    },
+    StaticDiagnosticDescriptor {
+        code: "ANA-LIMIT-004",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Analysis,
+        semantics: "An analysis limit left some calls without a target, so cross-references or cross-chunk links may be missing, and matches of a query on call targets may be missing or wrong.",
+        suggested_action: "List the affected calls with `luad query FILE --where 'call.reason == \"analysis-limit\" or call.reason == \"path-limit\"'` and read them with `luad disasm`. The count also covers calls in the file that have no target for another reason, because the limit may have affected them.",
+    },
+    StaticDiagnosticDescriptor {
+        code: "ANA-LIMIT-005",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Analysis,
+        semantics: "An analysis limit left the origin of some call arguments unknown, so matches of a query on `origin.kind` may be missing or wrong.",
+        suggested_action: "List the affected arguments with `luad origins FILE`, where they are `unknown` with a reason that ends in `-limit`, and read them with `luad disasm`. The count also covers calls with an argument that is unknown for another reason, because the limit may have affected them.",
+    },
+    StaticDiagnosticDescriptor {
         code: "ANA-PRECOND-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Analysis,

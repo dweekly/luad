@@ -668,6 +668,7 @@ fn test_cross_chunk_link_limit_exceeded_schema_validation() {
         target_artifact: None,
         target_proto: None,
         evidence: Vec::new(),
+        evidence_incomplete: false,
         assumptions: Vec::new(),
     };
 

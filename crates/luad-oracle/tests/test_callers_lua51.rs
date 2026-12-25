@@ -657,6 +657,7 @@ fn test_callers_classifier_degrades_starved_analysis_and_separates_conflicts() {
         target_artifact: Some(target.clone()),
         target_proto: Some(proto),
         evidence: vec![StableId::Chunk],
+        evidence_incomplete: false,
         assumptions: Vec::new(),
     };
     let result = ChunkLinkResult {
@@ -691,6 +692,7 @@ fn test_callers_classifier_degrades_starved_analysis_and_separates_conflicts() {
         (proto.clone(), ProtoPath::root().child(2)),
     ] {
         let relations = luad_analysis::ChunkCallRelationAnalysis {
+            stopped: false,
             prototypes: vec![luad_analysis::CallRelationAnalysis {
                 proto_id: StableId::Proto(internal.proto_path.clone()),
                 calls: vec![luad_analysis::CallRelationFact {
@@ -702,6 +704,7 @@ fn test_callers_classifier_degrades_starved_analysis_and_separates_conflicts() {
                         callee: relation_names.clone(),
                         basis: luad_analysis::CallRelationBasis::UniqueGlobalStore,
                         evidence: vec![StableId::Chunk],
+                        evidence_incomplete: false,
                     },
                 }],
             }],
@@ -717,6 +720,7 @@ fn test_callers_classifier_degrades_starved_analysis_and_separates_conflicts() {
                 target_artifact: Some(svc.clone()),
                 target_proto: Some(link_names.clone()),
                 evidence: vec![StableId::Chunk],
+                evidence_incomplete: false,
                 assumptions: Vec::new(),
             }],
             diagnostics: vec![],

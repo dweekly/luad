@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use luad_core::ir::EffectTarget;
 use luad_core::model::{Chunk, Prototype};
 use luad_core::ProtoPath;
 use luad_dialect_lua51::{discover_roles_lua51, Lua51PhysicalRole, Opcode51, RawInstruction51};
@@ -25,6 +24,8 @@ pub struct CaptureMutationSummary {
     pub mutated_cells: BTreeSet<(ProtoPath, SharedCell)>,
     /// Map from a prototype upvalue slot to every canonical shared cell that can feed it.
     pub upvalue_to_cells: BTreeMap<(ProtoPath, u8), BTreeSet<CanonicalCell>>,
+    /// Upvalue slots that the prototype, or one nested in it, assigns through that very slot.
+    written_slots: BTreeSet<(ProtoPath, u8)>,
     /// Whether analysis budget was exhausted during summary construction.
     pub exhausted: bool,
 }
@@ -52,7 +53,6 @@ impl CaptureMutationSummary {
 
         // 2. Postorder traversal of prototype tree to collect directly mutated upvalues and propagate to cells.
         collect_mutations_postorder(
-            &chunk.dialect,
             &chunk.main_proto,
             &ProtoPath::root(),
             &mut summary,
@@ -72,6 +72,13 @@ impl CaptureMutationSummary {
         } else {
             false
         }
+    }
+
+    /// Check whether running a prototype may assign to one of its upvalue slots.
+    ///
+    /// Other closures that share the variable are not counted.
+    pub(crate) fn assigns_slot(&self, path: &ProtoPath, slot: u8) -> bool {
+        self.exhausted || self.written_slots.contains(&(path.clone(), slot))
     }
 
     /// Check whether a prototype's local register is captured and mutated by any closure.
@@ -182,7 +189,6 @@ fn map_prototype_upvalues(
 }
 
 fn collect_mutations_postorder(
-    dialect: &str,
     proto: &Prototype,
     path: &ProtoPath,
     summary: &mut CaptureMutationSummary,
@@ -190,7 +196,7 @@ fn collect_mutations_postorder(
 ) {
     for (child_idx, child) in proto.protos.iter().enumerate() {
         let child_path = path.child(child_idx);
-        collect_mutations_postorder(dialect, child, &child_path, summary, remaining_budget);
+        collect_mutations_postorder(child, &child_path, summary, remaining_budget);
         if summary.exhausted {
             return;
         }
@@ -202,21 +208,39 @@ fn collect_mutations_postorder(
     }
     *remaining_budget -= 1;
 
-    let instructions = crate::lift_proto_for_dialect(dialect, proto);
-    for inst in &instructions {
-        for write in &inst.writes {
-            if let EffectTarget::Upvalue { index, .. } = write {
-                let canonical_cells = summary
-                    .upvalue_to_cells
-                    .get(&(path.clone(), *index))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        [(path.clone(), SharedCell::Upvalue(*index))]
-                            .into_iter()
-                            .collect()
-                    });
-                summary.mutated_cells.extend(canonical_cells);
+    let roles = discover_roles_lua51(proto);
+    for (pc, instruction) in proto.instructions.iter().enumerate() {
+        let raw = RawInstruction51::from_word(instruction);
+        // A nested function assigns through this slot if it captured it and assigns to its own.
+        if let Lua51PhysicalRole::ClosureBinding {
+            owner_pc,
+            upvalue_index,
+        } = roles.get(pc)
+        {
+            let child = proto.instructions.get(owner_pc).map(|owner| {
+                let child = RawInstruction51::from_word(owner).bx as usize;
+                (path.child(child), upvalue_index as u8)
+            });
+            if raw.opcode == Some(Opcode51::GetUpval)
+                && child.is_some_and(|slot| summary.written_slots.contains(&slot))
+            {
+                summary.written_slots.insert((path.clone(), raw.b as u8));
             }
         }
+        if raw.opcode != Some(Opcode51::SetUpval) || !roles.is_executable(pc) {
+            continue;
+        }
+        let slot = raw.b as u8;
+        summary.written_slots.insert((path.clone(), slot));
+        let cells = summary
+            .upvalue_to_cells
+            .get(&(path.clone(), slot))
+            .cloned()
+            .unwrap_or_else(|| {
+                [(path.clone(), SharedCell::Upvalue(slot))]
+                    .into_iter()
+                    .collect()
+            });
+        summary.mutated_cells.extend(cells);
     }
 }

@@ -188,6 +188,10 @@
                 "$ref": "#/definitions/StableId"
               }
             },
+            "evidence_incomplete": {
+              "description": "True when a limit kept part of the evidence out of the list. The callee is certain.",
+              "type": "boolean"
+            },
             "status": {
               "type": "string",
               "enum": [
@@ -209,6 +213,10 @@
               "items": {
                 "$ref": "#/definitions/StableId"
               }
+            },
+            "evidence_incomplete": {
+              "description": "True when a limit kept part of the evidence out of the list. The reason is certain.",
+              "type": "boolean"
             },
             "reason": {
               "$ref": "#/definitions/CallRelationUnresolvedReason"

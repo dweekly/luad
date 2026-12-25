@@ -298,7 +298,8 @@ The callee and argument-origin analysis throws away a call frame's temporary val
 before it keeps a call's results. It also refuses to use a captured value that might be
 stale across overlapping calls, or a generic `for` loop's control variables. Ordinary
 live locals, new definitions and the results of literal `require` calls keep their
-facts. The [call-frame tests](crates/luad-oracle/tests/test_symbolic_callees_lua51.rs)
+facts, except that a call discards the value of a local that an inner function may have
+changed. The [call-frame tests](crates/luad-oracle/tests/test_symbolic_callees_lua51.rs)
 show the cases. All of these are static facts that hold only under the normal Lua VM
 calling rules and luad's assumptions about name lookup. Changes made from C, through
 reflection or the debug library, and anything a metamethod might do, aren't covered.
@@ -336,14 +337,11 @@ interpreted correctly or that every vendor layout works. The
 something is exploitable, or keep notes between runs. Other tools do those jobs, and
 [the roadmap](ROADMAP.md) suggests which.
 
-Commands that only read a file, such as `disasm` and `inspect`, keep memory in line with its
-size: a 4 MB file that holds nothing but a million calls took 180 MB. The commands that follow
-values through Lua 5.1 code can still need far more. In our tests, `callees` and `origins` took
-2 to 2.6 GB on a 400 KB file built from 100,000 tiny blocks, `export` took 2 GB on a 96 KB file
-that stores and calls one name 8,000 times, and some files under 100 KB kept `callees` or
-`origins` busy for more than 40 seconds. Text and JSON output can also be far larger than the
-input, because each instruction repeats the constant it uses. Run luad under time, memory and
-output limits on files you don't trust.
+A small file can still need far more memory than its size. In our tests, a 4 MB file that
+holds nothing but a million calls took 180 MB in `disasm`, 1.4 GB in `callees` and
+`origins`, and 1.8 GB in `export`. Output can also be far larger than the input, because each
+instruction repeats the constant it uses: a 124 KB file made `origins -f json` write 7.7 GB.
+Run luad under time, memory and output limits on files you don't trust.
 
 "Valid" from `luad validate` means the file fits the selected format and passes the
 listed checks. It doesn't mean the chunk is safe to run, or tell you who made it.

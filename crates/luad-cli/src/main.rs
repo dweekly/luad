@@ -256,6 +256,9 @@ fn is_resource_limit_code(code: &str) -> bool {
             | "CORE-COUNT-001"
             | "ANA-LIMIT-001"
             | "ANA-LIMIT-002"
+            | "ANA-LIMIT-003"
+            | "ANA-LIMIT-004"
+            | "ANA-LIMIT-005"
             | "L51-CODE-001"
             | "L51-CONST-001"
             | "L51-PROTO-001"
@@ -1745,16 +1748,14 @@ fn handle_origins(args: OriginsArgs, writer: &mut impl io::Write) -> io::Result<
         .iter()
         .map(|prototype| prototype.calls.len() + prototype.parameter_fields.len())
         .sum();
+    let limit = analysis.limit_diagnostic();
+    warn_missing_facts(&args.file, limit.as_ref());
+    let mut diagnostics = chunk.diagnostics.clone();
+    diagnostics.extend(limit.clone());
     match args.format {
         OutputFormat::Text => render::render_origins(&analysis, writer)?,
         OutputFormat::Json => render::print_json(
-            &wrap_document(
-                identity,
-                interpretation,
-                config,
-                analysis,
-                chunk.diagnostics.clone(),
-            ),
+            &wrap_document(identity, interpretation, config, analysis, diagnostics),
             writer,
         )?,
         OutputFormat::Jsonl => {
@@ -1795,8 +1796,8 @@ fn handle_origins(args: OriginsArgs, writer: &mut impl io::Write) -> io::Result<
             let summary = JsonlSummaryRecord {
                 record_type: "summary".to_string(),
                 total_records: total_calls,
-                diagnostic_count: chunk.diagnostics.len(),
-                is_truncated: false,
+                diagnostic_count: diagnostics.len(),
+                is_truncated: limit.is_some(),
             };
             render::print_json_line(&summary, writer)?;
         }
@@ -1805,7 +1806,25 @@ fn handle_origins(args: OriginsArgs, writer: &mut impl io::Write) -> io::Result<
             return Ok(ExitCode::UsageError);
         }
     }
-    Ok(ExitCode::Success)
+    Ok(limit_exit(limit.as_ref()))
+}
+
+/// Says on stderr that a limit left facts out of the output, which repeats it as a diagnostic.
+fn warn_missing_facts<'a>(file: &str, limits: impl IntoIterator<Item = &'a Diagnostic>) {
+    for diagnostic in limits {
+        eprintln!(
+            "{}: {file}: {}",
+            "warning".yellow().bold(),
+            diagnostic.message
+        );
+    }
+}
+
+fn limit_exit(limit: Option<&Diagnostic>) -> ExitCode {
+    match limit {
+        Some(_) => ExitCode::LimitExceeded,
+        None => ExitCode::Success,
+    }
 }
 
 fn collect_string_targets<'a>(
@@ -1839,7 +1858,9 @@ fn handle_xrefs(args: XrefsArgs, writer: &mut impl io::Write) -> io::Result<Exit
         return Ok(handle_analysis_validation_failure("chunk", &diags));
     }
 
-    let index = XrefIndex::build(&chunk);
+    let relations = luad_dialect_lua51::is_lua51_profile(&chunk.dialect)
+        .then(|| luad_analysis::analyze_chunk_call_relations(&chunk));
+    let index = XrefIndex::build_with_call_relations(&chunk, relations.as_ref());
 
     let target_id = if let Some(to_str) = &args.to {
         let to_id: StableId = match to_str.parse() {
@@ -1900,6 +1921,21 @@ fn handle_xrefs(args: XrefsArgs, writer: &mut impl io::Write) -> io::Result<Exit
         })
         .collect();
     let total_count = matching_refs.len();
+    // Only a call refers to a prototype by calling it, and no call refers to a string.
+    let wants_calls = string_targets.is_none()
+        && target_id
+            .as_ref()
+            .is_none_or(|id| matches!(id, StableId::Proto(_)));
+    let limit = relations
+        .as_ref()
+        .filter(|_| wants_calls)
+        .and_then(|relations| match &source_id {
+            None => relations.limit_diagnostic(),
+            Some(source) => relations.limit_diagnostic_for(source),
+        });
+    warn_missing_facts(&args.file, limit.as_ref());
+    let mut diagnostics = chunk.diagnostics.clone();
+    diagnostics.extend(limit.clone());
 
     match args.format {
         OutputFormat::Text => {
@@ -1917,7 +1953,7 @@ fn handle_xrefs(args: XrefsArgs, writer: &mut impl io::Write) -> io::Result<Exit
                     entries: matching_refs,
                     total_count,
                 },
-                chunk.diagnostics.clone(),
+                diagnostics,
             );
             render::print_json(&doc, writer)?;
         }
@@ -1943,8 +1979,8 @@ fn handle_xrefs(args: XrefsArgs, writer: &mut impl io::Write) -> io::Result<Exit
             let summary = JsonlSummaryRecord {
                 record_type: "summary".to_string(),
                 total_records: total_count,
-                diagnostic_count: chunk.diagnostics.len(),
-                is_truncated: false,
+                diagnostic_count: diagnostics.len(),
+                is_truncated: limit.is_some(),
             };
             render::print_json_line(&summary, writer)?;
         }
@@ -1954,7 +1990,7 @@ fn handle_xrefs(args: XrefsArgs, writer: &mut impl io::Write) -> io::Result<Exit
         }
     }
 
-    Ok(ExitCode::Success)
+    Ok(limit_exit(limit.as_ref()))
 }
 
 fn handle_query(args: QueryArgs, writer: &mut impl io::Write) -> io::Result<ExitCode> {
@@ -1992,16 +2028,16 @@ fn handle_query(args: QueryArgs, writer: &mut impl io::Write) -> io::Result<Exit
                 }
             };
 
+            let limits = &response.limit_diagnostics;
+            warn_missing_facts(file, limits);
+            let mut diagnostics = chunk.diagnostics.clone();
+            diagnostics.extend(limits.iter().cloned());
+
             match format {
                 OutputFormat::Text => render::render_query(&response, writer)?,
                 OutputFormat::Json => {
-                    let doc = wrap_document(
-                        identity,
-                        interp,
-                        config,
-                        response.clone(),
-                        chunk.diagnostics.clone(),
-                    );
+                    let doc =
+                        wrap_document(identity, interp, config, response.clone(), diagnostics);
                     render::print_json(&doc, writer)?;
                 }
                 OutputFormat::Jsonl => {
@@ -2026,7 +2062,7 @@ fn handle_query(args: QueryArgs, writer: &mut impl io::Write) -> io::Result<Exit
                     let summary = JsonlSummaryRecord {
                         record_type: "summary".to_string(),
                         total_records: response.matches.len(),
-                        diagnostic_count: chunk.diagnostics.len(),
+                        diagnostic_count: diagnostics.len(),
                         is_truncated: response.is_truncated,
                     };
                     render::print_json_line(&summary, writer)?;
@@ -2037,7 +2073,7 @@ fn handle_query(args: QueryArgs, writer: &mut impl io::Write) -> io::Result<Exit
                 }
             }
 
-            Ok(ExitCode::Success)
+            Ok(limit_exit(limits.first()))
         }
         (false, true) => {
             let input_list = args.input_list.clone().unwrap();
@@ -2106,6 +2142,7 @@ fn handle_batch_query(
     let mut skipped_count = 0;
     let mut failed_count = 0;
     let mut total_matches = 0;
+    let mut any_limit_exceeded = false;
 
     render::print_json_line(
         &QueryStartRecord {
@@ -2371,7 +2408,8 @@ fn handle_batch_query(
             render::print_json_line(&rec, writer)?;
         }
 
-        for diag in &chunk.diagnostics {
+        any_limit_exceeded |= !response.limit_diagnostics.is_empty();
+        for diag in chunk.diagnostics.iter().chain(&response.limit_diagnostics) {
             let rec = JsonlDataRecord {
                 record_type: "diagnostic".to_string(),
                 context: context.clone(),
@@ -2389,7 +2427,7 @@ fn handle_batch_query(
             status: "succeeded".to_string(),
             error: None,
             instruction_count: 0,
-            diagnostic_count: chunk.diagnostics.len(),
+            diagnostic_count: chunk.diagnostics.len() + response.limit_diagnostics.len(),
             is_truncated: response.is_truncated,
             emitted_fact_count: response.matches.len(),
             available_fact_count,
@@ -2415,6 +2453,8 @@ fn handle_batch_query(
 
     if succeeded_count == 0 || (args.strict && (skipped_count > 0 || failed_count > 0)) {
         Ok(ExitCode::InvalidInput)
+    } else if any_limit_exceeded {
+        Ok(ExitCode::LimitExceeded)
     } else {
         Ok(ExitCode::Success)
     }
@@ -3409,12 +3449,35 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     .collect::<BTreeMap<_, _>>()
             })
             .unwrap_or_default();
+        let selected_for_lua51 =
+            |family: ExportFactFamily| is_lua51_profile && fact_selection.includes(family);
+        let needs_relations = selected_for_lua51(ExportFactFamily::Xref)
+            || selected_for_lua51(ExportFactFamily::CallRelation);
+        let (callee_analysis, call_relation_analysis) = match (
+            selected_for_lua51(ExportFactFamily::Callee),
+            needs_relations,
+        ) {
+            (true, true) => {
+                let (callees, relations) =
+                    luad_analysis::analyze_chunk_callees_and_relations(&chunk);
+                (Some(callees), Some(relations))
+            }
+            (true, false) => (Some(luad_analysis::analyze_chunk_callees(&chunk)), None),
+            (false, true) => (
+                None,
+                Some(luad_analysis::analyze_chunk_call_relations(&chunk)),
+            ),
+            (false, false) => (None, None),
+        };
         let xref_index = fact_selection
             .includes(ExportFactFamily::Xref)
-            .then(|| XrefIndex::build(&chunk));
-        let callee_analysis = (fact_selection.includes(ExportFactFamily::Callee)
-            && is_lua51_profile)
-            .then(|| luad_analysis::analyze_chunk_callees(&chunk));
+            .then(|| XrefIndex::build_with_call_relations(&chunk, call_relation_analysis.as_ref()));
+        let xref_limit = call_relation_analysis
+            .as_ref()
+            .filter(|_| fact_selection.includes(ExportFactFamily::Xref))
+            .and_then(luad_analysis::ChunkCallRelationAnalysis::limit_diagnostic);
+        let call_relation_analysis = call_relation_analysis
+            .filter(|_| fact_selection.includes(ExportFactFamily::CallRelation));
         let available_callee_count = callee_analysis
             .as_ref()
             .map(|analysis| {
@@ -3425,8 +3488,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     .sum::<usize>()
             })
             .unwrap_or(0);
-        let origin_analysis = (fact_selection.includes(ExportFactFamily::Origin)
-            && is_lua51_profile)
+        let origin_analysis = selected_for_lua51(ExportFactFamily::Origin)
             .then(|| luad_analysis::analyze_chunk_origins(&chunk));
         let available_origin_count = origin_analysis
             .as_ref()
@@ -3438,9 +3500,6 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     .sum::<usize>()
             })
             .unwrap_or(0);
-        let call_relation_analysis = (fact_selection.includes(ExportFactFamily::CallRelation)
-            && is_lua51_profile)
-            .then(|| luad_analysis::analyze_chunk_call_relations(&chunk));
         let available_call_relation_count = call_relation_analysis
             .as_ref()
             .map(|analysis| {
@@ -3543,11 +3602,17 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
         drop(emitter);
 
         let mut file_diagnostics = chunk.diagnostics.clone();
-        for diag in link_diagnostics {
+        let limit = origin_analysis
+            .as_ref()
+            .and_then(luad_analysis::ChunkOriginAnalysis::limit_diagnostic);
+        for diag in link_diagnostics.into_iter().chain(limit).chain(xref_limit) {
             if !file_diagnostics.iter().any(|d| d.code == diag.code) {
                 file_diagnostics.push(diag);
             }
         }
+        let facts_missing = file_diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code.starts_with("ANA-LIMIT-"));
 
         for diag in &file_diagnostics {
             if classify_diagnostic(diag) == ExitCode::LimitExceeded {
@@ -3564,7 +3629,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
         succeeded_count += 1;
         total_instructions += instruction_count;
 
-        let is_truncated = emitted_count < available_fact_count;
+        let is_truncated = facts_missing || emitted_count < available_fact_count;
         let end_rec = FileEndRecord {
             record_type: "file_end".to_string(),
             path: identity.path.clone(),

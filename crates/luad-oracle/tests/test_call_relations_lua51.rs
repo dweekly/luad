@@ -228,6 +228,7 @@ fn test_call_relation_killer_mutations_are_rejected() {
         callee: luad_core::ProtoPath::root().child(0),
         basis: CallRelationBasis::ClosureValue,
         evidence: vec![conflict.call_id.clone()],
+        evidence_incomplete: false,
     };
     assert_ne!(invented, expected, "erased CFG conflict must be detected");
 
@@ -249,6 +250,7 @@ fn test_call_relation_killer_mutations_are_rejected() {
         callee: luad_core::ProtoPath::root().child(0),
         basis: CallRelationBasis::UniqueGlobalStore,
         evidence: vec![collision.call_id.clone()],
+        evidence_incomplete: false,
     };
     assert_ne!(
         collapsed, expected,

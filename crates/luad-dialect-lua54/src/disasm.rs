@@ -10,7 +10,7 @@ use luad_core::disasm::{
 use luad_core::id::StableId;
 use luad_core::model::{ConstantValue, Prototype};
 use luad_core::provenance::{Confidence, SourceLocation};
-use luad_core::scalar::render_constant;
+use luad_core::scalar::{render_byte_string, render_constant, BYTE_STRING_PREVIEW_BYTES};
 
 use crate::opcodes::{Opcode54, RawInstruction54};
 use crate::validator::required_companion;
@@ -22,8 +22,8 @@ pub fn disassemble_proto_lua54(proto: &Prototype) -> DisassembledPrototype {
     let mut instructions = Vec::with_capacity(proto.instructions.len());
     let mut proto_diagnostics = Vec::new();
 
-    for pc in 0..proto.instructions.len() {
-        if let Some(instruction) = disassemble_instruction_at_lua54(proto, pc) {
+    for (pc, line) in proto.line_numbers().into_iter().enumerate() {
+        if let Some(instruction) = disassemble_instruction_at_lua54(proto, pc, line) {
             proto_diagnostics.extend(instruction.diagnostics.clone());
             instructions.push(instruction);
         }
@@ -53,14 +53,17 @@ pub fn disassemble_proto_lua54(proto: &Prototype) -> DisassembledPrototype {
 /// The instruction at `pc` as it appears in the listing of its prototype: one that is
 /// followed by a word that belongs to it points forward to that word.
 ///
+/// `line` is this instruction's entry in [`Prototype::line_numbers`], zero when unknown.
+///
 /// `None` when `pc` is past the end of the code.
 #[must_use]
 pub fn disassemble_instruction_at_lua54(
     proto: &Prototype,
     pc: usize,
+    line: usize,
 ) -> Option<DisassembledInstruction> {
     let word = proto.instructions.get(pc)?.raw_word;
-    Some(disassemble_instruction_lua54(proto, pc, word))
+    Some(disassemble_word(proto, pc, word, line))
 }
 
 /// Disassemble a single Lua 5.4 instruction word within its owning prototype context.
@@ -69,6 +72,15 @@ pub fn disassemble_instruction_lua54(
     proto: &Prototype,
     pc: usize,
     raw_word: u32,
+) -> DisassembledInstruction {
+    disassemble_word(proto, pc, raw_word, proto.get_line_for_pc(pc))
+}
+
+fn disassemble_word(
+    proto: &Prototype,
+    pc: usize,
+    raw_word: u32,
+    line: usize,
 ) -> DisassembledInstruction {
     let raw = RawInstruction54::decode(raw_word);
     let raw_hex = format!("0x{:08x}", raw_word);
@@ -86,14 +98,7 @@ pub fn disassemble_instruction_lua54(
         .map(|i| i.source.clone())
         .unwrap_or_else(|| SourceLocation::new(0, &raw_word.to_le_bytes()));
 
-    let line = {
-        let l = proto.get_line_for_pc(pc);
-        if l > 0 {
-            Some(l)
-        } else {
-            None
-        }
-    };
+    let line = Some(line).filter(|&line| line > 0);
 
     let encoded_operands = EncodedOperands {
         a: raw.a,
@@ -221,11 +226,7 @@ pub fn disassemble_instruction_lua54(
             operands.push(op_upval("B", raw.b, proto));
             let c_idx = raw.c as usize;
             let res = resolve_const(proto, c_idx, &inst_id, &source, &mut diagnostics);
-            let upval_name = proto
-                .upvalues
-                .get(raw.b as usize)
-                .and_then(|u| u.name.as_ref().map(|s| s.display.clone()))
-                .unwrap_or_else(|| "-".into());
+            let upval_name = upvalue_name(proto, raw.b).unwrap_or_else(|| "-".to_string());
             let prev = res
                 .as_ref()
                 .map(|c| format!("{} {}", upval_name, c.preview));
@@ -710,9 +711,13 @@ fn count_or_all(encoded: u8) -> String {
     }
 }
 
-/// Name of an upvalue, when the chunk still has one.
+/// Name of an upvalue for a comment, when the chunk still has one. A long name is cut, because
+/// every use repeats it.
 fn upvalue_name(proto: &Prototype, idx: u8) -> Option<String> {
     let name = proto.upvalues.get(idx as usize)?.name.as_ref()?;
+    if name.raw_bytes.len() > BYTE_STRING_PREVIEW_BYTES {
+        return Some(render_byte_string(&name.raw_bytes));
+    }
     Some(name.display.to_string())
 }
 

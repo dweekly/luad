@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CallArgumentWindow, CallRelationBasis, CallRelationResolution, CallRelationUnresolvedReason,
-    CalleeResolution, CalleeUnresolvedReason, ChunkCallRelationAnalysis, ChunkCalleeAnalysis,
-    ChunkLinkResult, ChunkOriginAnalysis, CrossChunkLinkFact, LinkConvention, LinkStatus,
+    CalleeResolution, ChunkCallRelationAnalysis, ChunkCalleeAnalysis, ChunkLinkResult,
+    ChunkOriginAnalysis, CrossChunkLinkFact, LinkConvention, LinkStatus,
 };
 
 /// One accepted fact naming the target as a call site's callee.
@@ -26,12 +26,18 @@ pub enum CallerBasis {
     CallRelation {
         basis: CallRelationBasis,
         evidence: Vec<StableId>,
+        /// True when a limit kept part of the evidence out of the list. The callee is certain.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        evidence_incomplete: bool,
     },
     /// A resolved cross-chunk link under the requested convention.
     CrossChunkLink {
         convention: String,
         label_segments: Vec<Arc<str>>,
         evidence: Vec<StableId>,
+        /// True when a limit left only the evidence from the calling site. The callee is certain.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        evidence_incomplete: bool,
         /// Assumptions the link rests on (`trusted-init`); omitted when none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         assumptions: Vec<String>,
@@ -121,20 +127,6 @@ pub struct AttributedCaller {
 pub struct FileCallerAttribution {
     pub callers: Vec<AttributedCaller>,
     pub counts: CallSiteCounts,
-}
-
-fn is_limit_callee(reason: CalleeUnresolvedReason) -> bool {
-    matches!(
-        reason,
-        CalleeUnresolvedReason::PathLimit | CalleeUnresolvedReason::AnalysisLimit
-    )
-}
-
-fn is_limit_relation(reason: CallRelationUnresolvedReason) -> bool {
-    matches!(
-        reason,
-        CallRelationUnresolvedReason::PathLimit | CallRelationUnresolvedReason::AnalysisLimit
-    )
 }
 
 /// The serialized (kebab-case) name of a reason; callee reasons share these names.
@@ -246,12 +238,14 @@ fn classify_site(
         callee: proto,
         basis,
         evidence,
+        evidence_incomplete,
     }) = relation
     {
         if identity == target && proto == target_proto {
             target_bases.push(CallerBasis::CallRelation {
                 basis: *basis,
                 evidence: evidence.clone(),
+                evidence_incomplete: *evidence_incomplete,
             });
         } else {
             names_other = true;
@@ -274,6 +268,7 @@ fn classify_site(
                 convention: convention.map_or("", LinkConvention::as_str).to_string(),
                 label_segments: link.label_segments.clone(),
                 evidence: link.evidence.clone(),
+                evidence_incomplete: link.evidence_incomplete,
                 assumptions: link.assumptions.clone(),
             });
         } else {
@@ -290,12 +285,12 @@ fn classify_site(
     }
 
     if let CalleeResolution::Unresolved { reason } = callee {
-        if is_limit_callee(*reason) {
+        if reason.is_limit() {
             return SiteClass::Degraded(format!("callee:{}", reason_name((*reason).into())));
         }
     }
     if let Some(CallRelationResolution::Unresolved { reason, .. }) = relation {
-        if is_limit_relation(*reason) {
+        if reason.is_limit() {
             return SiteClass::Degraded(format!("call_relation:{}", reason_name(*reason)));
         }
     }

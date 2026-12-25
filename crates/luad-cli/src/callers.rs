@@ -8,10 +8,11 @@ use std::io;
 
 use colored::Colorize;
 use luad_analysis::{
-    analyze_chunk_call_relations, analyze_chunk_callees, analyze_chunk_origins,
+    analyze_chunk_callees, analyze_chunk_callees_and_relations, analyze_chunk_origins,
     analyze_chunk_prototype_identities, attach_argument_windows, attribute_file_callers,
-    index_chunk_module_exports, resolve_chunk_links, validate_for_analysis, CallSiteCounts,
-    CallerFileFacts, CallerSite, LinkConvention, ModuleExportIndex, PrototypeIdentityFact,
+    index_chunk_module_exports, resolve_chunk_links_with_callees, validate_for_analysis,
+    CallSiteCounts, CallerFileFacts, CallerSite, LinkConvention, ModuleExportIndex,
+    PrototypeIdentityFact,
 };
 use luad_core::diagnostic::Diagnostic;
 use luad_core::dialect::ResolvedInterpretation;
@@ -333,9 +334,18 @@ pub(crate) fn handle_callers(
                    is_target: bool,
                    callers: &mut Vec<CallerSite>|
      -> Result<(CallSiteCounts, Vec<Diagnostic>), StableId> {
-        let callees = analyze_chunk_callees(chunk);
-        let relations = is_target.then(|| analyze_chunk_call_relations(chunk));
-        let links = convention.map(|c| (resolve_chunk_links(identity, chunk, &index, c), c));
+        let (callees, relations) = if is_target {
+            let (callees, relations) = analyze_chunk_callees_and_relations(chunk);
+            (callees, Some(relations))
+        } else {
+            (analyze_chunk_callees(chunk), None)
+        };
+        let links = convention.map(|c| {
+            (
+                resolve_chunk_links_with_callees(identity, chunk, &callees, &index, c),
+                c,
+            )
+        });
         let facts = CallerFileFacts {
             identity,
             callees: &callees,
@@ -352,8 +362,9 @@ pub(crate) fn handle_callers(
             )?);
         }
         let mut file_diagnostics = chunk.diagnostics.clone();
-        if let Some((result, _)) = &links {
-            file_diagnostics.extend(result.diagnostics.iter().cloned());
+        match &links {
+            Some((result, _)) => file_diagnostics.extend(result.diagnostics.iter().cloned()),
+            None => file_diagnostics.extend(callees.limit_diagnostic()),
         }
         Ok((attribution.counts, file_diagnostics))
     };
@@ -452,12 +463,18 @@ pub(crate) fn handle_callers(
     callers.truncate(args.max_callers);
 
     let count = |status| files.iter().filter(|f| f.status == status).count();
-    let limit_class = index.export_limit_exceeded
+    let calls_missing = files
+        .iter()
+        .flat_map(|file| &file.diagnostics)
+        .any(|diagnostic| diagnostic.code == "ANA-LIMIT-004");
+    let limit_class = calls_missing
+        || index.export_limit_exceeded
         || files
             .iter()
             .filter_map(|f| f.counts.as_ref())
             .any(|counts| counts.degraded.keys().any(|reason| is_limit_reason(reason)));
-    let degraded = !index.dynamic_artifacts.is_empty()
+    let degraded = calls_missing
+        || !index.dynamic_artifacts.is_empty()
         || index.export_limit_exceeded
         || files
             .iter()
@@ -747,7 +764,15 @@ fn describe_arguments(
     use luad_analysis::CallArgumentWindow;
     let (arguments, open) = match window {
         CallArgumentWindow::Fixed { arguments } => (arguments, None),
-        CallArgumentWindow::Open { reason, arguments } => (arguments, Some(serde_plain(reason))),
+        CallArgumentWindow::Open {
+            reason,
+            arguments,
+            argument_count,
+        } => {
+            let count =
+                argument_count.map_or(String::new(), |count| format!("{count} arguments, "));
+            (arguments, Some(format!("{count}{}", serde_plain(reason))))
+        }
     };
     let mut parts: Vec<String> = arguments
         .iter()
