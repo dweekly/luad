@@ -246,32 +246,39 @@ fn lua55() {
     );
 }
 
-type Check = (&'static str, fn(&str) -> (Verdict, Vec<Diagnostic>));
+type Check = (&'static str, fn(&str) -> Chunk, Validate);
 
-/// Every version, compiling a source and validating the result.
+/// Every version, with its compiler and its validation.
 const CHECKS: [Check; 5] = [
-    ("5.1", |source| {
-        let chunk = luad_oracle::compile_and_parse_lua51(source, true).expect("compile");
-        luad_dialect_lua51::validate_chunk_lua51(&chunk)
-    }),
-    ("5.2", |source| {
-        let chunk = luad_oracle::compile_and_parse_lua52(source, true).expect("compile");
-        luad_dialect_lua52::validate_chunk_lua52(&chunk)
-    }),
-    ("5.3", |source| {
-        let chunk = luad_oracle::compile_and_parse_lua53(source, true).expect("compile");
-        luad_dialect_lua53::validate_chunk_lua53(&chunk)
-    }),
-    ("5.4", |source| {
-        let chunk = luad_oracle::compile_and_parse_lua54(source, true).expect("compile");
-        luad_dialect_lua54::validate_chunk_lua54(&chunk)
-    }),
-    ("5.5", |source| {
-        let bytes = luad_oracle::compile_source_lua55(source, true).expect("compile");
-        let mut reader = luad_core::reader::SafeReader::new(&bytes);
-        let chunk = luad_dialect_lua55::decode_chunk_lua55(&mut reader).expect("decode");
-        luad_dialect_lua55::validate_chunk_lua55(&chunk)
-    }),
+    (
+        "5.1",
+        |source| luad_oracle::compile_and_parse_lua51(source, true).expect("compile"),
+        |chunk| luad_dialect_lua51::validate_chunk_lua51(chunk),
+    ),
+    (
+        "5.2",
+        |source| luad_oracle::compile_and_parse_lua52(source, true).expect("compile"),
+        |chunk| luad_dialect_lua52::validate_chunk_lua52(chunk),
+    ),
+    (
+        "5.3",
+        |source| luad_oracle::compile_and_parse_lua53(source, true).expect("compile"),
+        |chunk| luad_dialect_lua53::validate_chunk_lua53(chunk),
+    ),
+    (
+        "5.4",
+        |source| luad_oracle::compile_and_parse_lua54(source, true).expect("compile"),
+        |chunk| luad_dialect_lua54::validate_chunk_lua54(chunk),
+    ),
+    (
+        "5.5",
+        |source| {
+            let bytes = luad_oracle::compile_source_lua55(source, true).expect("compile");
+            let mut reader = luad_core::reader::SafeReader::new(&bytes);
+            luad_dialect_lua55::decode_chunk_lua55(&mut reader).expect("decode")
+        },
+        |chunk| luad_dialect_lua55::validate_chunk_lua55(chunk),
+    ),
 ];
 
 /// The compiler sizes a frame to fit, so these use its last register, or name the one after it.
@@ -300,8 +307,8 @@ fn compiled_functions_with_a_full_frame_are_valid() {
         ("5.3", format!("local {}; f({})", names(200), names(52))),
     ];
     for (since, source) in &sources {
-        for (version, validate) in CHECKS.iter().filter(|(version, _)| version >= since) {
-            let (verdict, diagnostics) = validate(source);
+        for (version, compile, validate) in CHECKS.iter().filter(|check| check.0 >= *since) {
+            let (verdict, diagnostics) = validate(&compile(source));
             assert_ne!(
                 verdict,
                 Verdict::Invalid,
@@ -327,6 +334,9 @@ fn varargprep_and_close_must_fit_the_frame() {
         let original = chunk.main_proto.instructions[pc].raw_word;
         for (a, refused) in [(frame, false), (frame + 1, true)] {
             chunk.main_proto.instructions[pc].raw_word = original & !(0xff << 7) | a << 7;
+            if name == "VARARGPREP" {
+                chunk.main_proto.numparams = u8::try_from(a).expect("parameters");
+            }
             let result = luad_dialect_lua54::validate_chunk_lua54(&chunk);
             assert_eq!(
                 result.0 == Verdict::Invalid,
@@ -336,5 +346,155 @@ fn varargprep_and_close_must_fit_the_frame() {
             );
         }
         chunk.main_proto.instructions[pc].raw_word = original;
+        chunk.main_proto.numparams = 0;
+    }
+}
+
+#[test]
+fn variable_arguments_are_prepared_once_at_the_start() {
+    let source = "local a, b = ...; sink(a, b)";
+    let bytes = luad_oracle::compile_source_lua55(source, true).expect("5.5 compile");
+    let mut reader = luad_core::reader::SafeReader::new(&bytes);
+    let lua55 = luad_dialect_lua55::decode_chunk_lua55(&mut reader).expect("5.5 decode");
+    type Case = (Chunk, Validate, &'static str);
+    let cases: [Case; 2] = [
+        (
+            luad_oracle::compile_and_parse_lua54(source, true).expect("5.4 compile"),
+            |chunk| luad_dialect_lua54::validate_chunk_lua54(chunk),
+            "L54-VAL-VARARG-001",
+        ),
+        (
+            lua55,
+            |chunk| luad_dialect_lua55::validate_chunk_lua55(chunk),
+            "L55-VARARG-001",
+        ),
+    ];
+    for (chunk, validate, code) in cases {
+        let refused = |chunk: &Chunk| {
+            let (verdict, diagnostics) = validate(chunk);
+            let named = diagnostics.iter().any(|found| found.code == code);
+            assert_eq!(verdict == Verdict::Invalid, named, "{diagnostics:?}");
+            named
+        };
+        assert!(!refused(&chunk), "{code}: as compiled");
+        let words = |chunk: &mut Chunk, from: usize, to: usize| {
+            let word = chunk.main_proto.instructions[from].raw_word;
+            chunk.main_proto.instructions[to].raw_word = word;
+        };
+        // Again after the variables were set, so they would be lost.
+        let mut again = chunk.clone();
+        words(&mut again, 0, 2);
+        assert!(refused(&again), "{code}: twice");
+        let mut never = chunk.clone();
+        words(&mut never, 1, 0);
+        assert!(refused(&never), "{code}: never");
+        let mut fixed = chunk;
+        fixed.main_proto.is_vararg = 0;
+        assert!(refused(&fixed), "{code}: without variable arguments");
+    }
+}
+
+#[test]
+fn an_open_count_needs_an_open_call_or_vararg_right_before_it() {
+    // Each takes all results of the `...` or call before it.
+    let sources = [
+        ("CALL", "f(...)"),
+        ("CALL", "f(g())"),
+        ("RETURN", "return 1, ..."),
+        ("RETURN", "return 1, g()"),
+        ("SETLIST", "local t = {...}"),
+        ("SETLIST", "local t = {1, g()}"),
+        ("TAILCALL", "return f(...)"),
+    ];
+    for (taker, source) in sources {
+        for (version, compile, validate) in CHECKS {
+            let chunk = compile(source);
+            let refused = |chunk: &Chunk| {
+                let (verdict, diagnostics) = validate(chunk);
+                let named = diagnostics
+                    .iter()
+                    .any(|found| found.code.ends_with("-OPEN-001"));
+                assert!(!named || verdict == Verdict::Invalid, "{diagnostics:?}");
+                named.then(|| format!("{diagnostics:?}"))
+            };
+            assert_eq!(refused(&chunk), None, "{version}: {source}");
+            // Without the open one, by each instruction that could be in its place.
+            let words = &chunk.main_proto.instructions;
+            let mut named = 0;
+            for pc in 1..words.len() {
+                let mut changed = chunk.clone();
+                changed.main_proto.instructions[pc - 1].raw_word = words[words.len() - 1].raw_word;
+                if refused(&changed).is_some_and(|found| found.contains(taker)) {
+                    named += 1;
+                }
+            }
+            assert_eq!(named, 1, "{version}: {source}");
+        }
+    }
+}
+
+/// Arithmetic of Lua 5.4 and 5.5 leaves its result to the metamethod word after it.
+#[test]
+fn no_jump_goes_past_arithmetic_to_its_metamethod_word() {
+    for (arithmetic, word) in [
+        ("a + a", "MMBIN"),
+        ("a + 1", "MMBINI"),
+        ("a * 1.5", "MMBINK"),
+    ] {
+        // The JMP after the test goes past `h()`, to the arithmetic.
+        let source = format!("local a = ... if a then h() end a = {arithmetic} f(a)");
+        for (version, compile, validate) in CHECKS {
+            if !matches!(version, "5.4" | "5.5") {
+                continue;
+            }
+            let chunk = compile(&source);
+            let is_refused = |chunk: &Chunk| {
+                let (_, diagnostics) = validate(chunk);
+                diagnostics.iter().any(|found| {
+                    found.code.ends_with("-COMPANION-001")
+                        && found.message.starts_with("JMP at PC")
+                        && found.message.contains(&format!("the {word} at"))
+                })
+            };
+            assert!(!is_refused(&chunk), "{version}");
+            let refused = (0..chunk.main_proto.instructions.len()).filter(|&pc| {
+                let mut changed = chunk.clone();
+                let word = &mut changed.main_proto.instructions[pc].raw_word;
+                *word = word.wrapping_add(1 << 7);
+                is_refused(&changed)
+            });
+            assert_eq!(refused.count(), 1, "{version}: {source}");
+        }
+    }
+}
+
+/// Every version refuses a jump that skips what sets the stack top for the next instruction.
+#[test]
+fn no_jump_goes_past_what_leaves_open_values() {
+    // The JMP after the test goes past `h()`, to the first word of `f(...)`.
+    let source = "local a = ... if a then h() end f(...)";
+    for (version, compile, validate) in CHECKS {
+        let chunk = compile(source);
+        let is_refused = |chunk: &Chunk| {
+            let (_, diagnostics) = validate(chunk);
+            let mut found = diagnostics.iter();
+            found.any(|found| {
+                found.code.ends_with("-OPEN-001") && found.message.contains("JMP at PC")
+            })
+        };
+        assert!(!is_refused(&chunk), "{version}");
+        // f, its open VARARG and the call itself are two words further on.
+        let step = if matches!(version, "5.4" | "5.5") {
+            7
+        } else {
+            14
+        };
+        let refused = (0..chunk.main_proto.instructions.len()).filter(|&pc| {
+            let mut changed = chunk.clone();
+            let word = &mut changed.main_proto.instructions[pc].raw_word;
+            *word = word.wrapping_add(2 << step);
+            is_refused(&changed)
+        });
+        assert_eq!(refused.count(), 1, "{version}");
     }
 }

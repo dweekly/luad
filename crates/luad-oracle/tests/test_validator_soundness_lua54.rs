@@ -26,10 +26,11 @@ fn word_at((pc, raw_word): (usize, u32)) -> InstructionWord {
     }
 }
 
-/// Validates a function with 3 registers, 3 constants and these instructions.
+/// Validates a function with 3 registers, 3 constants, no `...` and these instructions.
 fn diagnostics(words: &[u32]) -> Vec<Diagnostic> {
     let mut chunk = create_valid_dummy_chunk();
     chunk.main_proto.maxstacksize = 3;
+    chunk.main_proto.is_vararg = 0;
     let constant = chunk.main_proto.constants[0].clone();
     chunk.main_proto.constants = vec![constant; 3];
     chunk.main_proto.instructions = words.iter().copied().enumerate().map(word_at).collect();
@@ -98,14 +99,68 @@ fn companion_words_must_be_paired() {
 }
 
 #[test]
+fn an_instruction_that_runs_the_next_word_needs_the_right_one() {
+    use Opcode54 as Op;
+    let abc = RawInstruction54::encode_iabc;
+    let abx = RawInstruction54::encode_iabx;
+    let ret = abc(Op::Return0, 0, 0, 0, 0);
+    let jump = RawInstruction54::encode_isj(Op::Jmp, 0);
+    let reported =
+        |words: &[u32]| error_codes(words).contains(&"L54-VAL-COMPANION-001".to_string());
+    for op in [
+        Op::Eq,
+        Op::Lt,
+        Op::Le,
+        Op::Eqk,
+        Op::Eqi,
+        Op::Lti,
+        Op::Lei,
+        Op::Gti,
+        Op::Gei,
+        Op::Test,
+        Op::Testset,
+    ] {
+        assert!(!reported(&[abc(op, 0, 0, 0, 0), jump, ret]), "{op:?}");
+        assert!(reported(&[abc(op, 0, 0, 0, 0), ret, ret]), "{op:?}");
+    }
+
+    let call = |a| abc(Op::Tforcall, a, 0, 1, 0);
+    let back = |a| abx(Op::Tforloop, a, 2);
+    let enter = abx(Op::Tforprep, 0, 0);
+    assert!(!reported(&[enter, call(0), back(0), ret]));
+    for damaged in [
+        [enter, ret, ret, ret],
+        [enter, call(1), back(1), ret],
+        [enter, call(0), back(1), ret],
+        [enter, call(0), jump, ret],
+    ] {
+        assert!(reported(&damaged));
+    }
+
+    // `x - 1` is an ADDI of -1 completed by `__sub` with 1.
+    let immediate = |value: i32| (value + 127) as u8;
+    let addi = abc(Op::Addi, 0, 1, immediate(-1), 0);
+    let word = |a, value| abc(Op::Mmbini, a, immediate(value), 7, 0);
+    assert!(!reported(&[addi, word(1, 1), ret]));
+    assert!(!reported(&[addi, word(1, -1), ret]));
+    assert!(reported(&[addi, word(0, 1), ret]));
+    assert!(reported(&[addi, word(1, 2), ret]));
+    let add = abc(Op::Add, 0, 1, 2, 0);
+    assert!(!reported(&[add, abc(Op::Mmbin, 1, 2, 6, 0), ret]));
+    assert!(reported(&[add, abc(Op::Mmbin, 1, 1, 6, 0), ret]));
+    assert!(reported(&[add, abc(Op::Mmbin, 0, 2, 6, 0), ret]));
+}
+
+#[test]
 fn loops_and_table_sizes_must_be_possible() {
     let abc = RawInstruction54::encode_iabc;
     let abx = RawInstruction54::encode_iabx;
     let ret = abc(Opcode54::Return0, 0, 0, 0, 0);
-    // A loop needs more than the 3 registers here, which is reported apart.
+    // A loop needs more than the 3 registers here and its other instructions, which are
+    // reported apart.
     let jumps = |words: &[u32]| {
         let mut codes = error_codes(words);
-        codes.retain(|code| code != "L54-VAL-REG-001");
+        codes.retain(|code| code == "L54-VAL-JUMP-001");
         codes
     };
     for op in [
@@ -223,8 +278,11 @@ fn constant_operands_must_exist() {
         (abc(Op::Settabup, 0, 0, 2, 1), abc(Op::Settabup, 0, 0, 3, 1)),
         (abc(Op::Eqk, 0, 2, 0, 0), abc(Op::Eqk, 0, 3, 0, 0)),
     ] {
-        assert!(error_codes(&[good]).is_empty());
-        assert_eq!(error_codes(&[bad]), ["L54-VAL-CONST-001"]);
+        // A test needs a jump after it.
+        let next = RawInstruction54::encode_isj(Op::Jmp, 0);
+        let ret = abc(Op::Return0, 0, 0, 0, 0);
+        assert!(error_codes(&[good, next, ret]).is_empty());
+        assert_eq!(error_codes(&[bad, next, ret]), ["L54-VAL-CONST-001"]);
     }
     let loadkx = |ax| {
         error_codes(&[
@@ -264,16 +322,24 @@ fn test_all_83_opcodes_parse_and_validate_without_false_positives() {
     child.protos = vec![];
     chunk.main_proto.protos = vec![child];
 
-    // Companion words only mean something next to their owner, so each owner brings its own.
+    // Companion words only mean something next to their owner, so each owner brings its own,
+    // and VARARGPREP belongs at the start.
     let mut words = Vec::new();
-    for op_num in 0..=82 {
+    let prologue = Opcode54::Varargprep as u8;
+    for op_num in std::iter::once(prologue).chain((0..=82).filter(|op| *op != prologue)) {
         let op = Opcode54::from_u8(op_num).unwrap_or_else(|| panic!("Opcode {op_num} must exist"));
         assert!(!op.name().is_empty());
         let companion = match op {
             Opcode54::Mmbin | Opcode54::Mmbini | Opcode54::Mmbink | Opcode54::Extraarg => continue,
             Opcode54::Loadkx | Opcode54::Newtable => Some(Opcode54::Extraarg),
-            _ => op.metamethod_companion(),
+            // The rest of a generic loop follows it in the order of the opcodes.
+            Opcode54::Tforcall => None,
+            _ => op.metamethod_companion().or(op.second_half()),
         };
+        // With zeros for operands these take open values, which something has to leave.
+        if matches!(op, Opcode54::Call | Opcode54::Setlist) {
+            words.push(RawInstruction54::encode_iabc(Opcode54::Vararg, 0, 0, 0, 0));
+        }
         words.push(match op.mode() {
             luad_dialect_lua54::OpMode54::IsJ => RawInstruction54::encode_isj(op, 0),
             luad_dialect_lua54::OpMode54::IAx => RawInstruction54::encode_iax(op, 0),
@@ -283,6 +349,7 @@ fn test_all_83_opcodes_parse_and_validate_without_false_positives() {
         });
         words.extend(companion.map(|c| match c {
             Opcode54::Extraarg => RawInstruction54::encode_iax(c, 0),
+            Opcode54::Jmp => RawInstruction54::encode_isj(c, 0),
             _ => RawInstruction54::encode_iabc(c, 0, 0, 6, 0),
         }));
     }
@@ -315,6 +382,7 @@ fn test_jmp_with_high_a_slot_bits_does_not_fail_stack_size_check() {
     // In Lua 5.4, JMP uses format sJ where sJ occupies bits 7..31 (including where A would be in iABC).
     // encode_isj(Opcode54::Jmp, 0) sets the biased offset where the lower 8 bits (the A slot) are 0xFF (255).
     let raw_jmp = RawInstruction54::encode_isj(Opcode54::Jmp, 0);
+    chunk.main_proto.is_vararg = 0;
     chunk.main_proto.instructions = vec![
         InstructionWord {
             id: StableId::instruction(ProtoPath::root(), 0),

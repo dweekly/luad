@@ -343,7 +343,8 @@ fn available(profile: &str, family: &str) -> bool {
     match family {
         "prototype" | "constant" | "upvalue" => true,
         "instruction" | "xref" => matches!(profile, "lua5.1" | "lua5.4"),
-        "callee" | "origin" | "call_relation" | "prototype_identity" => profile == "lua5.1",
+        "callee" | "origin" | "call_relation" => matches!(profile, "lua5.1" | "lua5.4"),
+        "prototype_identity" => profile == "lua5.1",
         _ => panic!("unknown test family"),
     }
 }

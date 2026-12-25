@@ -64,7 +64,7 @@ fn test_call_relation_matrix_histogram_and_cardinality_are_pinned() {
             ("unresolved:MultiplePrototypeStores".to_string(), 1),
             ("unresolved:MutableCapture".to_string(), 1),
             ("unresolved:NonClosureStore".to_string(), 1),
-            ("unresolved:Overwritten".to_string(), 2),
+            ("unresolved:CallResult".to_string(), 2),
         ])
     );
     assert_eq!(all_facts(&analysis).len(), 14);

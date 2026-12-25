@@ -212,7 +212,7 @@ pub struct CalleesArgs {
     #[arg(short, long, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
 
-    /// Explicit Lua 5.1 dialect/profile override.
+    /// Explicit dialect override (e.g. 'lua5.1', 'lua5.1-lnum32', 'lua5.1-lnum32-tplink', 'lua5.4').
     #[arg(short, long)]
     pub dialect: Option<String>,
 }
@@ -226,14 +226,14 @@ pub struct CallgraphArgs {
     #[arg(short, long, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
 
-    /// Explicit Lua 5.1 dialect/profile override.
+    /// Explicit dialect override (e.g. 'lua5.1', 'lua5.1-lnum32', 'lua5.1-lnum32-tplink', 'lua5.4').
     #[arg(short, long)]
     pub dialect: Option<String>,
 }
 
 #[derive(Args, Debug)]
 pub struct CallsArgs {
-    /// Compiled Lua 5.1 files, or folders searched for them.
+    /// Compiled Lua 5.1 or 5.4 files, or folders searched for them.
     pub paths: Vec<String>,
 
     /// Only list calls to this name, e.g. 'os.execute'. 'exec' also finds 'luci.sys.exec'.
@@ -257,7 +257,7 @@ pub struct CallsArgs {
     #[arg(short, long, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
 
-    /// Explicit Lua 5.1 dialect/profile override.
+    /// Explicit dialect override (e.g. 'lua5.1', 'lua5.1-lnum32', 'lua5.1-lnum32-tplink', 'lua5.4').
     #[arg(short, long)]
     pub dialect: Option<String>,
 }
@@ -308,7 +308,7 @@ pub struct OriginsArgs {
     #[arg(short, long, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
 
-    /// Explicit Lua 5.1 dialect/profile override.
+    /// Explicit dialect override (e.g. 'lua5.1', 'lua5.1-lnum32', 'lua5.1-lnum32-tplink', 'lua5.4').
     #[arg(short, long)]
     pub dialect: Option<String>,
 }

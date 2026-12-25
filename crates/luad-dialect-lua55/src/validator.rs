@@ -57,11 +57,54 @@ fn uses_register_a(op: Opcode55) -> bool {
     )
 }
 
+/// Whether a metamethod word names the operands of the arithmetic instruction before it.
+///
+/// Otherwise the instruction computes one thing for numbers and another for the rest. The
+/// compiler writes `x - 1` as an `ADDI` of -1 completed by `__sub` with 1, and `x << 1` as a
+/// `SHRI` of -1 completed by `__shl` with 1, so an immediate may have its sign changed.
+fn completes(owner: &RawInstruction55, word: &RawInstruction55) -> bool {
+    let second = if word.opcode == Some(Opcode55::Mmbini) {
+        word.sb.abs() == owner.sc.abs()
+    } else {
+        word.b == owner.c
+    };
+    word.a == owner.b && second
+}
+
+/// Why the VM would not run a generic loop's instructions as one loop.
+///
+/// `TFORPREP` runs the word it jumps to as a `TFORCALL`, and that runs the next word as a
+/// `TFORLOOP`, each on the registers of the word before.
+fn generic_loop_fault(
+    op: Opcode55,
+    raw: &RawInstruction55,
+    pc: usize,
+    word_at: impl Fn(usize) -> Option<RawInstruction55>,
+) -> Option<String> {
+    let (place, expected, found) = match op {
+        Opcode55::Tforprep => {
+            let target = word_at(pc + 1 + raw.bx as usize);
+            ("jump to", Opcode55::Tforcall, target)
+        }
+        Opcode55::Tforcall => ("be followed by", Opcode55::Tforloop, word_at(pc + 1)),
+        _ => return None,
+    };
+    // A jump out of the function is reported as that.
+    let found = found?;
+    (found.opcode != Some(expected) || found.a != raw.a).then(|| {
+        format!(
+            "{} must {place} the {} of its own loop",
+            op.name(),
+            expected.name()
+        )
+    })
+}
+
 /// Explain why an instruction and its neighbors do not form the pair the VM expects.
 ///
 /// Arithmetic that computes its own result skips the next word, `NEWTABLE` always skips
-/// it, and `LOADKX` and `SETLIST` read it, so none of them has its usual meaning when that
-/// word is something else.
+/// it, and `LOADKX`, `SETLIST`, the tests and `TFORCALL` read it, so none of them has its
+/// usual meaning when that word is something else.
 fn companion_fault(
     op: Opcode55,
     raw: &RawInstruction55,
@@ -71,7 +114,7 @@ fn companion_fault(
     let expected = match op {
         Opcode55::Loadkx | Opcode55::Newtable => Some(Opcode55::Extraarg),
         Opcode55::Setlist if raw.k != 0 => Some(Opcode55::Extraarg),
-        _ => op.metamethod_companion(),
+        _ => op.metamethod_companion().or(op.second_half()),
     };
     if let Some(expected) = expected {
         if next.and_then(|word| word.opcode) != Some(expected) {
@@ -89,6 +132,14 @@ fn companion_fault(
         {
             Some(format!(
                 "{} must follow the arithmetic instruction it completes",
+                op.name()
+            ))
+        }
+        Opcode55::Mmbin | Opcode55::Mmbini | Opcode55::Mmbink
+            if previous.is_some_and(|owner| !completes(owner, raw)) =>
+        {
+            Some(format!(
+                "{} names other operands than the arithmetic instruction it completes",
                 op.name()
             ))
         }
@@ -186,10 +237,76 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
         let next = word_at(pc + 1);
 
         // Companion pairing validation
-        if let Some(fault) = companion_fault(op, &raw, previous.as_ref(), next.as_ref()) {
+        if let Some(fault) = companion_fault(op, &raw, previous.as_ref(), next.as_ref())
+            .or_else(|| generic_loop_fault(op, &raw, pc, word_at))
+        {
             diags.push(
                 Diagnostic::error(
                     "L55-COMPANION-001",
+                    DiagnosticCategory::Instruction,
+                    inst_id.clone(),
+                    format!("{fault} (PC {pc})"),
+                )
+                .with_source(inst.source.clone()),
+            );
+        }
+        // Without one, Lua counts up to wherever the last call left the top.
+        if raw.takes_open_values() && !previous.is_some_and(|word| word.leaves_open_values()) {
+            diags.push(
+                Diagnostic::error(
+                    "L55-OPEN-001",
+                    DiagnosticCategory::Instruction,
+                    inst_id.clone(),
+                    format!(
+                        "{} at PC {pc} takes every value up to the stack top, but no open call or VARARG right before it sets that top",
+                        op.name()
+                    ),
+                )
+                .with_source(inst.source.clone()),
+            );
+        }
+        let target = raw.jump_target(pc);
+        let reached = target.and_then(|target| proto.instructions.get(target));
+        let reached = reached.map(|word| RawInstruction55::decode(word.raw_word));
+        let is_metamethod_word =
+            |op: &Opcode55| matches!(op, Opcode55::Mmbin | Opcode55::Mmbini | Opcode55::Mmbink);
+        let word = reached
+            .and_then(|word| word.opcode)
+            .filter(is_metamethod_word);
+        if let (Some(target), Some(word)) = (target, word) {
+            diags.push(
+                Diagnostic::error(
+                    "L55-COMPANION-001",
+                    DiagnosticCategory::Instruction,
+                    inst_id.clone(),
+                    format!(
+                        "{} at PC {pc} goes to the {} at PC {target}, past the arithmetic instruction it completes",
+                        op.name(),
+                        word.name(),
+                    ),
+                )
+                .with_source(inst.source.clone()),
+            );
+        }
+        if let (Some(target), Some(taker)) = (target, reached.filter(|r| r.takes_open_values())) {
+            diags.push(
+                Diagnostic::error(
+                    "L55-OPEN-001",
+                    DiagnosticCategory::Instruction,
+                    inst_id.clone(),
+                    format!(
+                        "{} at PC {pc} goes to the {} at PC {target}, which takes every value up to the stack top, without the instruction before it that sets that top",
+                        op.name(),
+                        taker.opcode.map_or("instruction", |op| op.name()),
+                    ),
+                )
+                .with_source(inst.source.clone()),
+            );
+        }
+        if let Some(fault) = proto.vararg_fault(pc, op.name()) {
+            diags.push(
+                Diagnostic::error(
+                    "L55-VARARG-001",
                     DiagnosticCategory::Instruction,
                     inst_id.clone(),
                     format!("{fault} (PC {pc})"),

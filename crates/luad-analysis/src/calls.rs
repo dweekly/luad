@@ -8,22 +8,27 @@ use std::convert::Infallible;
 
 use luad_core::model::{Chunk, ConstantValue, LuaString, Prototype};
 use luad_core::scalar::render_byte_string_full;
-use luad_core::{ProtoPath, StableId};
-use luad_dialect_lua51::opcodes::{Opcode51, RawInstruction51};
-use luad_dialect_lua51::roles::{discover_roles_lua51, Lua51PhysicalRole};
+use luad_core::{EffectTarget, ProtoPath, SemanticInstruction, StableId, TypedOperand};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::call_frame::{can_lose_stack_top, changed_in_place, runs_functions_from};
+use crate::closure_writes::ClosureWrites;
 use crate::origins::{has_unsettled_argument, text_cost, unknown};
+use crate::value_view::{self, is_closure_binding};
 use crate::{
-    analyze_chunk_callees, CallArgumentWindow, CallOriginFact, CalleeResolution, LoopKind,
-    OriginExpression, OriginExpressionKind, OriginLiteral, OriginUnknownReason, SymbolicPathBasis,
+    analyze_chunk_callees, CallArgumentWindow, CallOriginFact, CalleeResolution, ControlFlowGraph,
+    LoopKind, OriginExpression, OriginExpressionKind, OriginLiteral, OriginUnknownReason,
+    SymbolicPathBasis,
 };
 
 /// Longest description in bytes. A cut description ends in `…`.
 const MAX_EXPRESSION: usize = 2_000;
 /// Longest name in bytes that calls can be selected by.
 pub const MAX_CALL_NAME: usize = 1_000;
+/// Values looked at for one description. Those of a choice that turn out the same don't count
+/// towards its length.
+const MAX_VALUES: usize = 8_000;
 /// How deeply results of other calls are described inside an argument.
 const MAX_NESTING: usize = 12;
 /// Text in the arguments listed for one file, in units of `text_cost`: about 16 MB.
@@ -128,67 +133,67 @@ struct Lookup {
     last_source: usize,
 }
 
-/// The lowest register an instruction can change. Most change registers from their first operand
-/// upwards. `CONCAT` also joins its operands in place, and `LOADNIL` always clears its second.
-fn lowest_write(word: RawInstruction51) -> Option<u8> {
-    use Opcode51 as Op;
-    match word.opcode? {
-        Op::Jmp | Op::Eq | Op::Lt | Op::Le | Op::Test => None,
-        Op::SetGlobal | Op::SetUpval | Op::SetTable | Op::SetList | Op::Close | Op::Return => None,
-        Op::Concat | Op::LoadNil => Some(word.a.min(u8::try_from(word.b).unwrap_or(u8::MAX))),
-        _ => Some(word.a),
-    }
+/// The lowest register an instruction can change.
+fn lowest_write(instruction: &SemanticInstruction) -> Option<u8> {
+    let written = instruction.writes.iter().filter_map(|write| match write {
+        EffectTarget::Register { index } => Some(*index),
+        EffectTarget::RegisterRange { start, .. } | EffectTarget::RegisterRangeToTop { start } => {
+            Some(*start)
+        }
+        _ => None,
+    });
+    let changed = changed_in_place(instruction).map(|(start, _)| start);
+    let clobbered = runs_functions_from(instruction);
+    written.chain(changed).chain(clobbered).min()
 }
 
 /// The first and last instruction that can continue at each position other than from the
 /// one before it.
-fn jump_sources(words: &[Option<RawInstruction51>]) -> Vec<Option<(usize, usize)>> {
-    use Opcode51 as Op;
-    let mut sources: Vec<Option<(usize, usize)>> = vec![None; words.len()];
-    for (pc, word) in words.iter().enumerate() {
-        let Some(word) = word else { continue };
-        let target = match word.opcode {
-            Some(Op::Jmp | Op::ForLoop | Op::ForPrep) => {
-                usize::try_from(pc as i64 + 1 + i64::from(word.sbx)).ok()
-            }
-            Some(Op::Eq | Op::Lt | Op::Le | Op::Test | Op::TestSet | Op::TForLoop) => Some(pc + 2),
-            Some(Op::LoadBool) if word.c != 0 => Some(pc + 2),
-            _ => None,
+fn jump_sources(cfg: &ControlFlowGraph, instructions: usize) -> Vec<Option<(usize, usize)>> {
+    let mut sources: Vec<Option<(usize, usize)>> = vec![None; instructions];
+    for block in &cfg.blocks {
+        let Some(&pc) = block.instruction_pcs.last() else {
+            continue;
         };
-        if let Some(found) = target.and_then(|target| sources.get_mut(target)) {
-            let (first, last) = found.unwrap_or((pc, pc));
-            *found = Some((first.min(pc), last.max(pc)));
+        for edge in &block.successors {
+            let target = cfg.blocks[edge.to_block].instruction_pcs.first();
+            let target = target.filter(|&&target| target != pc + 1);
+            if let Some(found) = target.and_then(|&target| sources.get_mut(target)) {
+                let (first, last) = found.unwrap_or((pc, pc));
+                *found = Some((first.min(pc), last.max(pc)));
+            }
         }
     }
     sources
 }
 
-fn find_shapes(proto: &Prototype, shapes: &mut Shapes) {
-    use Opcode51 as Op;
-    let roles = discover_roles_lua51(proto).roles;
-    let mut captured = HashSet::new();
-    let words: Vec<Option<RawInstruction51>> = proto
-        .instructions
-        .iter()
-        .zip(&roles)
-        .map(|(instruction, role)| {
-            let word = RawInstruction51::from_word(instruction);
-            if matches!(role, Lua51PhysicalRole::ClosureBinding { .. })
-                && word.opcode == Some(Op::Move)
-            {
-                captured.insert(word.b);
-            }
-            (*role == Lua51PhysicalRole::Instruction).then_some(word)
-        })
-        .collect();
-    // See `call_frame::can_lose_stack_top`.
-    let keeps_registers = !words
-        .iter()
-        .flatten()
-        .any(|word| word.opcode == Some(Op::TailCall) && word.c != 0);
-    let sources = jump_sources(&words);
+fn register(instruction: &SemanticInstruction) -> Option<u8> {
+    match instruction.operands.first()? {
+        TypedOperand::Register { index } => Some(*index),
+        _ => None,
+    }
+}
+
+/// Whether the count at this place among the counts of an instruction means "all there are".
+fn is_open(instruction: &SemanticInstruction, place: usize) -> bool {
+    let mut counts = instruction.operands.iter().filter_map(|operand| {
+        let TypedOperand::Count { is_variable, .. } = operand else {
+            return None;
+        };
+        Some(*is_variable)
+    });
+    counts.nth(place) == Some(true)
+}
+
+fn find_shapes(dialect: &str, proto: &Prototype, shapes: &mut Shapes) {
+    let instructions = value_view::lift(dialect, proto);
+    let cfg = ControlFlowGraph::build(proto, &instructions);
+    let closure_writes = ClosureWrites::new(&instructions, &cfg, |_, _| true);
+    let is_lua51 = luad_dialect_lua51::is_lua51_profile(dialect);
+    let keeps_registers = !can_lose_stack_top(is_lua51, &instructions, &cfg);
+    let sources = jump_sources(&cfg, instructions.len());
     let mut lookups: Vec<Lookup> = Vec::new();
-    for (pc, word) in words.iter().enumerate() {
+    for (pc, instruction) in instructions.iter().enumerate() {
         if let Some((first, last)) = sources[pc] {
             // A jump from before the lookup would arrive without it.
             lookups.retain(|lookup| lookup.pc < first);
@@ -196,54 +201,67 @@ fn find_shapes(proto: &Prototype, shapes: &mut Shapes) {
                 lookup.last_source = lookup.last_source.max(last);
             }
         }
-        let Some(word) = *word else { continue };
-        let is_call = matches!(word.opcode, Some(Op::Call | Op::TailCall));
-        let id = || StableId::instruction(proto.path.clone(), pc);
+        if is_closure_binding(instruction) {
+            continue;
+        }
+        let is_call = matches!(instruction.mnemonic.as_str(), "CALL" | "TAILCALL");
+        let base = register(instruction);
         let is_method = is_call
             && keeps_registers
             && lookups
                 .iter()
-                .any(|lookup| lookup.register == word.a && lookup.last_source < pc);
+                .any(|lookup| Some(lookup.register) == base && lookup.last_source < pc);
         if is_method {
-            shapes.methods.insert(id());
+            shapes.methods.insert(instruction.id.clone());
         }
 
         // Stock Lua loads an open result list only if the next instruction uses it.
-        let takes_open = word.b == 0 && (is_call || word.opcode == Some(Op::SetList));
+        let takes_open = is_open(instruction, 0) && (is_call || instruction.mnemonic == "SETLIST");
         let producer = pc.checked_sub(1).filter(|_| sources[pc].is_none());
-        if let Some((at, producer)) = producer.and_then(|at| Some((at, words[at]?))) {
-            let is_open = match producer.opcode {
-                Some(Op::Call) => producer.c == 0,
-                Some(Op::VarArg) => producer.b == 0,
+        let producer = producer
+            .map(|at| &instructions[at])
+            .filter(|producer| !is_closure_binding(producer));
+        if let Some(producer) = producer {
+            let gives_open = match producer.mnemonic.as_str() {
+                "CALL" => is_open(producer, 1),
+                "VARARG" => is_open(producer, 0),
                 _ => false,
             };
-            if takes_open && is_open && producer.a > word.a {
-                let producer_id = StableId::instruction(proto.path.clone(), at);
-                shapes.whole.insert(producer_id.clone());
+            let fixed = register(producer)
+                .zip(base)
+                .and_then(|(first, base)| first.checked_sub(base)?.checked_sub(1));
+            if let (true, true, Some(fixed)) = (takes_open, gives_open, fixed) {
+                shapes.whole.insert(producer.id.clone());
                 if is_call {
                     let tail = Tail {
-                        producer: producer_id,
-                        fixed: usize::from(producer.a - word.a - 1),
+                        producer: producer.id.clone(),
+                        fixed: usize::from(fixed),
                     };
-                    shapes.tails.insert(id(), tail);
+                    shapes.tails.insert(instruction.id.clone(), tail);
                 }
             }
         }
 
-        if let Some(lowest) = lowest_write(word) {
+        if runs_functions_from(instruction).is_some() {
+            let changed = closure_writes.registers_changed_by(pc);
+            lookups.retain(|lookup| {
+                let both = [lookup.register, lookup.register.saturating_add(1)];
+                !both.iter().any(|register| changed.contains(*register))
+            });
+        }
+        if let Some(lowest) = lowest_write(instruction) {
             lookups.retain(|lookup| lookup.register.saturating_add(1) < lowest);
         }
-        let self_registers = [u16::from(word.a), u16::from(word.a) + 1];
-        if word.opcode == Some(Op::SelfOp) && !self_registers.iter().any(|r| captured.contains(r)) {
+        if let ("SELF", Some(base)) = (instruction.mnemonic.as_str(), base) {
             lookups.push(Lookup {
-                register: word.a,
+                register: base,
                 pc,
                 last_source: pc,
             });
         }
     }
     for child in &proto.protos {
-        find_shapes(child, shapes);
+        find_shapes(dialect, child, shapes);
     }
 }
 
@@ -357,6 +375,50 @@ fn has_choice(expression: &OriginExpression) -> bool {
     }
 }
 
+fn string(expression: &OriginExpression) -> Option<&LuaString> {
+    match &expression.kind {
+        OriginExpressionKind::Literal {
+            value: OriginLiteral::String { value },
+            ..
+        } => Some(value),
+        _ => None,
+    }
+}
+
+/// Whether this is written with `..`, which binds less tightly than the other operators.
+fn is_joined(expression: &OriginExpression) -> bool {
+    match &expression.kind {
+        OriginExpressionKind::Concat { parts } => parts.iter().any(|part| string(part).is_none()),
+        _ => false,
+    }
+}
+
+/// Whether this is written with a minus sign in front.
+fn is_negative(expression: &OriginExpression) -> bool {
+    match &expression.kind {
+        OriginExpressionKind::Unary { operator, .. } => operator == "UNM",
+        OriginExpressionKind::Literal { value, .. } => {
+            number(value).is_some_and(f64::is_sign_negative)
+        }
+        _ => false,
+    }
+}
+
+/// Whether this has to be in parentheses to be called or looked into. As in Lua, that is all but
+/// a name, a lookup or a call: `(a .. b):find(c)` is not `a .. b:find(c)`.
+fn is_not_a_prefix(expression: &OriginExpression) -> bool {
+    use OriginExpressionKind as Kind;
+    matches!(
+        expression.kind,
+        Kind::Literal { .. }
+            | Kind::Prototype { .. }
+            | Kind::Table { .. }
+            | Kind::TableLiteral { .. }
+            | Kind::Concat { .. }
+            | Kind::Unary { .. }
+    )
+}
+
 fn is_constant(expression: &OriginExpression) -> bool {
     match &expression.kind {
         OriginExpressionKind::Literal { .. } => true,
@@ -399,10 +461,16 @@ fn kebab(reason: impl std::fmt::Debug) -> String {
 struct Describer<'a> {
     calls: &'a Calls<'a>,
     shapes: &'a Shapes,
+    /// Whether the main function's first upvalue is `_ENV`.
+    has_env: bool,
     /// Prototype the described call is in.
     caller: &'a ProtoPath,
     out: String,
     full: bool,
+    /// How many more values this description may look at.
+    values: usize,
+    /// The calls whose description is under way, one inside the other.
+    inside: Vec<StableId>,
 }
 
 impl Describer<'_> {
@@ -424,7 +492,46 @@ impl Describer<'_> {
     fn literal(&mut self, value: &OriginLiteral) {
         match value {
             OriginLiteral::String { value } => self.quoted(value),
-            other => self.push(&other.render()),
+            other => {
+                let text = other.render();
+                // Every number of Lua 5.1 is a float, and it prints whole ones like this.
+                let whole = text.strip_suffix(".0").filter(|_| !self.has_env);
+                self.push(whole.unwrap_or(&text));
+            }
+        }
+    }
+
+    /// The values that a branch chooses between, each once. They are sorted, because their
+    /// order in the file depends on how the branches are laid out. Options that all read the
+    /// same are one value, in parentheses if `needs_parentheses` says so of any.
+    fn choice(
+        &mut self,
+        options: &[OriginExpression],
+        depth: usize,
+        needs_parentheses: &dyn Fn(&OriginExpression) -> bool,
+    ) {
+        let before = std::mem::take(&mut self.out);
+        let mut texts = Vec::new();
+        for option in options {
+            self.value(option, depth);
+            // Values that differ only after a cut are still two.
+            let cut = self.full.then_some(texts.len());
+            texts.push((std::mem::take(&mut self.out), cut));
+            self.full = false;
+        }
+        self.out = before;
+        texts.sort();
+        texts.dedup();
+        match &texts[..] {
+            [(only, _)] if options.iter().any(needs_parentheses) => {
+                self.push(&format!("({only})"));
+            }
+            [(only, _)] => self.push(only),
+            _ => {
+                self.push("<");
+                self.list(&texts, " | ", |d, (text, _)| d.push(text));
+                self.push(">");
+            }
         }
     }
 
@@ -487,9 +594,75 @@ impl Describer<'_> {
         }
     }
 
+    /// Whether the description can take one more value, which this counts.
+    fn has_room(&mut self) -> bool {
+        if self.full {
+            return false;
+        }
+        let Some(left) = self.values.checked_sub(1) else {
+            self.push("…");
+            self.full = true;
+            return false;
+        };
+        self.values = left;
+        true
+    }
+
+    /// A value inside a larger expression, in parentheses if `needs_parentheses` says so of it.
+    fn grouped(
+        &mut self,
+        expression: &OriginExpression,
+        depth: usize,
+        needs_parentheses: &dyn Fn(&OriginExpression) -> bool,
+    ) {
+        if let OriginExpressionKind::Alternatives { options } = &expression.kind {
+            if self.has_room() {
+                self.choice(options, depth, needs_parentheses);
+            }
+            return;
+        }
+        let is_grouped = needs_parentheses(expression);
+        if is_grouped {
+            self.push("(");
+        }
+        self.value(expression, depth);
+        if is_grouped {
+            self.push(")");
+        }
+    }
+
+    /// A value that is called or looked into.
+    fn prefix(&mut self, expression: &OriginExpression, depth: usize) {
+        self.grouped(expression, depth, &is_not_a_prefix);
+    }
+
+    /// Values joined with `..`. Strings next to each other are shown as the one they make.
+    fn joined(&mut self, parts: &[OriginExpression], depth: usize) {
+        let both = |left: &_, right: &_| string(left).is_some() && string(right).is_some();
+        let groups: Vec<_> = parts.chunk_by(both).collect();
+        let mut left = groups.len();
+        self.list(&groups, " .. ", |d, group| {
+            left -= 1;
+            match group {
+                // Lua joins from the right, so only the last part can be a join of its own.
+                [only] if left > 0 => d.grouped(only, depth, &is_joined),
+                [only] => d.value(only, depth),
+                strings => {
+                    // `quoted` shows no more of it than this.
+                    let bytes = strings
+                        .iter()
+                        .filter_map(string)
+                        .flat_map(|s| s.raw_bytes.iter());
+                    let text: Vec<u8> = bytes.take(MAX_EXPRESSION + 4).copied().collect();
+                    d.quoted(&LuaString::from_bytes(&text));
+                }
+            }
+        });
+    }
+
     fn value(&mut self, expression: &OriginExpression, depth: usize) {
         use OriginExpressionKind as Kind;
-        if self.full {
+        if !self.has_room() {
             return;
         }
         match &expression.kind {
@@ -497,12 +670,13 @@ impl Describer<'_> {
             Kind::Parameter { owner, index } => self.owned(owner, &format!("param[{index}]")),
             Kind::Upvalue { owner, index, name } => match name {
                 Some(name) => self.push(name),
+                None if self.has_env && owner.depth() == 0 && *index == 0 => self.push("_ENV"),
                 None => self.owned(owner, &format!("upvalue[{index}]")),
             },
             Kind::Prototype { prototype } => self.push(&format!("function {prototype}")),
             Kind::Global { name } => self.push(&name.display),
             Kind::Field { base, key, .. } => {
-                self.value(base, depth);
+                self.prefix(base, depth);
                 self.key(key);
             }
             Kind::CallResult {
@@ -510,10 +684,8 @@ impl Describer<'_> {
                 result_index,
             } => {
                 match self.calls.get(call_id) {
-                    Some(call) if depth < MAX_NESTING => {
-                        self.call(call, depth + 1);
-                    }
-                    _ => self.push(&format!("<result of {call_id}>")),
+                    Some(call) => self.call(call_id, call, depth + 1),
+                    None => self.push(&format!("<result of {call_id}>")),
                 }
                 if *result_index > 0 {
                     self.push(&format!("<result {}>", result_index + 1));
@@ -528,8 +700,14 @@ impl Describer<'_> {
                 self.list(&over[..over.len().min(2)], " to ", |d, part| {
                     d.value(part, depth);
                 });
-                let by_one = |step: &&OriginExpression| !matches!(&step.kind, Kind::Literal { value, .. } if matches!(value.render().as_str(), "1" | "1.0"));
-                if let Some(step) = over.get(2).filter(by_one) {
+                // A step of 1 is what a loop has without one. In Lua 5.4, 1.0 makes the loop
+                // count in floats.
+                let one = if self.has_env { "1" } else { "1.0" };
+                let is_one = |step: &OriginExpression| {
+                    matches!(&step.kind, Kind::Literal { value, .. }
+                        if matches!(value.render().as_str(), "1") || value.render() == one)
+                };
+                if let Some(step) = over.get(2).filter(|step| !is_one(step)) {
                     self.push(" by ");
                     self.value(step, depth);
                 }
@@ -544,7 +722,7 @@ impl Describer<'_> {
                 self.list(over, ", ", |d, part| d.value(part, depth));
                 self.push(">");
             }
-            Kind::Concat { parts } => self.list(parts, " .. ", |d, part| d.value(part, depth)),
+            Kind::Concat { parts } => self.joined(parts, depth),
             Kind::Table { entries } => {
                 self.push("{");
                 self.list(entries, ", ", |d, entry| d.value(entry, depth));
@@ -552,7 +730,19 @@ impl Describer<'_> {
             }
             Kind::TableLiteral { fields, incomplete } => {
                 self.push("{");
-                self.list(fields, ", ", |d, field| {
+                let mut fields: Vec<_> = fields.iter().map(|f| (number(&f.key), f)).collect();
+                // By number, then the other keys in their own order.
+                fields.sort_by(|(left, _), (right, _)| match (left, right) {
+                    (Some(left), Some(right)) => left.total_cmp(right),
+                    _ => right.is_some().cmp(&left.is_some()),
+                });
+                let mut next = 1.0;
+                self.list(&fields, ", ", |d, (number, field)| {
+                    // As in `{a, b}`, which can also be filled one entry at a time.
+                    if *number == Some(next) {
+                        next += 1.0;
+                        return d.value(&field.value, depth);
+                    }
                     match &field.key {
                         OriginLiteral::String { value } if is_name(&value.display) => {
                             d.push(&value.display);
@@ -580,9 +770,14 @@ impl Describer<'_> {
                     "NOT" => "not ",
                     "UNM" => "-",
                     "LEN" => "#",
+                    "BNOT" => "~",
                     other => other,
                 });
-                self.value(operand, depth);
+                // `--` would start a comment.
+                let is_minus = operator == "UNM";
+                self.grouped(operand, depth, &|operand| {
+                    is_joined(operand) || is_minus && is_negative(operand)
+                });
             }
             Kind::Binary {
                 operator,
@@ -590,7 +785,12 @@ impl Describer<'_> {
                 right,
             } => {
                 self.push("(");
-                self.value(left, depth);
+                // Only `^` binds more tightly than what stands before a value.
+                let is_power = operator == "POW";
+                self.grouped(left, depth, &|left| {
+                    let has_operator = matches!(left.kind, Kind::Unary { .. }) || is_negative(left);
+                    is_joined(left) || is_power && has_operator
+                });
                 self.push(match operator.as_str() {
                     "ADD" => " + ",
                     "SUB" => " - ",
@@ -598,16 +798,18 @@ impl Describer<'_> {
                     "DIV" => " / ",
                     "MOD" => " % ",
                     "POW" => " ^ ",
+                    "IDIV" => " // ",
+                    "BAND" => " & ",
+                    "BOR" => " | ",
+                    "BXOR" => " ~ ",
+                    "SHL" => " << ",
+                    "SHR" => " >> ",
                     other => other,
                 });
-                self.value(right, depth);
+                self.grouped(right, depth, &is_joined);
                 self.push(")");
             }
-            Kind::Alternatives { options } => {
-                self.push("<");
-                self.list(options, " | ", |d, option| d.value(option, depth));
-                self.push(">");
-            }
+            Kind::Alternatives { options } => self.choice(options, depth, &|_| false),
             // The last entry of a table that takes every result of a call.
             Kind::Unknown {
                 reason: OriginUnknownReason::OpenResultWindow,
@@ -622,13 +824,37 @@ impl Describer<'_> {
     /// All values that a call or `...` supplies at the end of a list.
     fn tail(&mut self, producer: &StableId, depth: usize) {
         match self.calls.get(producer) {
-            Some(call) if depth < MAX_NESTING => self.call(call, depth + 1),
-            Some(_) => self.push(&format!("<result of {producer}>")),
+            Some(call) => self.call(producer, call, depth + 1),
             None => self.push("..."),
         }
     }
 
-    fn call(&mut self, call: &Call<'_>, depth: usize) {
+    fn call(&mut self, call_id: &StableId, call: &Call<'_>, depth: usize) {
+        // A loop can pass a result back to the call it came from.
+        if depth > MAX_NESTING || self.inside.contains(call_id) {
+            match call.callee {
+                CalleeResolution::ResolvedPath { segments, .. } => match segments.as_slice() {
+                    [object @ .., method]
+                        if call.is_method && !object.is_empty() && is_name(method) =>
+                    {
+                        self.path(object);
+                        self.push(&format!(":{method}"));
+                    }
+                    segments => self.path(segments),
+                },
+                CalleeResolution::LookupLabel {
+                    key: ConstantValue::ShortString(name) | ConstantValue::LongString(name),
+                    ..
+                } if is_name(&name.display) => {
+                    self.push(if call.is_method { "…:" } else { "…." });
+                    self.push(&name.display);
+                }
+                _ => self.push("<function>"),
+            }
+            self.push("(…)");
+            return;
+        }
+        self.inside.push(call_id.clone());
         let mut arguments: Vec<Option<&OriginExpression>> =
             arguments(call.window).map(Some).collect();
         if let Some(tail) = call.tail {
@@ -664,11 +890,11 @@ impl Describer<'_> {
                     .filter(|origin| !matches!(origin.kind, OriginExpressionKind::Unknown { .. }));
                 match (name, arguments.first(), known) {
                     (Some(name), Some(Some(object)), _) if is_method => {
-                        self.value(object, depth);
+                        self.prefix(object, depth);
                         self.push(&format!(":{name}"));
                         arguments.remove(0);
                     }
-                    (.., Some(origin)) => self.value(origin, depth),
+                    (.., Some(origin)) => self.prefix(origin, depth),
                     (Some(name), ..) => self.push(&format!("<unknown>.{name}")),
                     (None, ..) => {
                         self.push("<unknown>[");
@@ -687,7 +913,7 @@ impl Describer<'_> {
                     OriginExpressionKind::Prototype { prototype } => {
                         self.push(&format!("<function {prototype}>"));
                     }
-                    _ => self.value(origin, depth),
+                    _ => self.prefix(origin, depth),
                 },
                 None => self.push(&format!("<{}>", kebab(reason))),
             },
@@ -711,6 +937,15 @@ impl Describer<'_> {
             }
         }
         self.push(")");
+        self.inside.pop();
+    }
+}
+
+/// The value of a key that is a number.
+fn number(key: &OriginLiteral) -> Option<f64> {
+    match key {
+        OriginLiteral::Integer { .. } | OriginLiteral::Float { .. } => key.render().parse().ok(),
+        _ => None,
     }
 }
 
@@ -901,7 +1136,7 @@ pub fn visit_calls<E>(
         .filter_map(|fact| Some((fact, *origin_facts.get(&fact.call_id)?)))
         .collect();
     let mut shapes = Shapes::default();
-    find_shapes(&chunk.main_proto, &mut shapes);
+    find_shapes(&chunk.dialect, &chunk.main_proto, &mut shapes);
     let calls: Calls<'_> = facts
         .iter()
         .map(|&(fact, origin)| {
@@ -956,11 +1191,14 @@ pub fn visit_calls<E>(
         let mut describer = Describer {
             calls: &calls,
             shapes: &shapes,
+            has_env: crate::value_view::globals_are_an_upvalue(&chunk.dialect),
             caller: &fact.proto_path,
             out: String::new(),
             full: false,
+            values: MAX_VALUES,
+            inside: Vec::new(),
         };
-        describer.call(call, 0);
+        describer.call(&fact.call_id, call, 0);
         let (argument_window, left_out) = if filter.without_arguments {
             let arguments = Vec::new();
             (CallArgumentWindow::Fixed { arguments }, false)

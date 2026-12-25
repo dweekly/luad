@@ -97,8 +97,8 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
         return Ok(ExitCode::UsageError);
     }
     if let Some(dialect) = args.dialect.as_deref() {
-        // `calls` only reads Lua 5.1, so any other name is a mistake in the command.
-        if !luad_dialect_lua51::is_lua51_profile(dialect) {
+        // `calls` only reads Lua 5.1 and 5.4, so any other name is a mistake in the command.
+        if !luad_analysis::follows_values(dialect) {
             let (code, problem) = match dialect {
                 "lua5.1-lnum" => (
                     ExitCode::UsageError,
@@ -106,7 +106,7 @@ pub(crate) fn handle_calls(args: CallsArgs, writer: &mut impl Write) -> io::Resu
                 ),
                 _ => (
                     ExitCode::UnsupportedFormat,
-                    format!("calls reads Lua 5.1 files, not '{dialect}'"),
+                    format!("calls reads Lua 5.1 and 5.4 files, not '{dialect}'"),
                 ),
             };
             eprintln!("{}: {problem}", "error".red());
@@ -341,8 +341,11 @@ fn read(
         (code, message, failed())
     })?;
     let context = JsonlRecordContext::successful(identity, interpretation);
-    if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
-        let message = format!("calls needs a Lua 5.1 file; this is {}", chunk.dialect);
+    if !luad_analysis::follows_values(&chunk.dialect) {
+        let message = format!(
+            "calls needs a Lua 5.1 or 5.4 file; this is {}",
+            chunk.dialect
+        );
         return Err((ExitCode::UnsupportedFormat, message, Box::new(context)));
     }
     if let Err(diagnostics) = luad_analysis::validate_for_analysis(&chunk) {

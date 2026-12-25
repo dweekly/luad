@@ -9,6 +9,8 @@ pub mod capture_mutation;
 pub mod cfg;
 mod closure_writes;
 pub mod diff;
+mod escaped_tables;
+mod key_loads;
 mod later_writes;
 pub mod linking;
 mod merge_tree;
@@ -16,6 +18,7 @@ pub mod origins;
 pub mod prototype_identity;
 pub mod query;
 mod trusted_init;
+mod value_view;
 pub mod xrefs;
 
 pub use callees::{
@@ -60,6 +63,7 @@ pub use query::{
     execute_query, execute_query_with_total, QueryError, QueryExpr, QueryField, QueryMatch,
     QueryOp, QueryResponse,
 };
+pub use value_view::follows_values;
 pub use xrefs::{find_proto, validate_target, XrefEntry, XrefIndex, XrefRelation, XrefResponse};
 
 /// Validate chunk for analysis preconditions.

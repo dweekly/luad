@@ -150,7 +150,7 @@ impl XrefIndex {
     /// refused there, and its index would take gigabytes.
     #[must_use]
     pub fn build(chunk: &Chunk) -> Self {
-        let relations = luad_dialect_lua51::is_lua51_profile(&chunk.dialect)
+        let relations = crate::follows_values(&chunk.dialect)
             .then(|| crate::analyze_chunk_call_relations(chunk));
         Self::build_with_call_relations(chunk, relations.as_ref())
     }

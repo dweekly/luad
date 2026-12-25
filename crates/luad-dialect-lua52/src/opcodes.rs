@@ -218,6 +218,42 @@ pub struct RawInstruction52 {
 }
 
 impl RawInstruction52 {
+    /// Whether this takes every value up to the stack top, as in `f(g())`.
+    #[must_use]
+    pub fn takes_open_values(&self) -> bool {
+        match self.opcode {
+            Some(Opcode52::Call | Opcode52::TailCall | Opcode52::Return | Opcode52::SetList) => {
+                self.b == 0
+            }
+            _ => false,
+        }
+    }
+
+    /// Where this goes from `pc` other than to the next instruction, if that is in its operands.
+    #[must_use]
+    pub fn jump_target(&self, pc: usize) -> Option<usize> {
+        let next = i64::try_from(pc).ok()? + 1;
+        let target = match self.opcode? {
+            Opcode52::Jmp | Opcode52::ForLoop | Opcode52::ForPrep | Opcode52::TForLoop => {
+                next + i64::from(self.sbx)
+            }
+            Opcode52::LoadBool if self.c != 0 => next + 1,
+            _ => return None,
+        };
+        usize::try_from(target).ok()
+    }
+
+    /// Whether this leaves the stack top after the last of its results.
+    #[must_use]
+    pub fn leaves_open_values(&self) -> bool {
+        match self.opcode {
+            Some(Opcode52::TailCall) => true,
+            Some(Opcode52::Call) => self.c == 0,
+            Some(Opcode52::VarArg) => self.b == 0,
+            _ => false,
+        }
+    }
+
     pub const OFFSET_SBX: i32 = 131071;
 
     #[must_use]

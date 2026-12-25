@@ -6,7 +6,7 @@ is promoted to a supported tier and no interface carries a compatibility promise
 ## Unreleased
 
 - `calls` lists every call to a function you name, such as `os.execute`, across files and
-  whole folders of Lua 5.1 bytecode. Each line shows the arguments in Lua terms, following
+  whole folders of Lua 5.1 and 5.4 bytecode. Each line shows the arguments in Lua terms, following
   local variables, string building and the results of other calls. It says how many calls
   have a function it couldn't name, how many an analysis limit may have affected, and how many
   LuaJIT files it skipped. `luad schema calls` prints the schema of its JSONL.
@@ -16,9 +16,49 @@ is promoted to a supported tier and no interface carries a compatibility promise
   last entry is now `open-result-window` and stands for any number of values.
 - `origins`, `calls`, `callers` and `export` describe the variables of `for` loops as a new
   `loop-variable` kind that says what the loop goes over, such as the call to `ipairs(t)`, or
-  a numeric loop's start, limit and step. They used to report `overwritten`. A local variable
-  declared without a value at the start of a function is now `nil` instead of
-  `missing-definition`.
+  a numeric loop's start, limit and step. They used to report `overwritten`.
+- luad reads big-endian files of every supported Lua version, such as those in VLC packages
+  for s390x, PowerPC and older MIPS systems. The same program gives the same answers in either
+  byte order, and `convert` writes a little-endian copy of a Lua 5.1 one. Before, luad refused
+  them.
+- Lua 5.1 instructions that pass on an open number of values (`CALL`, `TAILCALL`, `RETURN`,
+  `SETLIST` and `VARARG` with a count of zero) now report the registers they read or write.
+  They listed none, or only the first. A generic `for` also reports its control variable as
+  written, and `SETLIST` reports its table as read, not written.
+- `explain` lists the metamethods that comparisons can call: `==`, `<` and `<=` on Lua 5.1, and
+  comparisons with a number written in the code on 5.4. It also lists those of `-a`, `#a` and
+  a generic `for` on 5.1, and shows `a < 5.0` with its decimal, since `__lt` receives a float.
+- Source citations of Lua 5.1, 5.2, 5.3 and 5.5 instructions name the opcode's case in
+  `lvm.c`, as on 5.4. The line numbers they gave before were wrong.
+- Validation reports more damage in Lua 5.2, 5.3 and 5.5 files: extended instructions without
+  their extension, captures of variables that don't exist, register numbers over 255 and
+  string constants without a value. On 5.5 it also checks that arithmetic is followed by its
+  metamethod instruction, and that stored constants and table sizes are possible.
+- `validate` refuses instructions that use more registers than their function has. On Lua 5.4 it
+  checked one register of each instruction and only warned. On 5.2 and 5.3, `CALL`, `TAILCALL`,
+  `TFORCALL` and `SETLIST` could go one register too far, and on 5.5 `SETLIST` and `VARARG`
+  weren't checked. `cfg`, `xrefs` and `query` refuse such Lua 5.4 files too.
+- `validate` refuses Lua 5.4 and 5.5 files with a `VARARGPREP` anywhere but at the start of a
+  function with variable arguments. No compiler writes that, and the function would lose its
+  registers there, so what luad said of them could be wrong. It also refuses a function with
+  variable arguments that starts otherwise, and `VARARG` in a function without them.
+- `validate` refuses code that no compiler writes and that Lua runs differently from what luad
+  said: in Lua 5.2 to 5.5, a test without a `JMP` after it or a `TFORCALL` without its
+  `TFORLOOP`; in 5.4 and 5.5, also a `TFORPREP` that doesn't jump to its `TFORCALL`, and an
+  `MMBIN`, `MMBINI` or `MMBINK` with other operands than the arithmetic before it, or one that a
+  jump reaches past that arithmetic.
+- `validate` refuses a `CALL`, `TAILCALL`, `RETURN` or `SETLIST` that takes every value up to
+  the stack top, as in `f(g())`, without an open call or `VARARG` right before it. Lua then
+  counts to wherever an earlier call left the top, so luad can't tell which values are taken.
+  It also refuses a jump to one of these, past the instruction that supplies the values.
+- `validate --strict` no longer refuses Lua 5.3 and 5.5 functions that use more than 250
+  registers. Those versions allow up to 255, though the 5.3 compiler stops at 254.
+- `cfg`, `xrefs`, `query` and `diff` no longer say that a good Lua 5.2, 5.3 or 5.5 file "failed
+  validation checks". They say that the command doesn't support its Lua version.
+- On damaged Lua 5.4 files, `companion_pc` in `disasm` links two instructions only when their
+  opcodes form a pair. It linked `LOADKX` or a metamethod instruction to any neighbor.
+- `disasm -f json` no longer labels the upvalue number of Lua 5.4 `GETUPVAL`, `SETUPVAL`,
+  `GETTABUP` and `SETTABUP` as a register.
 - The commands that follow values through Lua 5.1 code (`callees`, `callgraph`, `origins`,
   `xrefs`, `callers`, `query` and `export`) are faster. `export` takes 0.03 s on LuCI's
   `util.lua`, where 0.6.0 took 0.2 s, and 0.1 s on a 166 KB file that took 3.4 s. The gain
@@ -54,6 +94,15 @@ is promoted to a supported tier and no interface carries a compatibility promise
   `os.execute(cmd)` runs `"ls"`. Any call made once such a function exists now makes the
   variable `mutable-capture`, until it is assigned again. Targets of calls and links between
   files had the same fault.
+- `origins` no longer reports a field written after another function could reach the table, as in
+  `setmetatable(t, mt) t.a = 1 f(t)`. A `__newindex` can store something else, so luad could be
+  wrong. In 665 ordinary scripts that leaves out the contents of 3 tables in 33,399 calls.
+- `origins` no longer shows what a table held before an operation that could give it to another
+  value's metamethod, such as `other.k = t`, `other[t]` or `other + t`. Once other code may have the
+  table, the next instruction that can run any metamethod has the same effect. In the same
+  scripts, 65 more calls have a table without its contents.
+- `origins` leaves out `incomplete` for a table that is fully known although a field was written
+  twice, or although another table holds it too.
 - In bytecode that `luac` would not write, two kinds of old value are no longer reported: one
   that string joining (`CONCAT`) had replaced, such as the name passed to `require` or a method's
   object, and one that `LOADNIL` had cleared in a register below its first. A function that can
@@ -69,6 +118,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
   not only those of the first.
   A field that only the first pass reads from a parameter, because the loop then replaces the
   variable, is no longer listed as a parameter field. That was already so for later loops.
+- `origins`, `calls` and `export` describe tables that hold both a list and named fields, such as
+  `{"-n", timeout = 5}`, and tables inside such tables. They used to report `unsupported-value`.
 - `origins` describes lists of tables that look alike, such as `{{1, 2}, {3, 4}}`, which it
   gave up on before. Writing to a new table no longer makes it forget others that look the same.
 - Together, these changes to `origins` affect 1,286 of 87,320 arguments in 655 ordinary files.
@@ -86,47 +137,42 @@ is promoted to a supported tier and no interface carries a compatibility promise
   took 4.6 s.
 - Comments in Lua 5.4 `disasm` cut upvalue names over 64 bytes and give the length, as they
   do for strings. JSON operands keep the whole name.
-- luad reads big-endian files of every supported Lua version, such as those in VLC packages
-  for s390x, PowerPC and older MIPS systems. The same program gives the same answers in either
-  byte order, and `convert` writes a little-endian copy of a Lua 5.1 one. Before, luad refused
-  them.
-- Lua 5.1 instructions that pass on an open number of values (`CALL`, `TAILCALL`, `RETURN`,
-  `SETLIST` and `VARARG` with a count of zero) now report the registers they read or write.
-  They listed none, or only the first. A generic `for` also reports its control variable as
-  written, and `SETLIST` reports its table as read, not written.
-- `explain` lists the metamethods that comparisons can call: `==`, `<` and `<=` on Lua 5.1, and
-  comparisons with a number written in the code on 5.4. It also lists those of `-a`, `#a` and
-  a generic `for` on 5.1, and shows `a < 5.0` with its decimal, since `__lt` receives a float.
-- Source citations of Lua 5.1, 5.2, 5.3 and 5.5 instructions name the opcode's case in
-  `lvm.c`, as on 5.4. The line numbers they gave before were wrong.
-- Validation reports more damage in Lua 5.2, 5.3 and 5.5 files: extended instructions without
-  their extension, captures of variables that don't exist, register numbers over 255 and
-  string constants without a value. On 5.5 it also checks that arithmetic is followed by its
-  metamethod instruction, and that stored constants and table sizes are possible.
-- `validate` refuses instructions that use more registers than their function has. On Lua 5.4 it
-  checked one register of each instruction and only warned. On 5.2 and 5.3, `CALL`, `TAILCALL`,
-  `TFORCALL` and `SETLIST` could go one register too far, and on 5.5 `SETLIST` and `VARARG`
-  weren't checked. `cfg`, `xrefs` and `query` refuse such Lua 5.4 files too.
-- `validate --strict` no longer refuses Lua 5.3 and 5.5 functions that use more than 250
-  registers. Those versions allow up to 255, though the 5.3 compiler stops at 254.
-- `cfg`, `xrefs`, `query` and `diff` no longer say that a good Lua 5.2, 5.3 or 5.5 file "failed
-  validation checks". They say that the command doesn't support its Lua version.
-- On damaged Lua 5.4 files, `companion_pc` in `disasm` links two instructions only when their
-  opcodes form a pair. It linked `LOADKX` or a metamethod instruction to any neighbor.
-- `disasm -f json` no longer labels the upvalue number of Lua 5.4 `GETUPVAL`, `SETUPVAL`,
-  `GETTABUP` and `SETTABUP` as a register.
 - `query --where 'effect.read.register == 4'` and its `write` counterpart now find
   instructions that use the register as part of a range, such as a call's arguments. They
   were left out without a word, and `!=` listed them by mistake.
 - `xrefs` links a closure to the local variable that it captures. It used the variable's register
   as its position in the debug data, which is wrong once a register has been reused: in
   `do local a = 1 end local b = 2 return function() return b end`, it named `a`.
+- luad says so when a Lua 5.3 header leaves out some of its size bytes, as in files from a few
+  games. It gave a misleading message about the instruction size.
 - When you give a command one file and it isn't compiled Lua, the error now says if it is
   empty, looks like text or is LuaJIT bytecode. `export` and `query` say that text files look "like plain text, such
   as Lua source", where they called all of them Lua source. They no longer say that about some
   binary files, and now do about text with non-English characters near its start.
 - The guide's recipes for paging through results, checking output against a schema and
   searching a folder for callers now work as written.
+- `callees`, `callgraph` and `origins` work on Lua 5.4 files, such as those in GL.iNet routers:
+  `luad callees` names `os.execute(cmd)`, and `luad origins` says where `cmd` came from. `query`,
+  `xrefs` and `export` include these facts for 5.4 too. 2,500 scripts compiled for both versions
+  give the same names for 128,706 calls, apart from scripts that use `_ENV` or other
+  5.4 features.
+- In Lua 5.1 functions with more than 256 constants, `callees` names calls such as
+  `os.execute(cmd)`, and `origins` describes arguments such as `{name = "eth0"}`. Lua keeps a
+  field's name in a register there, and luad lost track of it.
+- A local variable of a loop or block that an inner function uses keeps its value in `callees`
+  and `origins`. After `for i = 1, 3 do local run = os.execute; function f() run() end end`,
+  the call in `f` was `mutable-capture`, because the variable's register is used again. In
+  2,500 ordinary scripts, 1,297 more of 128,706 calls have a name.
+- `callees` names calls of a local function that is declared first and given its body later,
+  such as `local walk; local function visit(t) walk(t) end; walk = function(t) visit(t) end`,
+  and of one that calls itself. It also no longer lets nil count as another possible function,
+  and tells apart two variables that had the same register when an inner function changes one.
+  In 2,500 ordinary scripts, 1,100 calls are now `mutable-capture`, down from 1,719.
+- `callees` gives the reason `call-result` for a call of what another call returned, such as
+  `get_logger()("ready")`. It said `overwritten`.
+- `origins` says that a Lua 5.1 local without a value, such as `local path` at the top of a
+  function, is nil. It said `missing-definition`, because the compiler leaves out the
+  instruction there.
 - `export` and `query --input-list` say when a file is empty or is LuaJIT bytecode, and tell
   you to list the files when they find a folder. `convert` counts the LuaJIT files
   in a folder.

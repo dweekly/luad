@@ -106,6 +106,19 @@ fn test_lua53_negative_control_unsupported_sizeof_int() {
 }
 
 #[test]
+fn test_lua53_header_without_all_its_sizes_says_so() {
+    // Without size_t, as xLua can write it, and also without another 4-byte size.
+    for missing in 1..=2 {
+        let mut raw = get_fixture_bytes("lua5.3", "hello", false).unwrap();
+        raw.drain(13..13 + missing);
+        let err = parse_header_lua53(&mut SafeReader::new(&raw)).unwrap_err();
+        assert_eq!(err.code, "L53-HEADER-007");
+        let expected = format!("The header has {} size bytes", 5 - missing);
+        assert!(err.message.starts_with(&expected), "{}", err.message);
+    }
+}
+
+#[test]
 fn test_lua53_negative_control_unsupported_sizeof_sizet() {
     for bad_size in [1, 2, 16] {
         let mut raw = get_fixture_bytes("lua5.3", "hello", false).unwrap();

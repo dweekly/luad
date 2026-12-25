@@ -2717,7 +2717,8 @@ fn capture_rows() -> Vec<CaptureRow> {
             capture_slot: Some(0),
             verdict: CaptureVerdict::Mutable,
         },
-        // Placement: the parent itself rewrites the captured register after the site.
+        // Placement: the parent itself puts another function in the captured register after the
+        // site.
         CaptureRow {
             name: "parent-writes-shared-local-after-closure",
             root: ProtoSpec::root(
@@ -2726,12 +2727,13 @@ fn capture_rows() -> Vec<CaptureRow> {
                     iabx(OP_CLOSURE, 0, 0),
                     iabx(OP_CLOSURE, 1, 1),
                     iabc(OP_MOVE, 0, 0, 0),
-                    iabx(OP_CLOSURE, 0, 0),
+                    iabx(OP_CLOSURE, 0, 2),
                     iabc(OP_RETURN, 0, 1, 0),
                 ],
             )
             .with_child(ProtoSpec::leaf_child(0))
-            .with_child(caller_child()),
+            .with_child(caller_child())
+            .with_child(ProtoSpec::leaf_child(0)),
             caller_path: "proto:0/1",
             caller_pc: 2,
             capture_slot: Some(0),

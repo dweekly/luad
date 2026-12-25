@@ -336,6 +336,27 @@ impl Opcode55 {
         }
     }
 
+    /// The instruction that this one runs as its own second half, whatever opcode the next
+    /// word has: a test takes its jump from that word, and `TFORCALL` its loop.
+    #[must_use]
+    pub fn second_half(self) -> Option<Self> {
+        match self {
+            Self::Eq
+            | Self::Lt
+            | Self::Le
+            | Self::Eqk
+            | Self::Eqi
+            | Self::Lti
+            | Self::Lei
+            | Self::Gti
+            | Self::Gei
+            | Self::Test
+            | Self::Testset => Some(Self::Jmp),
+            Self::Tforcall => Some(Self::Tforloop),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub const fn mode(self) -> OpMode55 {
         match self {
@@ -446,6 +467,42 @@ pub struct RawInstruction55 {
 }
 
 impl RawInstruction55 {
+    /// Whether this takes every value up to the stack top, as in `f(g())`.
+    #[must_use]
+    pub fn takes_open_values(&self) -> bool {
+        match self.opcode {
+            Some(Opcode55::Call | Opcode55::Tailcall | Opcode55::Return) => self.b == 0,
+            Some(Opcode55::Setlist) => self.vb == 0,
+            _ => false,
+        }
+    }
+
+    /// Where this goes from `pc` other than to the next instruction, if that is in its operands.
+    #[must_use]
+    pub fn jump_target(&self, pc: usize) -> Option<usize> {
+        let next = i64::try_from(pc).ok()? + 1;
+        let target = match self.opcode? {
+            Opcode55::Jmp => next + i64::from(self.sj),
+            Opcode55::Forloop | Opcode55::Tforloop => next - i64::from(self.bx),
+            Opcode55::Forprep => next + i64::from(self.bx) + 1,
+            Opcode55::Tforprep => next + i64::from(self.bx),
+            Opcode55::Lfalseskip => next + 1,
+            _ => return None,
+        };
+        usize::try_from(target).ok()
+    }
+
+    /// Whether this leaves the stack top after the last of its results.
+    #[must_use]
+    pub fn leaves_open_values(&self) -> bool {
+        match self.opcode {
+            Some(Opcode55::Tailcall) => true,
+            Some(Opcode55::Call) => self.c == 0,
+            Some(Opcode55::Vararg) => self.c == 0,
+            _ => false,
+        }
+    }
+
     pub const OFFSET_SB: i32 = 127;
     pub const OFFSET_SC: i32 = 127;
     pub const OFFSET_SBX: i32 = 65535;

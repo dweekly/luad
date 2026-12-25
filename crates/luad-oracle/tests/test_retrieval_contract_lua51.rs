@@ -522,13 +522,13 @@ fn test_retrieval_predicates_fail_closed_on_operands_they_cannot_apply() {
         "query",
         lua54.to_str().unwrap(),
         "--where",
-        "callee.status == \"unresolved\"",
+        "prototype.digest == \"sha256:0\"",
         "--format",
         "json",
     ]);
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("callee.status"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unavailable for lua5.4"));
 }
 
 #[test]

@@ -100,6 +100,43 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
             continue;
         };
 
+        // Without one, Lua counts up to wherever the last call left the top.
+        let previous = pc
+            .checked_sub(1)
+            .map(|before| proto.instructions[before].raw_word);
+        let previous = previous.map(RawInstruction52::decode);
+        if raw.takes_open_values() && !previous.is_some_and(|word| word.leaves_open_values()) {
+            diags.push(
+                Diagnostic::error(
+                    "L52-OPEN-001",
+                    DiagnosticCategory::Instruction,
+                    inst_id.clone(),
+                    format!(
+                        "{} at PC {pc} takes every value up to the stack top, but no open call or VARARG right before it sets that top",
+                        op.name()
+                    ),
+                )
+                .with_source(inst.source.clone()),
+            );
+        }
+        let target = raw.jump_target(pc);
+        let reached = target.and_then(|target| proto.instructions.get(target));
+        let reached = reached.map(|word| RawInstruction52::decode(word.raw_word));
+        if let (Some(target), Some(taker)) = (target, reached.filter(|r| r.takes_open_values())) {
+            diags.push(
+                Diagnostic::error(
+                    "L52-OPEN-001",
+                    DiagnosticCategory::Instruction,
+                    inst_id.clone(),
+                    format!(
+                        "{} at PC {pc} goes to the {} at PC {target}, which takes every value up to the stack top, without the instruction before it that sets that top",
+                        op.name(),
+                        taker.opcode.map_or("instruction", |op| op.name()),
+                    ),
+                )
+                .with_source(inst.source.clone()),
+            );
+        }
         // Companion pairing validation
         match op {
             Opcode52::LoadKx | Opcode52::SetList if op == Opcode52::LoadKx || raw.c == 0 => {
@@ -116,6 +153,37 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
                             format!(
                                 "{} at PC {pc} must be followed immediately by EXTRAARG",
                                 op.name()
+                            ),
+                        )
+                        .with_source(inst.source.clone()),
+                    );
+                }
+            }
+            // These run the next word as a jump or a loop, whatever opcode it has.
+            Opcode52::Eq
+            | Opcode52::Lt
+            | Opcode52::Le
+            | Opcode52::Test
+            | Opcode52::TestSet
+            | Opcode52::TForCall => {
+                let expected = if op == Opcode52::TForCall {
+                    Opcode52::TForLoop
+                } else {
+                    Opcode52::Jmp
+                };
+                let next = proto.instructions.get(pc + 1);
+                if next.and_then(|word| RawInstruction52::decode(word.raw_word).opcode)
+                    != Some(expected)
+                {
+                    diags.push(
+                        Diagnostic::error(
+                            "L52-COMPANION-001",
+                            DiagnosticCategory::Instruction,
+                            inst_id.clone(),
+                            format!(
+                                "{} at PC {pc} must be followed immediately by {}",
+                                op.name(),
+                                expected.name()
                             ),
                         )
                         .with_source(inst.source.clone()),

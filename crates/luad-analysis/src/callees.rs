@@ -6,15 +6,19 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use luad_core::diagnostic::Diagnostic;
-use luad_core::{
-    EffectTarget, ImplicitEffect, ProtoPath, SemanticInstruction, StableId, TypedOperand,
-};
+use luad_core::{EffectTarget, ProtoPath, SemanticInstruction, StableId, TypedOperand};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::closure_writes::{Captures, ClosureWrites};
-use crate::later_writes::{IndexSet, LaterWrites};
+use crate::key_loads::KeyLoads;
+use crate::later_writes::{later_writers, IndexSet, LaterWrites, Writers};
 use crate::merge_tree::{MergeTree, MANY_PREDECESSORS};
+use crate::origins::MAX_UPVALUES;
+use crate::value_view::{
+    self, captured_variables, globals_are_an_upvalue, immediate_constant, is_closure_binding,
+    Captured,
+};
 use crate::ControlFlowGraph;
 
 const MAX_PATH_SEGMENTS: usize = 32;
@@ -389,6 +393,7 @@ enum ValueKind {
         lookup_kind: CalleeLookupKind,
         key: luad_core::model::ConstantValue,
     },
+    /// With no segments, the table of globals itself.
     SymbolicPath {
         basis: SymbolicPathBasis,
         segments: Vec<Arc<str>>,
@@ -396,6 +401,9 @@ enum ValueKind {
     LiteralString(Arc<str>),
     Closure(ProtoPath),
     NonClosure,
+    /// Nil or a boolean. Calling or indexing it is an error, so where it is one of two possible
+    /// values, a call that runs has the other.
+    Empty,
 }
 
 struct DataflowResult {
@@ -467,14 +475,25 @@ pub fn analyze_callees(
     captures: &CaptureEnvironment,
 ) -> CalleeAnalysis {
     // Nothing tells which captured registers the closures write, so all of them may be.
-    let closure_writes = ClosureWrites::new(instructions, cfg, is_closure_binding, |_, _| true);
+    let closure_writes = ClosureWrites::new(instructions, cfg, |_, _| true);
+    let key_loads = KeyLoads::new(instructions, cfg);
     let captures = Captures {
         upvalues: captures,
         closure_writes: &closure_writes,
+        key_loads: &key_loads,
         captured: IndexSet::default(),
+        tables_within_reach: None,
+        loses_stack_top: crate::call_frame::can_lose_stack_top(true, instructions, cfg),
         limited: false,
+        globals_are_an_upvalue: false,
     };
-    let dataflow = run_dataflow(maxstacksize, instructions, cfg, captures, &FileWork::new());
+    let dataflow = run_dataflow(
+        unknown_entry(maxstacksize),
+        instructions,
+        cfg,
+        captures,
+        &FileWork::new(),
+    );
     let calls = if dataflow.exhausted {
         enumerate_with_reason(
             proto_path,
@@ -499,8 +518,39 @@ pub fn analyze_callees(
     }
 }
 
+/// The registers where a function starts, when nothing is known of them.
+fn unknown_entry(maxstacksize: u8) -> RegisterState {
+    vec![FlowValue::Unknown(CalleeUnresolvedReason::MissingDefinition); usize::from(maxstacksize)]
+}
+
+/// The registers where a function starts.
+fn entry_state(dialect: &str, proto: &luad_core::model::Prototype) -> RegisterState {
+    let mut entry = unknown_entry(proto.maxstacksize);
+    // A Lua 5.1 call clears the registers after the parameters. With `VARARG_NEEDSARG`, the
+    // first of them is `arg`.
+    if luad_dialect_lua51::is_lua51_profile(dialect) {
+        let needs_arg = usize::from(proto.is_vararg & 4 != 0);
+        let locals = usize::from(proto.numparams) + needs_arg;
+        for slot in entry.iter_mut().skip(locals) {
+            *slot = empty([]);
+        }
+    }
+    entry
+}
+
+fn empty(evidence: impl IntoIterator<Item = StableId>) -> FlowValue {
+    FlowValue::known(KnownValue {
+        kind: ValueKind::Empty,
+        evidence: evidence.into_iter().collect(),
+    })
+}
+
+fn is_empty(value: &FlowValue) -> bool {
+    matches!(value, FlowValue::Known(known) if known.kind == ValueKind::Empty)
+}
+
 fn run_dataflow(
-    maxstacksize: u8,
+    entry_state: RegisterState,
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
     captures: Captures<CaptureValue>,
@@ -508,22 +558,18 @@ fn run_dataflow(
 ) -> DataflowResult {
     // Reused by `transfer`.
     let mut before = RegisterState::new();
-    let frame_size = maxstacksize as usize;
-    if exceeds_state_slots(cfg, frame_size)
-        || crate::call_frame::can_lose_stack_top(instructions, cfg)
-    {
+    let frame_size = entry_state.len();
+    if exceeds_state_slots(cfg, frame_size) || captures.loses_stack_top {
         return DataflowResult {
             in_states: vec![vec![]; cfg.blocks.len()],
             exhausted: true,
         };
     }
-    let unknown_entry =
-        vec![FlowValue::Unknown(CalleeUnresolvedReason::MissingDefinition); frame_size];
     let bottom = vec![FlowValue::Bottom; frame_size];
     let mut in_states = vec![bottom.clone(); cfg.blocks.len()];
     let mut out_states = vec![bottom; cfg.blocks.len()];
     if let Some(entry) = cfg.blocks.iter().position(|block| block.is_entry) {
-        in_states[entry] = unknown_entry;
+        in_states[entry] = entry_state;
     }
 
     // The lowest block goes first. Compiled code puts a loop body before what follows the
@@ -857,7 +903,9 @@ fn value_kinds_equal_for_state(left: &ValueKind, right: &ValueKind) -> bool {
         ) => left_basis == right_basis && left_segments == right_segments,
         (ValueKind::LiteralString(left), ValueKind::LiteralString(right)) => left == right,
         (ValueKind::Closure(left), ValueKind::Closure(right)) => left == right,
-        (ValueKind::NonClosure, ValueKind::NonClosure) => true,
+        (ValueKind::NonClosure, ValueKind::NonClosure) | (ValueKind::Empty, ValueKind::Empty) => {
+            true
+        }
         _ => false,
     }
 }
@@ -907,7 +955,9 @@ fn values_join(left: &ValueKind, right: &ValueKind) -> bool {
         ) => lb == rb && ls == rs,
         (ValueKind::LiteralString(l), ValueKind::LiteralString(r)) => l == r,
         (ValueKind::Closure(l), ValueKind::Closure(r)) => l == r,
-        (ValueKind::NonClosure, ValueKind::NonClosure) => true,
+        (ValueKind::NonClosure, ValueKind::NonClosure) | (ValueKind::Empty, ValueKind::Empty) => {
+            true
+        }
         _ => false,
     }
 }
@@ -932,6 +982,7 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
                 evidence,
             })
         }
+        (empty, value) | (value, empty) if is_empty(empty) => value.clone(),
         (FlowValue::Unknown(a), FlowValue::Unknown(b)) if a == b => FlowValue::Unknown(*a),
         _ if flow_limit(left).max(flow_limit(right)).is_some() => {
             FlowValue::Unknown(flow_limit(left).max(flow_limit(right)).expect("a limit"))
@@ -980,8 +1031,7 @@ fn transfer(
             );
         }
     }
-    invalidate_writes(inst, state, frame_size);
-    if let Some(start) = crate::call_frame::invalidation_start(inst) {
+    if let Some(start) = crate::call_frame::runs_functions_from(inst) {
         invalidate_from(
             state,
             start,
@@ -998,8 +1048,14 @@ fn transfer(
             set_register(state, register, FlowValue::Unknown(reason));
         }
     }
+    invalidate_writes(inst, state, frame_size);
 
     match inst.mnemonic.as_str() {
+        "LOADI" | "LOADF" => {
+            if let Some(dest) = register_operand(inst, 0) {
+                set_known(state, dest, ValueKind::NonClosure, [inst.id.clone()]);
+            }
+        }
         "LOADK" => {
             if let Some(dest) = register_operand(inst, 0) {
                 if let Some(value) = string_operand(inst) {
@@ -1011,6 +1067,18 @@ fn transfer(
                     );
                 } else if has_constant_operand(inst) {
                     set_known(state, dest, ValueKind::NonClosure, [inst.id.clone()]);
+                }
+            }
+        }
+        "LOADNIL" | "LOADBOOL" => {
+            for write in &inst.writes {
+                let (start, end) = match write {
+                    EffectTarget::Register { index } => (*index, *index),
+                    EffectTarget::RegisterRange { start, end } => (*start, *end),
+                    _ => continue,
+                };
+                for register in start..=end {
+                    set_register(state, register, empty([inst.id.clone()]));
                 }
             }
         }
@@ -1035,19 +1103,18 @@ fn transfer(
         }
         "GETUPVAL" => {
             if let (Some(dest), Some(index)) = (register_operand(inst, 0), upvalue_operand(inst)) {
-                set_register(
-                    state,
-                    dest,
-                    captures
-                        .upvalues
-                        .get(&index)
-                        .map(flow_from_capture)
-                        .unwrap_or(FlowValue::Unknown(CalleeUnresolvedReason::AmbiguousCapture)),
-                );
+                let value = captured_value(captures, index);
+                let value = if is_globals(&value) {
+                    add_evidence(value, &inst.id)
+                } else {
+                    value
+                };
+                set_register(state, dest, value);
             }
         }
-        "GETTABLE" => transfer_table_lookup(inst, before, state, false),
-        "SELF" => transfer_table_lookup(inst, before, state, true),
+        "GETTABLE" => transfer_table_lookup(inst, before, state, captures, false),
+        "GETTABUP" => transfer_table_lookup(inst, before, state, captures, false),
+        "SELF" => transfer_table_lookup(inst, before, state, captures, true),
         "CALL" => transfer_require(inst, before, state, frame_size),
         "CLOSURE" => {
             if let (Some(dest), Some(path)) = (register_operand(inst, 0), prototype_operand(inst)) {
@@ -1063,18 +1130,30 @@ fn transfer_table_lookup(
     inst: &SemanticInstruction,
     before: &RegisterState,
     state: &mut RegisterState,
+    captures: Captures<CaptureValue>,
     is_self: bool,
 ) {
     let Some(dest) = register_operand(inst, 0) else {
         return;
     };
-    let Some(source) = register_operand(inst, 1) else {
+    let Some(table) = (match inst.operands.get(1) {
+        Some(TypedOperand::Register { index }) => Some(get_register(before, *index)),
+        Some(TypedOperand::Upvalue { index, .. }) => Some(captured_value(captures, *index)),
+        _ => None,
+    }) else {
         return;
     };
     if is_self {
-        set_register(state, dest.saturating_add(1), get_register(before, source));
+        set_register(state, dest.saturating_add(1), table.clone());
     }
-    let Some(key_val) = constant_operand(inst) else {
+    let loaded = || {
+        let (key, load) = captures.key_loads.at(inst.pc)?;
+        Some((key.clone(), Some(load.clone())))
+    };
+    let named = constant_operand(inst)
+        .or_else(|| inst.operands.iter().find_map(immediate_constant))
+        .map(|key| (key, None));
+    let Some((key_val, key_load)) = named.or_else(loaded) else {
         set_register(
             state,
             dest,
@@ -1087,7 +1166,7 @@ fn transfer_table_lookup(
     } else {
         CalleeLookupKind::Gettable
     };
-    let receiver = get_register(before, source);
+    let receiver = table;
     let str_segment = match &key_val {
         luad_core::model::ConstantValue::ShortString(s)
         | luad_core::model::ConstantValue::LongString(s) => Some(s.display.clone()),
@@ -1109,6 +1188,7 @@ fn transfer_table_lookup(
                 let mut segments = segments.clone();
                 segments.push(segment);
                 let mut evidence = known.evidence.clone();
+                evidence.extend(key_load);
                 evidence.insert(inst.id.clone());
                 FlowValue::known(KnownValue {
                     kind: ValueKind::SymbolicPath {
@@ -1131,7 +1211,7 @@ fn transfer_table_lookup(
                         lookup_kind,
                         key: key_val,
                     },
-                    evidence: [inst.id.clone()].into_iter().collect(),
+                    evidence: key_load.into_iter().chain([inst.id.clone()]).collect(),
                 }),
             );
         }
@@ -1257,7 +1337,7 @@ fn transfer_vararg(inst: &SemanticInstruction, state: &mut RegisterState, frame_
 }
 
 fn invalidate_writes(inst: &SemanticInstruction, state: &mut RegisterState, frame_size: usize) {
-    if !is_known_lua51_mnemonic(inst.mnemonic.as_str()) {
+    if !value_view::is_known(&inst.mnemonic) {
         invalidate_all(
             state,
             frame_size,
@@ -1265,20 +1345,19 @@ fn invalidate_writes(inst: &SemanticInstruction, state: &mut RegisterState, fram
         );
         return;
     }
+    let reason = if inst.mnemonic == "CALL" {
+        CalleeUnresolvedReason::CallResult
+    } else {
+        CalleeUnresolvedReason::Overwritten
+    };
     for write in &inst.writes {
         match write {
-            EffectTarget::Register { index } => set_register(
-                state,
-                *index,
-                FlowValue::Unknown(CalleeUnresolvedReason::Overwritten),
-            ),
+            EffectTarget::Register { index } => {
+                set_register(state, *index, FlowValue::Unknown(reason))
+            }
             EffectTarget::RegisterRange { start, end } => {
                 for index in *start..=*end {
-                    set_register(
-                        state,
-                        index,
-                        FlowValue::Unknown(CalleeUnresolvedReason::Overwritten),
-                    );
+                    set_register(state, index, FlowValue::Unknown(reason));
                 }
             }
             EffectTarget::RegisterRangeToTop { start } => {
@@ -1292,60 +1371,6 @@ fn invalidate_writes(inst: &SemanticInstruction, state: &mut RegisterState, fram
             _ => {}
         }
     }
-}
-
-fn is_known_lua51_mnemonic(mnemonic: &str) -> bool {
-    matches!(
-        mnemonic,
-        "MOVE"
-            | "LOADK"
-            | "LOADBOOL"
-            | "LOADNIL"
-            | "GETUPVAL"
-            | "GETGLOBAL"
-            | "GETTABLE"
-            | "SETGLOBAL"
-            | "SETUPVAL"
-            | "SETTABLE"
-            | "NEWTABLE"
-            | "SELF"
-            | "ADD"
-            | "SUB"
-            | "MUL"
-            | "DIV"
-            | "MOD"
-            | "POW"
-            | "UNM"
-            | "NOT"
-            | "LEN"
-            | "CONCAT"
-            | "JMP"
-            | "EQ"
-            | "LT"
-            | "LE"
-            | "TEST"
-            | "TESTSET"
-            | "CALL"
-            | "TAILCALL"
-            | "RETURN"
-            | "FORLOOP"
-            | "FORPREP"
-            | "TFORLOOP"
-            | "SETLIST"
-            | "CLOSE"
-            | "CLOSURE"
-            | "VARARG"
-    )
-}
-
-fn is_closure_binding(inst: &SemanticInstruction) -> bool {
-    inst.implicit_effects.iter().any(|effect| {
-        matches!(
-            effect,
-            ImplicitEffect::CompanionPair { companion_role, .. }
-                if companion_role == "closure_binding"
-        )
-    })
 }
 
 fn collect_final_calls(
@@ -1429,7 +1454,7 @@ fn fact_from_state(
         UnsharedValue::Known(KnownValue {
             kind: ValueKind::SymbolicPath { basis, segments },
             evidence,
-        }) => CalleeResolution::ResolvedPath {
+        }) if !segments.is_empty() => CalleeResolution::ResolvedPath {
             basis,
             segments,
             evidence: evidence.into_iter().collect(),
@@ -1442,10 +1467,17 @@ fn fact_from_state(
             evidence: evidence.into_iter().collect(),
         },
         UnsharedValue::Known(KnownValue {
-            kind: ValueKind::NonClosure | ValueKind::LiteralString(_),
+            kind:
+                ValueKind::NonClosure | ValueKind::LiteralString(_) | ValueKind::SymbolicPath { .. },
             ..
         }) => CalleeResolution::Unresolved {
             reason: CalleeUnresolvedReason::UnsupportedValue,
+        },
+        UnsharedValue::Known(KnownValue {
+            kind: ValueKind::Empty,
+            evidence,
+        }) if !evidence.is_empty() => CalleeResolution::Unresolved {
+            reason: CalleeUnresolvedReason::Overwritten,
         },
         UnsharedValue::Unknown(reason) => CalleeResolution::Unresolved { reason },
         _ => CalleeResolution::Unresolved {
@@ -1513,20 +1545,78 @@ fn string_operand(inst: &SemanticInstruction) -> Option<Arc<str>> {
 
 fn lua_string_operand(inst: &SemanticInstruction) -> Option<&luad_core::model::LuaString> {
     inst.operands.iter().find_map(|operand| match operand {
-        TypedOperand::Constant {
-            value:
-                luad_core::model::ConstantValue::ShortString(value)
-                | luad_core::model::ConstantValue::LongString(value),
-            ..
-        } => Some(value),
+        TypedOperand::Constant { value, .. } => lua_string(value),
         _ => None,
     })
+}
+
+fn lua_string(value: &luad_core::model::ConstantValue) -> Option<&luad_core::model::LuaString> {
+    match value {
+        luad_core::model::ConstantValue::ShortString(value)
+        | luad_core::model::ConstantValue::LongString(value) => Some(value),
+        _ => None,
+    }
 }
 
 fn has_constant_operand(inst: &SemanticInstruction) -> bool {
     inst.operands
         .iter()
         .any(|operand| matches!(operand, TypedOperand::Constant { .. }))
+}
+
+/// The table of globals, as a captured variable. Its evidence is the instruction that uses it.
+fn globals_capture() -> CaptureValue {
+    CaptureValue::SymbolicPath {
+        basis: SymbolicPathBasis::GlobalLabel,
+        segments: Vec::new(),
+        evidence: Vec::new(),
+    }
+}
+
+fn is_globals(value: &FlowValue) -> bool {
+    matches!(
+        value,
+        FlowValue::Known(known)
+            if matches!(&known.kind, ValueKind::SymbolicPath { segments, .. } if segments.is_empty())
+    )
+}
+
+/// What is known of the main function's upvalues.
+fn main_captures(
+    chunk: &luad_core::model::Chunk,
+    summary: &crate::capture_mutation::CaptureMutationSummary,
+) -> CaptureEnvironment {
+    let mut captures = CaptureEnvironment::new();
+    if globals_are_an_upvalue(&chunk.dialect) {
+        captures.insert(
+            0,
+            CaptureValue::Unknown {
+                reason: CalleeUnresolvedReason::MutableCapture,
+            },
+        );
+        name_globals(&chunk.main_proto, summary, &mut captures);
+    }
+    captures
+}
+
+/// Mark the upvalues of a function that are the table of globals.
+fn name_globals(
+    proto: &luad_core::model::Prototype,
+    summary: &crate::capture_mutation::CaptureMutationSummary,
+    captures: &mut CaptureEnvironment,
+) {
+    for slot in (0..=u8::MAX).take(proto.upvalues.len()) {
+        if summary.is_first_upvalue(&proto.path, slot) {
+            captures.insert(slot, globals_capture());
+        }
+    }
+}
+
+fn captured_value(captures: Captures<CaptureValue>, index: u8) -> FlowValue {
+    captures.upvalues.get(&index).map_or(
+        FlowValue::Unknown(CalleeUnresolvedReason::AmbiguousCapture),
+        flow_from_capture,
+    )
 }
 
 fn flow_from_capture(value: &CaptureValue) -> FlowValue {
@@ -1663,7 +1753,7 @@ pub fn analyze_chunk_callees_with_mutation_budget(
     analyze_proto_tree(
         &chunk.dialect,
         &chunk.main_proto,
-        &CaptureEnvironment::new(),
+        &main_captures(chunk, &summary),
         &summary,
         &evidence,
         &mut prototypes,
@@ -1697,7 +1787,7 @@ pub(crate) fn analyze_chunk_callees_and_globals(
     analyze_proto_tree(
         &chunk.dialect,
         &chunk.main_proto,
-        &CaptureEnvironment::new(),
+        &main_captures(chunk, &summary),
         &summary,
         &evidence,
         &mut prototypes,
@@ -1727,21 +1817,29 @@ pub(crate) fn analyze_root_global_stores(
     // Reused by `transfer`.
     let mut before = RegisterState::new();
     let proto = &chunk.main_proto;
-    let instructions = crate::lift_proto_for_dialect(&chunk.dialect, proto);
+    let instructions = value_view::lift(&chunk.dialect, proto);
     let cfg = ControlFlowGraph::build(proto, &instructions);
     let summary = crate::capture_mutation::CaptureMutationSummary::build(
         chunk,
         DEFAULT_CAPTURE_MUTATION_BUDGET,
     );
-    let closure_writes =
-        ClosureWrites::new(&instructions, &cfg, is_closure_binding, |child, slot| {
-            summary.assigns_slot(child, slot)
-        });
+    let closure_writes = ClosureWrites::new(&instructions, &cfg, |child, slot| {
+        summary.assigns_slot(child, slot)
+    });
+    let key_loads = KeyLoads::new(&instructions, &cfg);
     let captures = Captures {
-        upvalues: &CaptureEnvironment::new(),
+        upvalues: &main_captures(chunk, &summary),
         closure_writes: &closure_writes,
+        key_loads: &key_loads,
         captured: IndexSet::default(),
+        tables_within_reach: None,
+        loses_stack_top: crate::call_frame::can_lose_stack_top(
+            luad_dialect_lua51::is_lua51_profile(&chunk.dialect),
+            &instructions,
+            &cfg,
+        ),
         limited: summary.exhausted,
+        globals_are_an_upvalue: globals_are_an_upvalue(&chunk.dialect),
     };
     let frame_size = proto.maxstacksize as usize;
     let mut state = vec![FlowValue::Bottom; frame_size];
@@ -1808,7 +1906,14 @@ fn collect_global_facts(
     globals: &mut GlobalFacts,
 ) {
     for instruction in instructions {
-        if instruction.mnemonic == "GETGLOBAL" {
+        let loads_global = match (instruction.mnemonic.as_str(), instruction.operands.get(1)) {
+            ("GETGLOBAL", _) => true,
+            ("GETTABUP", Some(TypedOperand::Upvalue { index, .. })) => {
+                is_globals(&captured_value(captures, *index))
+            }
+            _ => false,
+        };
+        if loads_global {
             if let Some(name) = lua_string_operand(instruction) {
                 globals
                     .lookups
@@ -1822,10 +1927,10 @@ fn collect_global_facts(
             reachable
                 .flat_map(|block| &block.instruction_pcs)
                 .filter_map(|&pc| instructions.get(pc))
-                .filter(|instruction| instruction.mnemonic == "SETGLOBAL")
                 .filter_map(|instruction| {
-                    lua_string_operand(instruction).map(|name| GlobalStoreFact {
-                        name_raw: name.raw_bytes.clone(),
+                    // Without the registers, a store through one is not known to be of a global.
+                    global_store(instruction, &[], captures).map(|(name, _)| GlobalStoreFact {
+                        name_raw: name,
                         store_id: instruction.id.clone(),
                         value: GlobalStoreValue::Unknown {
                             reason: CalleeUnresolvedReason::AnalysisLimit,
@@ -1841,7 +1946,7 @@ fn collect_global_facts(
             &dataflow.in_states,
             captures,
             budget,
-            &mut globals.stores,
+            globals,
         );
     }
 }
@@ -1853,7 +1958,7 @@ fn collect_reachable_global_stores(
     in_states: &[RegisterState],
     captures: Captures<CaptureValue>,
     budget: &EvidenceBudget,
-    stores: &mut Vec<GlobalStoreFact>,
+    GlobalFacts { stores, lookups }: &mut GlobalFacts,
 ) {
     // Reused by `transfer`.
     let mut before = RegisterState::new();
@@ -1863,25 +1968,22 @@ fn collect_reachable_global_stores(
             let Some(instruction) = instructions.get(pc) else {
                 continue;
             };
-            if instruction.mnemonic == "SETGLOBAL" {
-                if let (Some(name), Some(source)) = (
-                    lua_string_operand(instruction),
-                    register_operand(instruction, 0),
-                ) {
-                    let value = get_register(&state, source);
-                    let value = if budget.keep_store(value.evidence_len()) {
-                        global_store_value(value, instruction)
-                    } else {
-                        GlobalStoreValue::Unknown {
-                            reason: CalleeUnresolvedReason::AnalysisLimit,
-                        }
-                    };
-                    stores.push(GlobalStoreFact {
-                        name_raw: name.raw_bytes.clone(),
-                        store_id: instruction.id.clone(),
-                        value,
-                    });
-                }
+            if let Some(name) = global_loaded_through_register(instruction, &state, captures) {
+                lookups.insert(instruction.id.clone(), name);
+            }
+            if let Some((name, value)) = global_store(instruction, &state, captures) {
+                let value = if budget.keep_store(value.evidence_len()) {
+                    global_store_value(value, instruction)
+                } else {
+                    GlobalStoreValue::Unknown {
+                        reason: CalleeUnresolvedReason::AnalysisLimit,
+                    }
+                };
+                stores.push(GlobalStoreFact {
+                    name_raw: name,
+                    store_id: instruction.id.clone(),
+                    value,
+                });
             }
             transfer(
                 instruction,
@@ -1891,6 +1993,94 @@ fn collect_reachable_global_stores(
                 proto.maxstacksize as usize,
             );
         }
+    }
+}
+
+/// The name and value of a global that this instruction assigns to.
+fn global_store(
+    instruction: &SemanticInstruction,
+    state: &[FlowValue],
+    captures: Captures<CaptureValue>,
+) -> Option<(Arc<[u8]>, FlowValue)> {
+    let (table, name, value) = match (instruction.mnemonic.as_str(), &instruction.operands[..]) {
+        ("SETGLOBAL", [TypedOperand::Register { index }, ..]) => {
+            let name = lua_string_operand(instruction)?.raw_bytes.clone();
+            return Some((name, get_register(state, *index)));
+        }
+        ("SETTABUP", [TypedOperand::Upvalue { index, .. }, name, value]) => {
+            (captured_value(captures, *index), name, value)
+        }
+        ("SETTABLE", [TypedOperand::Register { index }, name, value]) => {
+            (get_register(state, *index), name, value)
+        }
+        _ => return None,
+    };
+    if !is_globals(&table) {
+        return None;
+    }
+    let name = match name {
+        TypedOperand::Constant { value, .. } => lua_string(value)?.raw_bytes.clone(),
+        TypedOperand::Register { index } => match get_register(state, *index) {
+            FlowValue::Known(known) => match &known.kind {
+                ValueKind::LiteralString(text) => unescape(text)?.into(),
+                _ => return None,
+            },
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let value = match value {
+        TypedOperand::Register { index } => get_register(state, *index),
+        _ => FlowValue::known(KnownValue {
+            kind: ValueKind::NonClosure,
+            evidence: [instruction.id.clone()].into_iter().collect(),
+        }),
+    };
+    Some((name, value))
+}
+
+/// The bytes that `escape_bytes` wrote as `text`.
+fn unescape(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.bytes();
+    while let Some(byte) = rest.next() {
+        bytes.push(match byte {
+            b'\\' => match rest.next()? {
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'x' => {
+                    let mut digit = || char::from(rest.next()?).to_digit(16);
+                    u8::try_from(digit()? * 16 + digit()?).ok()?
+                }
+                other => other,
+            },
+            other => other,
+        });
+    }
+    Some(bytes)
+}
+
+/// The name of a global that this instruction reads from the table of globals in a register.
+fn global_loaded_through_register(
+    instruction: &SemanticInstruction,
+    state: &[FlowValue],
+    captures: Captures<CaptureValue>,
+) -> Option<Arc<[u8]>> {
+    let ("GETTABLE" | "SELF", [_, TypedOperand::Register { index }, key]) =
+        (instruction.mnemonic.as_str(), &instruction.operands[..])
+    else {
+        return None;
+    };
+    if !is_globals(&get_register(state, *index)) {
+        return None;
+    }
+    let loaded = captures.key_loads.at(instruction.pc);
+    match (key, loaded) {
+        (TypedOperand::Constant { value, .. }, _) | (_, Some((value, _))) => {
+            Some(lua_string(value)?.raw_bytes.clone())
+        }
+        _ => None,
     }
 }
 
@@ -1924,6 +2114,12 @@ fn global_store_value(value: FlowValue, store: &SemanticInstruction) -> GlobalSt
                 evidence: evidence.into_iter().collect(),
             }
         }
+        UnsharedValue::Known(KnownValue {
+            kind: ValueKind::Empty,
+            ..
+        }) => GlobalStoreValue::Unknown {
+            reason: CalleeUnresolvedReason::Overwritten,
+        },
         UnsharedValue::Known(KnownValue { mut evidence, .. }) => {
             evidence.insert(store.id.clone());
             GlobalStoreValue::NonClosure {
@@ -1946,20 +2142,28 @@ fn analyze_proto_tree(
     results: &mut Vec<CalleeAnalysis>,
     mut globals: Option<&mut GlobalFacts>,
 ) {
-    let instructions = crate::lift_proto_for_dialect(dialect, proto);
+    let instructions = value_view::lift(dialect, proto);
     let cfg = ControlFlowGraph::build(proto, &instructions);
-    let closure_writes =
-        ClosureWrites::new(&instructions, &cfg, is_closure_binding, |child, slot| {
-            summary.assigns_slot(child, slot)
-        });
+    let closure_writes = ClosureWrites::new(&instructions, &cfg, |child, slot| {
+        summary.assigns_slot(child, slot)
+    });
+    let key_loads = KeyLoads::new(&instructions, &cfg);
     let captures = Captures {
         upvalues: captures,
         closure_writes: &closure_writes,
+        key_loads: &key_loads,
         captured: IndexSet::default(),
+        tables_within_reach: None,
+        loses_stack_top: crate::call_frame::can_lose_stack_top(
+            luad_dialect_lua51::is_lua51_profile(dialect),
+            &instructions,
+            &cfg,
+        ),
         limited: summary.exhausted,
+        globals_are_an_upvalue: globals_are_an_upvalue(dialect),
     };
     let dataflow = run_dataflow(
-        proto.maxstacksize,
+        entry_state(dialect, proto),
         &instructions,
         &cfg,
         captures,
@@ -2004,15 +2208,8 @@ fn analyze_proto_tree(
         );
     }
 
-    let child_captures = derive_child_captures(
-        proto,
-        &instructions,
-        &cfg,
-        &dataflow,
-        captures,
-        summary,
-        budget,
-    );
+    let child_captures =
+        derive_child_captures(proto, &instructions, &cfg, &dataflow, captures, budget);
     // Without the registers of this function, nothing is known of what its children capture.
     let missing_capture = if dataflow.exhausted {
         CalleeUnresolvedReason::AnalysisLimit
@@ -2022,10 +2219,13 @@ fn analyze_proto_tree(
     // Freed before going deeper, so nesting does not hold one function's registers per level.
     drop((instructions, cfg, dataflow));
     for (index, child) in proto.protos.iter().enumerate() {
-        let environment = child_captures
+        let mut environment = child_captures
             .get(&index)
             .cloned()
             .unwrap_or_else(|| unknown_capture_environment(child, missing_capture));
+        if globals_are_an_upvalue(dialect) {
+            name_globals(child, summary, &mut environment);
+        }
         analyze_proto_tree(
             dialect,
             child,
@@ -2044,14 +2244,13 @@ fn derive_child_captures(
     cfg: &ControlFlowGraph,
     dataflow: &DataflowResult,
     parent_captures: Captures<CaptureValue>,
-    summary: &crate::capture_mutation::CaptureMutationSummary,
     budget: &EvidenceBudget,
 ) -> BTreeMap<usize, CaptureEnvironment> {
     if dataflow.exhausted {
         return BTreeMap::new();
     }
     let mut environments: BTreeMap<usize, BTreeMap<u8, MergeTree<CaptureValue>>> = BTreeMap::new();
-    let later_writes = LaterWrites::new(instructions, cfg, is_closure_binding);
+    let later_writes = LaterWrites::new(instructions, cfg, parent_captures.closure_writes);
     let mut cursor = StateCursor::new(
         cfg,
         &dataflow.in_states,
@@ -2074,6 +2273,14 @@ fn derive_child_captures(
                 .is_some_and(|instruction| instruction.mnemonic == "CLOSURE")
         })
         .collect();
+    let shared = SharedVariables {
+        proto,
+        instructions,
+        cfg,
+        dataflow,
+        parent_captures,
+    }
+    .values_written_later(&closures, &later_writes);
     for (pc, (block, position)) in closures {
         let closure = &instructions[pc];
         let Some(child_index) = closure.operands.iter().find_map(|operand| match operand {
@@ -2091,33 +2298,25 @@ fn derive_child_captures(
             closure,
             closure_dest,
             state,
-            later_writes: &later_writes,
+            shared: &shared,
             parent_captures,
         };
         let candidate = environments.entry(child_index).or_default();
-        let child_path = proto.path.child(child_index);
 
-        for slot in 0..child.upvalues.len() {
-            let descriptor_pc = closure.pc + 1 + slot;
+        let mut captured = captured_variables(instructions, pc);
+        for slot in 0..child.upvalues.len().min(MAX_UPVALUES) {
             let limited = CaptureValue::Unknown {
                 reason: CalleeUnresolvedReason::AnalysisLimit,
             };
+            let captured = captured.next();
             let value = if budget.is_used_up() {
                 limited
             } else {
-                let value = instructions.get(descriptor_pc).map_or(
+                let value = captured.map_or(
                     CaptureValue::Unknown {
                         reason: CalleeUnresolvedReason::AmbiguousCapture,
                     },
-                    |descriptor| {
-                        capture_from_descriptor(
-                            descriptor,
-                            &derivation,
-                            summary.is_child_slot_mutated(&child_path, slot as u8),
-                            summary,
-                            &proto.path,
-                        )
-                    },
+                    |captured| captured_by_closure(&captured, &derivation),
                 );
                 if budget.keep(value.evidence_len()) {
                     value
@@ -2211,67 +2410,163 @@ impl<'a> StateCursor<'a> {
     }
 }
 
+/// A function whose local variables are shared with the closures it makes.
+struct SharedVariables<'a> {
+    proto: &'a luad_core::model::Prototype,
+    instructions: &'a [SemanticInstruction],
+    cfg: &'a ControlFlowGraph,
+    dataflow: &'a DataflowResult,
+    parent_captures: Captures<'a, CaptureValue>,
+}
+
+impl SharedVariables<'_> {
+    /// For each closure and captured register that the function writes at or after the
+    /// `CLOSURE`, the value it writes. Unknown where several instructions write one.
+    fn values_written_later(
+        &self,
+        closures: &BTreeMap<usize, (usize, usize)>,
+        later_writes: &LaterWrites,
+    ) -> BTreeMap<(usize, u8), FlowValue> {
+        let mut own = BTreeSet::new();
+        let mut wanted = BTreeSet::new();
+        for &pc in closures.keys() {
+            let closure_dest = register_operand(&self.instructions[pc], 0);
+            for captured in captured_variables(self.instructions, pc) {
+                let EffectTarget::Register { index } = captured.variable else {
+                    continue;
+                };
+                if self
+                    .parent_captures
+                    .closure_writes
+                    .may_write_captured(pc, *index)
+                {
+                    continue;
+                }
+                if Some(*index) == closure_dest {
+                    own.insert((pc, *index));
+                }
+                if later_writes.may_write_register(pc, *index) {
+                    wanted.insert((pc, *index));
+                }
+            }
+        }
+        let writers = later_writers(
+            self.instructions,
+            self.cfg,
+            self.parent_captures.closure_writes,
+            &wanted,
+        );
+
+        let single = writers
+            .iter()
+            .filter_map(|(&(_, register), writers)| match writers {
+                Writers::One(pc) => Some((*pc, register)),
+                _ => None,
+            });
+        let mut written: BTreeMap<_, _> = own
+            .iter()
+            .copied()
+            .chain(single)
+            .map(|write| (write, FlowValue::Bottom))
+            .collect();
+        let mut cursor = StateCursor::new(
+            self.cfg,
+            &self.dataflow.in_states,
+            self.instructions,
+            self.parent_captures,
+            self.proto.maxstacksize as usize,
+        );
+        let places = self
+            .cfg
+            .blocks
+            .iter()
+            .filter(|block| block.is_reachable)
+            .flat_map(|block| {
+                let pcs = block.instruction_pcs.iter().enumerate();
+                pcs.map(|(position, &pc)| (pc, (block.index, position)))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mutable = FlowValue::Unknown(CalleeUnresolvedReason::MutableCapture);
+        for (&(pc, register), value) in &mut written {
+            *value = places.get(&pc).map_or(mutable.clone(), |&(block, at)| {
+                get_register(cursor.before(block, at + 1), register)
+            });
+        }
+
+        own.union(&wanted)
+            .map(|&(closure, register)| {
+                let first = written
+                    .get(&(closure, register))
+                    .filter(|_| own.contains(&(closure, register)))
+                    .unwrap_or(&FlowValue::Bottom);
+                let later = match writers.get(&(closure, register)) {
+                    Some(Writers::One(pc)) => &written[&(*pc, register)],
+                    Some(Writers::Several) => &mutable,
+                    // A `CLOSURE` in no block has no answer, though it may be written to.
+                    None if wanted.contains(&(closure, register)) => &mutable,
+                    Some(Writers::None) | None => &FlowValue::Bottom,
+                };
+                ((closure, register), meet_value(first, later))
+            })
+            .collect()
+    }
+}
+
 struct CaptureDerivation<'a> {
     closure: &'a SemanticInstruction,
     closure_dest: Option<u8>,
     state: &'a RegisterState,
-    later_writes: &'a LaterWrites,
+    shared: &'a BTreeMap<(usize, u8), FlowValue>,
     parent_captures: Captures<'a, CaptureValue>,
 }
 
-fn capture_from_descriptor(
-    descriptor: &SemanticInstruction,
-    context: &CaptureDerivation<'_>,
-    child_mutates_capture: bool,
-    summary: &crate::capture_mutation::CaptureMutationSummary,
-    parent_path: &luad_core::ProtoPath,
-) -> CaptureValue {
-    if child_mutates_capture || !is_closure_binding(descriptor) {
-        return CaptureValue::Unknown {
-            reason: CalleeUnresolvedReason::MutableCapture,
-        };
-    }
-    let mut value = match descriptor.reads.first() {
-        Some(EffectTarget::Register { index }) => {
-            if Some(*index) == context.closure_dest
-                || summary.is_local_register_mutated(parent_path, *index)
-                || context
-                    .later_writes
-                    .may_write_register(context.closure.pc, *index)
+fn captured_by_closure(captured: &Captured<'_>, context: &CaptureDerivation<'_>) -> CaptureValue {
+    let mut value = match captured.variable {
+        EffectTarget::Register { index } => {
+            let mutable = CalleeUnresolvedReason::MutableCapture;
+            if context
+                .parent_captures
+                .closure_writes
+                .may_write_captured(context.closure.pc, *index)
             {
-                CaptureValue::Unknown {
-                    reason: CalleeUnresolvedReason::MutableCapture,
-                }
+                CaptureValue::Unknown { reason: mutable }
             } else {
-                capture_from_flow(get_register(context.state, *index))
+                // The closure cannot run before it is stored, so where it goes into the
+                // variable itself, it never sees what was there before.
+                let first = if Some(*index) == context.closure_dest {
+                    FlowValue::Bottom
+                } else {
+                    get_register(context.state, *index)
+                };
+                match context.shared.get(&(context.closure.pc, *index)) {
+                    None => capture_from_flow(first),
+                    Some(later) => match meet_value(&first, later) {
+                        FlowValue::Unknown(reason) if !reason.is_limit() => {
+                            CaptureValue::Unknown { reason: mutable }
+                        }
+                        value => capture_from_flow(value),
+                    },
+                }
             }
         }
-        Some(EffectTarget::Upvalue { index, .. }) => {
-            if summary.is_upvalue_slot_mutated(parent_path, *index)
-                || context
-                    .later_writes
-                    .may_write_upvalue(context.closure.pc, *index)
-            {
-                CaptureValue::Unknown {
-                    reason: CalleeUnresolvedReason::MutableCapture,
-                }
-            } else {
-                context
-                    .parent_captures
-                    .upvalues
-                    .get(index)
-                    .cloned()
-                    .unwrap_or(CaptureValue::Unknown {
-                        reason: CalleeUnresolvedReason::AmbiguousCapture,
-                    })
-            }
-        }
+        // Assignments to it, also those in this function and in the functions inside it, were
+        // seen where the variable was captured first.
+        EffectTarget::Upvalue { index, .. } => context
+            .parent_captures
+            .upvalues
+            .get(index)
+            .cloned()
+            .unwrap_or(CaptureValue::Unknown {
+                reason: CalleeUnresolvedReason::AmbiguousCapture,
+            }),
         _ => CaptureValue::Unknown {
             reason: CalleeUnresolvedReason::AmbiguousCapture,
         },
     };
     add_capture_evidence(&mut value, &context.closure.id);
-    add_capture_evidence(&mut value, &descriptor.id);
+    if let Some(binding) = captured.binding {
+        add_capture_evidence(&mut value, binding);
+    }
     value
 }
 
@@ -2308,7 +2603,7 @@ fn capture_from_flow(value: FlowValue) -> CaptureValue {
             evidence: evidence.into_iter().collect(),
         },
         UnsharedValue::Known(KnownValue {
-            kind: ValueKind::NonClosure,
+            kind: ValueKind::NonClosure | ValueKind::Empty,
             ..
         }) => CaptureValue::Unknown {
             reason: CalleeUnresolvedReason::UnsupportedValue,
@@ -2415,6 +2710,8 @@ fn union_evidence(left: &[StableId], right: &[StableId]) -> Vec<StableId> {
 
 fn add_capture_evidence(value: &mut CaptureValue, id: &StableId) {
     let evidence = match value {
+        // How the table of globals got here says nothing: every function has it.
+        CaptureValue::SymbolicPath { segments, .. } if segments.is_empty() => None,
         CaptureValue::LookupLabel { evidence, .. }
         | CaptureValue::SymbolicPath { evidence, .. }
         | CaptureValue::LiteralString { evidence, .. }
@@ -2432,7 +2729,7 @@ fn unknown_capture_environment(
     proto: &luad_core::model::Prototype,
     reason: CalleeUnresolvedReason,
 ) -> CaptureEnvironment {
-    (0..proto.upvalues.len())
+    (0..proto.upvalues.len().min(MAX_UPVALUES))
         .map(|index| (index as u8, CaptureValue::Unknown { reason }))
         .collect()
 }

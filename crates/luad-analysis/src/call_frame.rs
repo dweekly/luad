@@ -14,6 +14,7 @@ use crate::ControlFlowGraph;
 /// Lua 5.1 TFORLOOP calls from A+3 and conditionally replaces the control at A+2.
 /// Joining its two outcomes therefore invalidates from A+2. Its count operand
 /// distinguishes that combined iterator operation from Lua 5.4's jump-only TFORLOOP.
+/// Lua 5.4 splits off the call as TFORCALL, which leaves the control alone.
 /// Raw words, operand roles and the lifter's encoded writes are not modified.
 pub(crate) fn invalidation_start(instruction: &SemanticInstruction) -> Option<u8> {
     let TypedOperand::Register { index: base } = instruction.operands.first()? else {
@@ -29,8 +30,24 @@ pub(crate) fn invalidation_start(instruction: &SemanticInstruction) -> Option<u8
         {
             base.checked_add(2)
         }
+        // Lua 5.2 and later copy the iterator and its two arguments to A+4 first.
+        "TFORCALL" => base.checked_add(4),
         _ => None,
     }
+}
+
+/// First register whose value is gone after this instruction ran some function.
+///
+/// Besides the calls, that is a `CLOSE` with a `__close` metamethod to run. It clobbers nothing
+/// below, and the variables from its register on are out of scope.
+pub(crate) fn runs_functions_from(instruction: &SemanticInstruction) -> Option<u8> {
+    if crate::value_view::runs_close_methods(instruction) {
+        return match instruction.operands.first()? {
+            TypedOperand::Register { index } => Some(*index),
+            _ => None,
+        };
+    }
+    invalidation_start(instruction)
 }
 
 /// The registers, first and last, that an instruction changes besides the results it lists.
@@ -57,15 +74,18 @@ pub(crate) fn changed_in_place(instruction: &SemanticInstruction) -> Option<(u8,
 /// Lua 5.1 always runs `TAILCALL` for all results, whatever its C operand says, and a C function
 /// that returns few of them leaves the top of the stack there. With C = 0 the bytecode check
 /// makes the next instruction restore it. The compiler never writes another value.
+/// Lua 5.4 and 5.5 return right after such a function.
 pub(crate) fn can_lose_stack_top(
+    is_lua51: bool,
     instructions: &[SemanticInstruction],
     cfg: &ControlFlowGraph,
 ) -> bool {
     let reachable = cfg.blocks.iter().filter(|block| block.is_reachable);
-    reachable
-        .flat_map(|block| &block.instruction_pcs)
-        .filter_map(|&pc| instructions.get(pc))
-        .any(|instruction| {
-            instruction.mnemonic == "TAILCALL" && instruction.raw_word >> 14 & 0x1ff != 0
-        })
+    is_lua51
+        && reachable
+            .flat_map(|block| &block.instruction_pcs)
+            .filter_map(|&pc| instructions.get(pc))
+            .any(|instruction| {
+                instruction.mnemonic == "TAILCALL" && instruction.raw_word >> 14 & 0x1ff != 0
+            })
 }

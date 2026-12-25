@@ -166,6 +166,45 @@ fn validate_proto(proto: &Prototype, diags: &mut Vec<Diagnostic>, limit_reached:
             }
         }
 
+        // Without one, Lua counts up to wherever the last call left the top.
+        let previous = pc
+            .checked_sub(1)
+            .filter(|&before| role_map.is_executable(before));
+        let previous =
+            previous.map(|before| RawInstruction51::from_word(&proto.instructions[before]));
+        if raw.takes_open_values() && !previous.is_some_and(|word| word.leaves_open_values()) {
+            diags.push(
+                Diagnostic::error(
+                    "L51-OPEN-001",
+                    DiagnosticCategory::Instruction,
+                    inst.id.clone(),
+                    format!(
+                        "{} at PC {pc} takes every value up to the stack top, but no open call or VARARG right before it sets that top",
+                        op.name()
+                    ),
+                )
+                .with_source(inst.source.clone()),
+            );
+        }
+        let target = raw.jump_target(pc);
+        let target = target.filter(|&target| role_map.is_executable(target));
+        let reached = target.and_then(|target| proto.instructions.get(target));
+        let reached = reached.map(RawInstruction51::from_word);
+        if let (Some(target), Some(taker)) = (target, reached.filter(|r| r.takes_open_values())) {
+            diags.push(
+                Diagnostic::error(
+                    "L51-OPEN-001",
+                    DiagnosticCategory::Instruction,
+                    inst.id.clone(),
+                    format!(
+                        "{} at PC {pc} goes to the {} at PC {target}, which takes every value up to the stack top, without the instruction before it that sets that top",
+                        op.name(),
+                        taker.opcode.map_or("instruction", |op| op.name()),
+                    ),
+                )
+                .with_source(inst.source.clone()),
+            );
+        }
         // Conditional skip checks
         let is_conditional_skip = match op {
             Opcode51::Eq
@@ -1120,7 +1159,9 @@ mod tests {
             RawInstruction51::encode_iabc(Opcode51::VarArg, 1, 1, 0),
         ];
         for inst in open_and_empty {
-            let mut proto = make_test_proto(vec![inst], 0, 0);
+            // What takes open values needs something that leaves them.
+            let open = RawInstruction51::encode_iabc(Opcode51::VarArg, 2, 0, 0);
+            let mut proto = make_test_proto(vec![open, inst], 0, 0);
             proto.maxstacksize = 6;
             let (verdict, diags) = validate_chunk_lua51(&make_test_chunk(proto));
             assert_eq!(verdict, Verdict::ValidForParser);

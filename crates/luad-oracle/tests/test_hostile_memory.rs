@@ -178,15 +178,19 @@ fn calls_beside_a_writing_closure() -> Vec<u8> {
     ))
 }
 
-/// 4,000 writes that each end the same open list, in a function of 250 registers.
+/// 8,000 open writes to the same list, in a function of 250 registers.
 fn one_open_list_written_many_times() -> Vec<u8> {
     const OP_NEWTABLE: u32 = 10;
     const OP_SETLIST: u32 = 34;
     const OP_VARARG: u32 = 37;
     const JUMP_TO_NEXT: u32 = 131_071;
-    let mut code = vec![i_abc(OP_NEWTABLE, 0, 0, 0), i_abc(OP_VARARG, 1, 0, 0)];
-    for _ in 0..4_000 {
-        code.extend([i_abc(OP_SETLIST, 0, 0, 1), i_abx(OP_JMP, 0, JUMP_TO_NEXT)]);
+    let mut code = vec![i_abc(OP_NEWTABLE, 0, 0, 0)];
+    for _ in 0..8_000 {
+        code.extend([
+            i_abc(OP_VARARG, 1, 0, 0),
+            i_abc(OP_SETLIST, 0, 0, 1),
+            i_abx(OP_JMP, 0, JUMP_TO_NEXT),
+        ]);
     }
     chunk(function_with_registers(
         250,

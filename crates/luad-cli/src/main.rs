@@ -1596,9 +1596,9 @@ fn handle_callees(args: CalleesArgs, writer: &mut impl io::Write) -> io::Result<
             Ok(parsed) => parsed,
             Err(code) => return Ok(code),
         };
-    if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
+    if !luad_analysis::follows_values(&chunk.dialect) {
         eprintln!(
-            "{}: Symbolic callee analysis currently requires a Lua 5.1 profile",
+            "{}: Symbolic callee analysis currently requires Lua 5.1 or 5.4",
             "error".red()
         );
         return Ok(ExitCode::UnsupportedFormat);
@@ -1674,9 +1674,9 @@ fn handle_callgraph(args: CallgraphArgs, writer: &mut impl io::Write) -> io::Res
             Ok(parsed) => parsed,
             Err(code) => return Ok(code),
         };
-    if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
+    if !luad_analysis::follows_values(&chunk.dialect) {
         eprintln!(
-            "{}: Call-relation analysis currently requires a Lua 5.1 profile",
+            "{}: Call-relation analysis currently requires Lua 5.1 or 5.4",
             "error".red()
         );
         return Ok(ExitCode::UnsupportedFormat);
@@ -1752,9 +1752,9 @@ fn handle_origins(args: OriginsArgs, writer: &mut impl io::Write) -> io::Result<
             Ok(parsed) => parsed,
             Err(code) => return Ok(code),
         };
-    if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
+    if !luad_analysis::follows_values(&chunk.dialect) {
         eprintln!(
-            "{}: Call-argument origin analysis currently requires a Lua 5.1 profile",
+            "{}: Call-argument origin analysis currently requires Lua 5.1 or 5.4",
             "error".red()
         );
         return Ok(ExitCode::UnsupportedFormat);
@@ -1882,7 +1882,7 @@ fn handle_xrefs(args: XrefsArgs, writer: &mut impl io::Write) -> io::Result<Exit
         return Ok(handle_analysis_validation_failure("chunk", &diags));
     }
 
-    let relations = luad_dialect_lua51::is_lua51_profile(&chunk.dialect)
+    let relations = luad_analysis::follows_values(&chunk.dialect)
         .then(|| luad_analysis::analyze_chunk_call_relations(&chunk));
     let index = XrefIndex::build_with_call_relations(&chunk, relations.as_ref());
 
@@ -2681,10 +2681,10 @@ fn export_family_available(dialect: &str, family: ExportFactFamily) -> bool {
         ExportFactFamily::Instruction | ExportFactFamily::Xref => {
             has_structured_disassembly(dialect)
         }
-        ExportFactFamily::Callee
-        | ExportFactFamily::Origin
-        | ExportFactFamily::CallRelation
-        | ExportFactFamily::PrototypeIdentity => luad_dialect_lua51::is_lua51_profile(dialect),
+        ExportFactFamily::Callee | ExportFactFamily::Origin | ExportFactFamily::CallRelation => {
+            luad_analysis::follows_values(dialect)
+        }
+        ExportFactFamily::PrototypeIdentity => luad_dialect_lua51::is_lua51_profile(dialect),
     }
 }
 
@@ -2728,7 +2728,7 @@ impl ExportFactSelection {
 
     fn unavailable_for(&self, dialect: &str) -> Vec<ExportFactFamily> {
         if !self.explicit && has_structured_disassembly(dialect) {
-            // The implicit pipeline omits Lua51-only analyses on Lua54.
+            // The implicit selection leaves out what Lua 5.4 does not have.
             return vec![];
         }
         self.families
@@ -3479,26 +3479,24 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     .collect::<BTreeMap<_, _>>()
             })
             .unwrap_or_default();
-        let selected_for_lua51 =
-            |family: ExportFactFamily| is_lua51_profile && fact_selection.includes(family);
-        let needs_relations = selected_for_lua51(ExportFactFamily::Xref)
-            || selected_for_lua51(ExportFactFamily::CallRelation);
-        let (callee_analysis, call_relation_analysis) = match (
-            selected_for_lua51(ExportFactFamily::Callee),
-            needs_relations,
-        ) {
-            (true, true) => {
-                let (callees, relations) =
-                    luad_analysis::analyze_chunk_callees_and_relations(&chunk);
-                (Some(callees), Some(relations))
-            }
-            (true, false) => (Some(luad_analysis::analyze_chunk_callees(&chunk)), None),
-            (false, true) => (
-                None,
-                Some(luad_analysis::analyze_chunk_call_relations(&chunk)),
-            ),
-            (false, false) => (None, None),
-        };
+        let follows_values = luad_analysis::follows_values(&chunk.dialect);
+        let selected = |family: ExportFactFamily| follows_values && fact_selection.includes(family);
+        let needs_relations =
+            selected(ExportFactFamily::Xref) || selected(ExportFactFamily::CallRelation);
+        let (callee_analysis, call_relation_analysis) =
+            match (selected(ExportFactFamily::Callee), needs_relations) {
+                (true, true) => {
+                    let (callees, relations) =
+                        luad_analysis::analyze_chunk_callees_and_relations(&chunk);
+                    (Some(callees), Some(relations))
+                }
+                (true, false) => (Some(luad_analysis::analyze_chunk_callees(&chunk)), None),
+                (false, true) => (
+                    None,
+                    Some(luad_analysis::analyze_chunk_call_relations(&chunk)),
+                ),
+                (false, false) => (None, None),
+            };
         let xref_index = fact_selection
             .includes(ExportFactFamily::Xref)
             .then(|| XrefIndex::build_with_call_relations(&chunk, call_relation_analysis.as_ref()));
@@ -3518,7 +3516,7 @@ fn handle_export(args: ExportArgs, writer: &mut impl io::Write) -> io::Result<Ex
                     .sum::<usize>()
             })
             .unwrap_or(0);
-        let origin_analysis = selected_for_lua51(ExportFactFamily::Origin)
+        let origin_analysis = selected(ExportFactFamily::Origin)
             .then(|| luad_analysis::analyze_chunk_origins(&chunk));
         let available_origin_count = origin_analysis
             .as_ref()

@@ -163,6 +163,7 @@ fn test_origin_matrix_histogram_and_cardinality_are_pinned() {
             ("table-literal", 5),
             ("unary", 3),
             // One is `dynamic_table`: `[parameter]` may have replaced its only known field.
+            // Another is `escaped_table`, which `producer` may have changed.
             ("unknown", 8),
         ])
     );
@@ -314,6 +315,36 @@ fn sink_arguments(source: &str) -> Vec<String> {
             CallArgumentWindow::Open { .. } => "open".to_string(),
         })
         .collect()
+}
+
+/// Lua joins the values in their own registers, so none of them is what it was before.
+#[test]
+fn a_concatenation_leaves_none_of_its_operands_as_they_were() {
+    let source = "local joined = nil; joined = 7 .. 8 .. 9; sink(joined)";
+    let mut chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
+    let words = &mut chunk.main_proto.instructions;
+    let argument = words.iter().rposition(|word| word.raw_word & 63 == 0);
+    let argument = argument.expect("the MOVE of the argument");
+    // The call takes register 1 for `sink`.
+    for register in [0, 2, 3] {
+        // MOVE names its source in B, the top nine bits.
+        let word = &mut chunk.main_proto.instructions[argument];
+        word.raw_word = word.raw_word & 0x007F_FFFF | register << 23;
+        let analysis = analyze_chunk_origins(&chunk);
+        let [fact] = all_facts(&analysis)[..] else {
+            panic!("one call");
+        };
+        let CallArgumentWindow::Fixed { arguments } = &fact.argument_window else {
+            panic!("one argument");
+        };
+        let kind = &arguments[0].origin.kind;
+        if register == 0 {
+            assert!(matches!(kind, OriginExpressionKind::Concat { .. }));
+        } else {
+            let reason = OriginUnknownReason::Overwritten;
+            assert_eq!(*kind, OriginExpressionKind::Unknown { reason });
+        }
+    }
 }
 
 #[test]
@@ -728,57 +759,17 @@ fn test_constant_key_table_literal_origins_emit_table_literal_expression() {
     assert!(!fields[1].evidence.is_empty());
     assert!(!complete.evidence.is_empty());
 
-    // 2. Dynamic key table: incomplete: true, field "a" retained
-    let dynamic = table_literals
-        .iter()
-        .find(|origin| match &origin.kind {
-            OriginExpressionKind::TableLiteral { fields, incomplete } => {
-                *incomplete
-                    && fields.len() == 1
-                    && matches!(&fields[0].key, OriginLiteral::String { value } if value.as_str() == "a")
-            }
-            _ => false,
-        })
-        .expect("dynamic key table literal");
-    assert!(matches!(
-        dynamic.kind,
-        OriginExpressionKind::TableLiteral {
-            incomplete: true,
-            ..
+    // 2. The fixture writes `b = "y"` after `producer(escaped_table)`. The callee may have
+    // given the table a `__newindex`, so not even that field is a fact at the sink.
+    let escaped = table_literals.iter().any(|origin| match &origin.kind {
+        OriginExpressionKind::TableLiteral { fields, .. } => {
+            matches!(&fields[..], [only] if matches!(&only.key, OriginLiteral::String { value } if value.as_str() == "b"))
         }
-    ));
+        _ => false,
+    });
+    assert!(!escaped, "a field written after the escape was reported");
 
-    // 3. Post-construction escape: incomplete: true, field [b] only.
-    //
-    // The fixture writes `a` before `producer(escaped_table)` and `b` after it. Once the
-    // callee holds the table it may write any key, so `a = "x"` is not a fact at the sink
-    // and must not be reported as one; `b = "y"` is the last write to its key and is. The
-    // dropped field is what `incomplete` reports. Reporting both with `incomplete: true`
-    // reads as "these two are known, others may be missing", which is the one wrong answer
-    // a later reader cannot detect.
-    let escaped = table_literals
-        .iter()
-        .find(|origin| match &origin.kind {
-            OriginExpressionKind::TableLiteral { fields, incomplete } => {
-                *incomplete
-                    && fields.len() == 1
-                    && matches!(&fields[0].key, OriginLiteral::String { value } if value.as_str() == "b")
-            }
-            _ => false,
-        })
-        .expect("escaped table literal keeping only the field written after the escape");
-    let OriginExpressionKind::TableLiteral { fields, .. } = &escaped.kind else {
-        unreachable!("filtered above")
-    };
-    assert!(matches!(
-        &fields[0].value.kind,
-        OriginExpressionKind::Literal {
-            value: OriginLiteral::String { value },
-            ..
-        } if value.as_str() == "y"
-    ));
-
-    // 4. Aliased table: fields [a, b], incomplete: false
+    // 3. Aliased table: fields [a, b], incomplete: false
     let aliased = table_literals
         .iter()
         .filter(|origin| match &origin.kind {
@@ -798,31 +789,22 @@ fn test_constant_key_table_literal_origins_emit_table_literal_expression() {
         .count();
     assert!(aliased >= 1, "must find aliased table literal");
 
-    // 5. Overwrite / conflicting writes: incomplete: true, field "a" = "second"
-    let overwrite = table_literals
-        .iter()
-        .find(|origin| match &origin.kind {
-            OriginExpressionKind::TableLiteral { fields, incomplete } => {
-                *incomplete
-                    && fields.len() == 1
-                    && matches!(
-                        &fields[0].value.kind,
-                        OriginExpressionKind::Literal {
-                            value: OriginLiteral::String { value },
-                            ..
-                        } if value.as_str() == "second"
-                    )
-            }
-            _ => false,
-        })
-        .expect("overwrite table literal");
-    assert!(matches!(
-        overwrite.kind,
-        OriginExpressionKind::TableLiteral {
-            incomplete: true,
-            ..
+    // 4. A field written twice has its second value, and nothing else is missing.
+    let overwrite = table_literals.iter().any(|origin| match &origin.kind {
+        OriginExpressionKind::TableLiteral { fields, incomplete } => {
+            !incomplete
+                && fields.len() == 1
+                && matches!(
+                    &fields[0].value.kind,
+                    OriginExpressionKind::Literal {
+                        value: OriginLiteral::String { value },
+                        ..
+                    } if value.as_str() == "second"
+                )
         }
-    ));
+        _ => false,
+    });
+    assert!(overwrite, "overwrite table literal");
 }
 
 #[test]
@@ -1723,25 +1705,23 @@ fn test_a_table_whose_fields_predate_an_escape_reports_no_contents() {
 }
 
 #[test]
-fn test_a_field_written_after_an_escape_is_still_reported() {
+fn test_a_field_written_after_an_escape_is_not_reported() {
     let analysis = analyze_chunk_origins(&table_escape_chunk());
 
-    // `mutate(t); t.mode = "0755"; sink(t)`. The write happens after the callee could have
-    // touched the table, so it is the last write to its key and remains a fact. Dropping it
-    // too would make the escape rule blanket rather than exact.
-    let partial = last_argument_in(&analysis, "0/1");
-    let OriginExpressionKind::TableLiteral { fields, incomplete } = &partial.kind else {
-        panic!("expected a table literal, got {partial:?}");
-    };
-    assert!(
-        *incomplete,
-        "a dropped field is an unreconstructed field: {partial:?}"
-    );
-    assert_eq!(fields.len(), 1, "got {fields:?}");
-    assert!(
-        matches!(&fields[0].key, OriginLiteral::String { value } if value.as_str() == "mode"),
-        "only the post-escape write survives, got {fields:?}"
-    );
+    // `mutate(t); t.mode = "0755"; sink(t)`, with and without a field written before. If
+    // `mutate` gives the table a `__newindex`, the write puts there whatever that one likes.
+    for prototype in ["0/1", "0/2"] {
+        let origin = last_argument_in(&analysis, prototype);
+        assert!(
+            matches!(
+                origin.kind,
+                OriginExpressionKind::Unknown {
+                    reason: OriginUnknownReason::UnsupportedValue
+                }
+            ),
+            "{prototype}: {origin:?}"
+        );
+    }
 }
 
 #[test]
@@ -1982,31 +1962,6 @@ fn test_a_write_through_a_register_key_is_not_a_parameter_field() {
     assert_eq!(
         parameter_contract_of(&analysis, "0/6"),
         vec!["write parameter[0].mode"]
-    );
-}
-
-#[test]
-fn test_an_escaped_table_is_incomplete_even_when_no_field_was_dropped() {
-    let analysis = analyze_chunk_origins(&table_escape_chunk());
-
-    // `local t = {}; mutate(t); t.mode = "0755"; sink(t)`. Every recorded field postdates the
-    // escape, so the retention step drops nothing -- but the callee may have added a key this
-    // prototype never writes, so the surviving fields are a subset of the table and not a
-    // description of it. Keying `incomplete` off whether a field was dropped reports this as
-    // a complete table, which is a stronger claim than was made before the retention step
-    // existed.
-    let partial = last_argument_in(&analysis, "0/2");
-    let OriginExpressionKind::TableLiteral { fields, incomplete } = &partial.kind else {
-        panic!("expected a table literal, got {partial:?}");
-    };
-    assert_eq!(fields.len(), 1, "got {fields:?}");
-    assert!(
-        matches!(&fields[0].key, OriginLiteral::String { value } if value.as_str() == "mode"),
-        "got {fields:?}"
-    );
-    assert!(
-        *incomplete,
-        "the escape itself makes the contents incomplete: {partial:?}"
     );
 }
 
@@ -2687,10 +2642,22 @@ fn a_table_that_nothing_else_can_change_keeps_its_fields() {
         let expected = (vec![("x".to_string(), "literal")], true);
         assert_eq!(table_at_sink(before), expected, "{before}");
     }
-    // Written after the last moment that something else could have run.
-    let (fields, complete) = table_at_sink("local t = {x = 1} G = t change() t.y = 2");
+    // Written after a call that could have given the table a `__newindex`.
+    for before in [
+        "local t = {x = 1} G = t change() t.y = 2",
+        "local t = {'a'} setmetatable(t, mt) t.y = 2",
+        "local t = {} setmetatable(t, mt) t[1] = 2",
+    ] {
+        assert_eq!(table_at_sink(before), (Vec::new(), false), "{before}");
+    }
+    // Written after a key that may be any. No function has seen the table.
+    let (fields, complete) = table_at_sink("local t = {x = 1} t[key] = 2 t.y = 2");
     assert_eq!(fields, [("y".to_string(), "literal")]);
     assert!(!complete);
+    // Another table holds it, and nothing ran since.
+    let (fields, complete) = table_at_sink("local t = {x = 1} local other = {t}");
+    assert_eq!(fields, [("x".to_string(), "literal")]);
+    assert!(complete);
 }
 
 #[test]
@@ -2887,12 +2854,26 @@ fn a_table_that_holds_itself_is_not_described_inside_itself() {
         let chunk = luad_oracle::compile_and_parse_lua51(source, false).expect("compile");
         let analysis = analyze_chunk_origins(&chunk);
         let origins = fixed_origins(&analysis);
-        let OriginExpressionKind::TableLiteral { fields, incomplete } = &origins[0].kind else {
+        let OriginExpressionKind::TableLiteral { fields, .. } = &origins[0].kind else {
             panic!("table literal: {source}");
         };
-        assert!(incomplete, "{source}");
         assert!(luad_analysis::has_unknown(&fields[0].value), "{source}");
     }
+}
+
+#[test]
+fn a_local_without_a_value_is_nil_at_the_top_of_a_function() {
+    // No instruction sets these.
+    for source in [
+        "local a sink(a)",
+        "local a, b sink(b)",
+        "local function f(x, ...) local a sink(a) return ... end",
+    ] {
+        assert_eq!(kinds_at_sinks(source)[0], "literal", "{source}");
+    }
+    // The register after the parameters holds `arg` in an old-style vararg function.
+    let source = "local function f(x, ...) local a sink(arg) end";
+    assert_eq!(kinds_at_sinks(source), ["unknown"]);
 }
 
 #[test]
@@ -2979,6 +2960,30 @@ fn a_list_that_reached_a_limit_keeps_the_reason() {
 }
 
 #[test]
+fn loadnil_sets_its_last_register_even_below_the_first() {
+    // Lua counts down from B and compares with A after each write. No compiler writes B below A.
+    let source = "local a, b, c = 1, 2, 3; local d = nil; sink(a, b, c)";
+    let mut chunk = luad_oracle::compile_and_parse_lua51(source, true).expect("official compile");
+    let word = &mut chunk.main_proto.instructions[3].raw_word;
+    assert_eq!(*word & 0x3f, 3, "LOADNIL");
+    *word = (1 << 23) | (3 << 6) | 3;
+    let analysis = luad_analysis::analyze_chunk_origins(&chunk);
+    let CallArgumentWindow::Fixed { arguments, .. } =
+        &analysis.prototypes[0].calls[0].argument_window
+    else {
+        panic!("fixed arguments");
+    };
+    let shown: Vec<_> = arguments
+        .iter()
+        .map(|argument| match &argument.origin.kind {
+            OriginExpressionKind::Literal { value, .. } => value.render(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(shown, ["1.0", "nil", "3.0"]);
+}
+
+#[test]
 fn branches_that_leave_beside_large_tables_cost_little_or_reach_a_limit() {
     let source = |body: &str| {
         format!(
@@ -3021,10 +3026,11 @@ fn branches_that_leave_beside_large_tables_cost_little_or_reach_a_limit() {
 }
 
 #[test]
-fn joins_of_many_large_values_and_copies_of_table_fields_reach_a_limit() {
+fn joins_of_many_large_values_reach_a_limit_and_many_writes_to_a_table_do_not() {
     let large = "local a = {1, 2} local b = {a, a} local c = {b, b} local d = {c, c}
         local e = {d, d} local f = {e, e} local g = {f, f}";
-    // Every call describes a table after many writes to it.
+    // Each write to the table is followed once, however many calls take the table, and its
+    // value is not copied.
     let fields = format!(
         "{large} local t = {{}} {} t.y = g {}",
         "t.x = g ".repeat(1_000),
@@ -3050,12 +3056,41 @@ fn joins_of_many_large_values_and_copies_of_table_fields_reach_a_limit() {
         joins += &format!(" elseif q == {branch} then {body}");
     }
     joins += " end sink(r0)";
-    for source in [fields, joins] {
+    // Few registers and few strings, which differ only at the end.
+    let same_start = "x".repeat(300_000);
+    let mut texts = String::new();
+    for text in 0..6 {
+        texts += &format!(" local t{text} = '{same_start}{text}'");
+    }
+    let set = |text: usize| format!("a,b,c,d = {}", vec![format!("t{text}"); 4].join(","));
+    texts += &format!(" local {} if q == 0 then x = 0", set(0));
+    for branch in 0..100 {
+        texts += &format!(" elseif q == {branch} then {}", set(branch % 6));
+    }
+    texts += " end sink(a)";
+    // Each write describes `t` again, which is too large to be part of another table.
+    let parts = (0..60)
+        .map(|i| format!("f{i} = a.b.c.d.e"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let nested = format!(
+        "local t = {{{parts}}} local o = {{}} {} sink(t)",
+        "o.x = t ".repeat(40_000)
+    );
+    for (source, reaches_a_limit) in [
+        (fields, false),
+        (joins, true),
+        (texts, true),
+        (nested, true),
+    ] {
         let chunk = luad_oracle::compile_and_parse_lua51(&source, false).expect("compile");
         let analysis = analyze_chunk_origins(&chunk);
-        assert!(matches!(
-            fixed_origins(&analysis)[0].kind,
-            OriginExpressionKind::Unknown { reason } if reason.is_limit()
-        ));
+        let is_limited = matches!(
+            fixed_origins(&analysis).last().expect("an argument").kind,
+            OriginExpressionKind::Unknown {
+                reason: OriginUnknownReason::AnalysisLimit
+            }
+        );
+        assert_eq!(is_limited, reaches_a_limit);
     }
 }

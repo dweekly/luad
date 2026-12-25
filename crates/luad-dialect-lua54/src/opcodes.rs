@@ -329,6 +329,27 @@ impl Opcode54 {
         }
     }
 
+    /// The instruction that this one runs as its own second half, whatever opcode the next
+    /// word has: a test takes its jump from that word, and `TFORCALL` its loop.
+    #[must_use]
+    pub fn second_half(self) -> Option<Self> {
+        match self {
+            Self::Eq
+            | Self::Lt
+            | Self::Le
+            | Self::Eqk
+            | Self::Eqi
+            | Self::Lti
+            | Self::Lei
+            | Self::Gti
+            | Self::Gei
+            | Self::Test
+            | Self::Testset => Some(Self::Jmp),
+            Self::Tforcall => Some(Self::Tforloop),
+            _ => None,
+        }
+    }
+
     /// Primary instruction encoding format.
     #[must_use]
     pub fn mode(self) -> OpMode54 {
@@ -457,6 +478,43 @@ pub struct RawInstruction54 {
 }
 
 impl RawInstruction54 {
+    /// Whether this takes every value up to the stack top, as in `f(g())`.
+    #[must_use]
+    pub fn takes_open_values(&self) -> bool {
+        match self.opcode {
+            Some(Opcode54::Call | Opcode54::Tailcall | Opcode54::Return | Opcode54::Setlist) => {
+                self.b == 0
+            }
+            _ => false,
+        }
+    }
+
+    /// Where this goes from `pc` other than to the next instruction, if that is in its operands.
+    #[must_use]
+    pub fn jump_target(&self, pc: usize) -> Option<usize> {
+        let next = i64::try_from(pc).ok()? + 1;
+        let target = match self.opcode? {
+            Opcode54::Jmp => next + i64::from(self.sj),
+            Opcode54::Forloop | Opcode54::Tforloop => next - i64::from(self.bx),
+            Opcode54::Forprep => next + i64::from(self.bx) + 1,
+            Opcode54::Tforprep => next + i64::from(self.bx),
+            Opcode54::Lfalseskip => next + 1,
+            _ => return None,
+        };
+        usize::try_from(target).ok()
+    }
+
+    /// Whether this leaves the stack top after the last of its results.
+    #[must_use]
+    pub fn leaves_open_values(&self) -> bool {
+        match self.opcode {
+            Some(Opcode54::Tailcall) => true,
+            Some(Opcode54::Call) => self.c == 0,
+            Some(Opcode54::Vararg) => self.c == 0,
+            _ => false,
+        }
+    }
+
     /// Bias constant for 8-bit signed sB field (`(1 << 7) - 1` = 127).
     pub const OFFSET_SB: i32 = (1 << 7) - 1;
     /// Bias constant for 8-bit signed sC field (`(1 << 7) - 1` = 127).

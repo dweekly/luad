@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, VecDeque};
 use luad_core::{EffectTarget, ProtoPath, SemanticInstruction, TypedOperand};
 
 use crate::call_frame::invalidation_start;
+use crate::escaped_tables::Changed;
+use crate::key_loads::KeyLoads;
 use crate::later_writes::IndexSet;
+use crate::value_view::{captured_variables, is_close};
 use crate::ControlFlowGraph;
 
 /// For every call of one function, the registers that a closure existing by then captured.
@@ -15,8 +18,10 @@ use crate::ControlFlowGraph;
 /// or passed on. Closures run by a metamethod are not modeled.
 #[derive(Default)]
 pub(crate) struct ClosureWrites {
-    /// Before each call, and before each `CLOSE`.
+    /// Before each call, `CLOSE` and `CLOSURE`.
     before: BTreeMap<usize, CapturedRegisters>,
+    /// What each `CLOSURE` captures.
+    captured: BTreeMap<usize, CapturedRegisters>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -42,15 +47,23 @@ impl CapturedRegisters {
     }
 }
 
-/// What is known of the variables one function shares with others.
+/// What is known of one function besides the values in its registers.
 pub(crate) struct Captures<'a, T> {
     /// The value of each upvalue of the function.
     pub(crate) upvalues: &'a BTreeMap<u8, T>,
     /// The function's own variables that its calls may change.
     pub(crate) closure_writes: &'a ClosureWrites,
+    /// Whether the main function's first upvalue is the table of globals.
+    pub(crate) globals_are_an_upvalue: bool,
+    /// The lookup keys that the function's instructions couldn't name.
+    pub(crate) key_loads: &'a KeyLoads,
     /// The registers that any closure of the function keeps. The callee analysis leaves it
     /// empty, because it does not follow tables.
     pub(crate) captured: IndexSet,
+    /// See `escaped_tables::tables_within_reach`. The callee analysis leaves this out as well.
+    pub(crate) tables_within_reach: Option<&'a BTreeMap<usize, Changed>>,
+    /// Whether later calls may overwrite any register. See `call_frame::can_lose_stack_top`.
+    pub(crate) loses_stack_top: bool,
     /// Whether a limit stopped the search for the closures that change variables.
     pub(crate) limited: bool,
 }
@@ -65,12 +78,10 @@ impl<T> Clone for Captures<'_, T> {
 impl<T> Copy for Captures<'_, T> {}
 
 impl ClosureWrites {
-    /// `is_capture_descriptor` selects the pseudo-instructions after a `CLOSURE`, and
-    /// `assigns_slot` the upvalues of a nested function that running it may change.
+    /// `assigns_slot` selects the upvalues of a nested function that running it may change.
     pub(crate) fn new(
         instructions: &[SemanticInstruction],
         cfg: &ControlFlowGraph,
-        is_capture_descriptor: impl Fn(&SemanticInstruction) -> bool,
         assigns_slot: impl Fn(&ProtoPath, u8) -> bool,
     ) -> Self {
         let mut captured = BTreeMap::new();
@@ -79,13 +90,10 @@ impl ClosureWrites {
                 TypedOperand::Prototype { path, .. } => Some(path),
                 _ => None,
             });
-            let set = instructions
-                .iter()
-                .skip(closure.pc + 1)
-                .take_while(|descriptor| is_capture_descriptor(descriptor))
+            let set = captured_variables(instructions, closure.pc)
                 .zip(0..=u8::MAX)
-                .filter_map(|(descriptor, slot)| match descriptor.reads.first() {
-                    Some(EffectTarget::Register { index }) => {
+                .filter_map(|(captured, slot)| match captured.variable {
+                    EffectTarget::Register { index } => {
                         let register = IndexSet::range(*index, *index);
                         let writes = child.is_none_or(|child| assigns_slot(child, slot));
                         Some(CapturedRegisters {
@@ -113,9 +121,9 @@ impl ClosureWrites {
             }
             match instructions
                 .get(pc)
-                .map(|i| (i.mnemonic.as_str(), i.operands.first()))
+                .map(|i| (is_close(i), i.operands.first()))
             {
-                Some(("CLOSE", Some(TypedOperand::Register { index }))) => set.below(*index),
+                Some((true, Some(TypedOperand::Register { index }))) => set.below(*index),
                 _ => set,
             }
         };
@@ -145,7 +153,9 @@ impl ClosureWrites {
             let mut set = before[block.index];
             for &pc in &block.instruction_pcs {
                 let asked = instructions.get(pc).is_some_and(|instruction| {
-                    instruction.mnemonic == "CLOSE" || invalidation_start(instruction).is_some()
+                    is_close(instruction)
+                        || instruction.mnemonic == "CLOSURE"
+                        || invalidation_start(instruction).is_some()
                 });
                 if asked && set != CapturedRegisters::default() {
                     before_instruction.insert(pc, set);
@@ -155,6 +165,7 @@ impl ClosureWrites {
         }
         Self {
             before: before_instruction,
+            captured,
         }
     }
 
@@ -167,6 +178,20 @@ impl ClosureWrites {
     /// call can reach a table in one of them. After the `CLOSE`, the closure keeps the table.
     pub(crate) fn registers_captured_at(&self, pc: usize) -> IndexSet {
         self.captured_at(pc).all
+    }
+
+    /// The registers that running the closure made at `pc` may assign to.
+    pub(crate) fn registers_written_by(&self, pc: usize) -> IndexSet {
+        self.captured
+            .get(&pc)
+            .map_or_else(IndexSet::default, |set| set.written)
+    }
+
+    /// Whether a closure that exists where the closure at `pc` is made, or that closure itself,
+    /// may assign to the variable in `register`.
+    pub(crate) fn may_write_captured(&self, pc: usize, register: u8) -> bool {
+        self.captured_at(pc).written.contains(register)
+            || self.registers_written_by(pc).contains(register)
     }
 
     fn captured_at(&self, pc: usize) -> CapturedRegisters {

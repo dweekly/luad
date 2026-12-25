@@ -165,23 +165,22 @@ $ luad calls rootfs/ --to os.execute --to io.popen --to exec
 ```
 
 `param[1]` is the second parameter of the function making the call. The text is a
-description of the bytecode, not recovered source. `calls` only works on Lua 5.1 for now.
+description of the bytecode, not recovered source. `calls` works on Lua 5.1 and 5.4.
 
 ### Check what a decompiler left out
 
-Decompilers can drop code without saying so. To check one, compile its source and list the
-calls of the original that `luad` can't match in it:
+Decompilers can drop code without saying so. To check one, compile its source and compare the
+calls and arguments in both files:
 
 ```bash
-calls() { luad callees "$1" | sed -E 's/^[^)]* R\([0-9]+\) //; s/ \[[^[]*$//' | sort; }
+calls() { luad calls "$1" | sed -nE 's/function 0[/0-9]*/function/g; s/^[^ ]+ proto:[^ ]+ //p' | sort; }
 luac5.1 -s -o rebuilt.luac decompiled.lua &&
-  diff <(calls original.luac) <(calls rebuilt.luac) | grep '^<'
+  diff <(calls original.luac) <(calls rebuilt.luac)
 ```
 
 [This recipe](docs/examples/RECIPES.md#14-check-a-decompilers-source-against-the-original) has
-an example and says what the check misses, so no output isn't proof. If `luad` reports an error,
-ignore the result. A script over `luac -l` can do the same for files
-that ordinary `luac` reads.
+an example, says what the check misses, and has a version for 0.6.0, which doesn't have `calls`.
+No output isn't proof. If `luad` reports an error, ignore the result.
 
 ### Decompile a router's Lua
 
@@ -204,8 +203,8 @@ has the details.
 
 Also available, and more experimental still: `cfg`, `callees`, `callgraph`, `callers`,
 `origins`, `xrefs`, `query` and `diff`. Their output is useful, but its format and
-meaning may change without notice. `callees`, `callgraph`, `callers` and `origins` only
-work on Lua 5.1 for now, and say so if you give them anything else. `callers` lists the
+meaning may change without notice. `callees`, `callgraph` and `origins` work on Lua 5.1 and
+5.4, and `callers` only on 5.1. They say so if you give them anything else. `callers` lists the
 direct callers it finds for one function across a set of files, with where each
 argument came from and how much of each file it covered. An empty list doesn't prove
 nothing calls the function.
@@ -320,7 +319,8 @@ facts, except that a call discards the value of a local that an inner function m
 changed. The [call-frame tests](crates/luad-oracle/tests/test_symbolic_callees_lua51.rs)
 show the cases. All of these are static facts that hold only under the normal Lua VM
 calling rules and luad's assumptions about name lookup. Changes made from C, through
-reflection or the debug library, and anything a metamethod might do, aren't covered.
+reflection or the debug library aren't covered. For metamethods, only what they might do to
+a table that the function made is.
 Capture analysis can also get less precise after a closed-over variable's register is
 reused. None of these records promise that a call actually happens at run time.
 
