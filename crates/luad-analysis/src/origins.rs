@@ -1103,6 +1103,13 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
         (FlowValue::Origin(same), FlowValue::Origin(right)) if Arc::ptr_eq(same, right) => {
             left.clone()
         }
+        (FlowValue::Origin(left), FlowValue::Origin(right))
+            if left.expression == right.expression =>
+        {
+            // Not worth copying: most registers hold the same on every way in.
+            let other_copy = left.is_only_copy && !right.is_only_copy;
+            FlowValue::Origin(Arc::clone(if other_copy { right } else { left }))
+        }
         (FlowValue::Origin(left), FlowValue::Origin(right)) => {
             if let Some(merged) = merge_equal(left, right) {
                 if merged != left.expression {
@@ -1491,7 +1498,12 @@ fn transfer_forprep(
             variable_index: 0,
             over,
         },
-        [instruction.id.clone()],
+        // `FORLOOP` counts as evidence from the start. If it only came with the second round, that
+        // round would look at every loop inside this one again, and so on for each of those.
+        std::iter::once(instruction.id.clone()).chain(
+            value_view::end_of_numeric_loop(instruction)
+                .map(|pc| StableId::instruction(proto_from_instruction(&instruction.id), pc)),
+        ),
     );
     let counter = FlowValue::origin(counter);
     set_register(state, base, counter.clone());

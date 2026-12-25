@@ -567,6 +567,7 @@ impl Describer<'_> {
                     "NOT" => "not ",
                     "UNM" => "-",
                     "LEN" => "#",
+                    "BNOT" => "~",
                     other => other,
                 });
                 self.value(operand, depth);
@@ -585,6 +586,12 @@ impl Describer<'_> {
                     "DIV" => " / ",
                     "MOD" => " % ",
                     "POW" => " ^ ",
+                    "IDIV" => " // ",
+                    "BAND" => " & ",
+                    "BOR" => " | ",
+                    "BXOR" => " ~ ",
+                    "SHL" => " << ",
+                    "SHR" => " >> ",
                     other => other,
                 });
                 self.value(right, depth);

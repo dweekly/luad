@@ -42,6 +42,29 @@ fn sinks(source: &str) -> Vec<String> {
 }
 
 #[test]
+fn operators_that_lua_54_added_are_written_as_in_lua() {
+    for (argument, expected) in [
+        ("x | y", "(x | y)"),
+        ("x & 7", "(x & 7)"),
+        ("7 & x", "(7 & x)"),
+        ("x ~ y", "(x ~ y)"),
+        ("~x", "~x"),
+        ("x << 3", "(x << 3)"),
+        ("3 << x", "(3 << x)"),
+        ("x >> 3", "(x >> 3)"),
+        ("3 >> x", "(3 >> x)"),
+        ("x // 2", "(x // 2)"),
+        ("2 // x", "(2 // x)"),
+        ("x | 1 << 12", "(x | 4096)"),
+    ] {
+        let source = format!("sink({argument})");
+        let chunk = compile_and_parse_lua54(&source, true).expect("required official Lua 5.4");
+        let found = descriptions(list_calls(&chunk, &["sink".to_string()], false));
+        assert_eq!(found, [format!("sink({expected})")], "{source}");
+    }
+}
+
+#[test]
 fn arguments_are_described_in_lua_terms() {
     for (source, expected) in [
         ("sink()", "sink()"),

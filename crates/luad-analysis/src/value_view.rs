@@ -68,6 +68,13 @@ pub(crate) fn is_lua54_numeric_loop(instruction: &SemanticInstruction) -> bool {
     )
 }
 
+/// The position of the `FORLOOP` that belongs to a `FORPREP`.
+pub(crate) fn end_of_numeric_loop(forprep: &SemanticInstruction) -> Option<usize> {
+    // Lua 5.4 jumps past it, when the loop has no rounds.
+    let past = usize::from(is_lua54_numeric_loop(forprep));
+    forprep.jump_target?.checked_sub(past)
+}
+
 /// Whether the instruction ends the captures of the variables from its register on.
 pub(crate) fn is_close(instruction: &SemanticInstruction) -> bool {
     instruction.mnemonic == "CLOSE" || runs_close_methods(instruction)
