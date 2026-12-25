@@ -1091,6 +1091,23 @@ fn a_write_through_a_register_left_behind_changes_the_table() {
             abc(Op::Return, 0, 1, 0),
         ]
     });
+    // `...` may be empty, and then leaves the copy above it.
+    let after_varargs = chunk_with(&names, |k| {
+        let key = |name| 256 + k(name) as u16;
+        vec![
+            abc(Op::NewTable, 0, 0, 1),
+            abc(Op::SetTable, 0, key("k"), key("old")),
+            abc(Op::Move, 6, 0, 0),
+            abc(Op::NewTable, 1, 0, 0),
+            abc(Op::VarArg, 2, 0, 0),
+            abc(Op::SetList, 1, 0, 1),
+            abc(Op::SetTable, 6, key("k"), key("new")),
+            abx(Op::GetGlobal, 1, k("sink")),
+            abc(Op::Move, 2, 0, 0),
+            abc(Op::Call, 1, 2, 1),
+            abc(Op::Return, 0, 1, 0),
+        ]
+    });
     // The loop does not run again, so its variable keeps the copy.
     let after_loop = |field: bool| {
         chunk_with(&names, |k| {
@@ -1117,7 +1134,12 @@ fn a_write_through_a_register_left_behind_changes_the_table() {
             ]
         })
     };
-    for chunk in [after_call, after_loop(true), after_loop(false)] {
+    for chunk in [
+        after_call,
+        after_varargs,
+        after_loop(true),
+        after_loop(false),
+    ] {
         let found = expressions(&chunk).pop().unwrap();
         assert!(!found.contains("old"), "{found}");
         assert_ne!(found, "sink({})");

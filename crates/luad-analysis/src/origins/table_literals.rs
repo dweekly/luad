@@ -475,8 +475,16 @@ impl TableScan {
                         }
                     }
                     EffectTarget::RegisterRangeToTop { start } => {
+                        // Fewer values may come than would replace every copy up there.
+                        if self.aliases.iter().any(|register| register >= *start) {
+                            self.reachable_elsewhere = true;
+                            self.incomplete = true;
+                        }
                         self.aliases = self.aliases.below(*start);
-                        self.possible_aliases = self.possible_aliases.below(*start);
+                        if self.reachable_elsewhere {
+                            let above = IndexSet::range(*start, u8::MAX);
+                            self.possible_aliases = self.possible_aliases.union(above);
+                        }
                         self.newer_tables.retain(|r, _| *r < *start);
                     }
                     _ => {}
