@@ -8,7 +8,7 @@
 #![cfg(target_os = "linux")]
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 const SMALL_KIB: u32 = 96 * 1024;
 /// For the shapes whose analysis stops at a fixed budget instead of following the input.
@@ -202,21 +202,25 @@ fn one_open_list_written_many_times() -> Vec<u8> {
 }
 
 fn run_limited(file: &Path, args: &[&str], limit_kib: u32) -> (Option<i32>, String) {
-    let output = Command::new("sh")
+    let output = run_limited_to(Stdio::null(), file, args, limit_kib);
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn run_limited_to(stdout: Stdio, file: &Path, args: &[&str], limit_kib: u32) -> Output {
+    Command::new("sh")
         .arg("-c")
         .arg(format!("ulimit -v {limit_kib} && exec \"$@\""))
         .arg("sh")
         .arg(luad_oracle::luad_binary_path())
         .args(args)
         .arg(file)
-        .stdout(Stdio::null())
+        .stdout(stdout)
         .stderr(Stdio::piped())
         .output()
-        .expect("run luad under an address-space limit");
-    (
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+        .expect("run luad under an address-space limit")
 }
 
 fn assert_commands(
@@ -516,4 +520,41 @@ fn test_one_loop_does_not_copy_a_long_history_into_every_variable() {
     let bytes = luad_oracle::compile_source_lua51(&source, true).expect("compile");
     let commands: [&[&str]; 2] = [&["origins", "-f", "json"], &["calls"]];
     assert_commands("one-loop.luac", &bytes, SMALL_KIB, 0, &commands);
+}
+
+/// Search `files`, the first of which is the target. The summary must count `expected` files
+/// as `status`, such as `files_analyzed`.
+fn assert_callers(files: impl Iterator<Item = Vec<u8>>, status: &str, expected: usize) {
+    let folder = tempfile::tempdir().expect("folder");
+    let mut paths = Vec::new();
+    for (n, bytes) in files.enumerate() {
+        let path = folder.path().join(format!("{n}.luac"));
+        std::fs::write(&path, bytes).expect("write file");
+        paths.push(path);
+    }
+    let mut args = vec!["callers", "--proto", "0", "-f", "json"];
+    args.extend(["--link-convention", "luci-module-trusted-init"]);
+    let last = paths.pop().expect("a file");
+    args.extend(paths.iter().map(|path| path.to_str().expect("UTF-8")));
+    let output = run_limited_to(Stdio::piped(), &last, &args, SMALL_KIB);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect(&stderr);
+    assert_eq!(answer["data"]["summary"][status], expected, "{stderr}");
+}
+
+#[test]
+fn test_callers_holds_one_parsed_file_at_a_time() {
+    // Each file takes about 13 MB once parsed.
+    let file = |n: usize| {
+        let nils = vec![vec![0]; 100_000 + n];
+        chunk(function(true, &with_return(vec![]), &nils, &[]))
+    };
+    assert_callers((0..16).map(file), "files_analyzed", 16);
+}
+
+#[test]
+fn test_callers_does_not_keep_files_it_cannot_search() {
+    let target = chunk(function(true, &with_return(vec![]), &[], &[]));
+    let text = std::iter::repeat_n(vec![b'-'; 1_000_000], 120);
+    assert_callers(std::iter::once(target).chain(text), "files_failed", 120);
 }

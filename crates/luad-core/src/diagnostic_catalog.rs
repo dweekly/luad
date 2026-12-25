@@ -1020,7 +1020,7 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L54-VAL-COMPANION-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "Lua 5.4 instruction pairing failed: arithmetic without its MMBIN form or with other operands in it, an extended operand without EXTRAARG, either companion on its own, a test without its JMP, or TFORCALL without its TFORLOOP.",
+        semantics: "Lua 5.4 instruction pairing failed: arithmetic without its MMBIN form or with other operands in it, an extended operand without EXTRAARG, either companion on its own, a jump to an MMBIN form, a test without its JMP, or TFORCALL without its TFORLOOP.",
         suggested_action: "Check for damaged code or a vendor opcode order that differs from stock Lua 5.4.",
     },
     StaticDiagnosticDescriptor {
@@ -1139,7 +1139,7 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         code: "L55-COMPANION-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Instruction,
-        semantics: "Lua 5.5 instruction pairing failed: arithmetic without its MMBIN form or with other operands in it, an extended operand without EXTRAARG, either companion on its own, a test without its JMP, or TFORCALL without its TFORLOOP.",
+        semantics: "Lua 5.5 instruction pairing failed: arithmetic without its MMBIN form or with other operands in it, an extended operand without EXTRAARG, either companion on its own, a jump to an MMBIN form, a test without its JMP, or TFORCALL without its TFORLOOP.",
         suggested_action: "Check for damaged code or a vendor opcode order that differs from stock Lua 5.5.",
     },
     StaticDiagnosticDescriptor {
