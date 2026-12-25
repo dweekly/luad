@@ -160,10 +160,10 @@ fn test_origin_matrix_histogram_and_cardinality_are_pinned() {
             ("literal", 13),
             ("parameter", 6),
             ("prototype", 1),
-            ("table-literal", 5),
+            ("table-literal", 6),
             ("unary", 3),
             // One is `dynamic_table`: `[parameter]` may have replaced its only known field.
-            ("unknown", 8),
+            ("unknown", 7),
         ])
     );
 }

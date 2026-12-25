@@ -129,11 +129,13 @@ fn tables_that_a_call_could_change_are_not_described() {
     assert_eq!(sinks("local t = {'a', (f())} sink(t)"), [kept]);
     let kept = r#"sink({"a"})"#;
     assert_eq!(sinks("local t = {'a'} G.x = 1 sink(t)"), [kept]);
+    // Nothing but this function's own registers holds the table.
+    assert_eq!(sinks("local t = {'a'} local u = t f() sink(t)"), [kept]);
+    assert_eq!(sinks("local t = {'a'} local n = t.x f() sink(t)"), [kept]);
     for source in [
         "local t = {'a'} g(t) sink(t)",
         "local t = {'a'} G = t f() sink(t)",
         "local t = {'a'} G.t = t f() sink(t)",
-        "local t = {'a'} local u = t f() sink(t)",
         "local t = {'a'} local u = {t} f() sink(t)",
         "local t = {'a'} local function g() t[1] = 'b' end g() sink(t)",
         "local t = {'a'} up = function() return t end f() sink(t)",
@@ -144,7 +146,6 @@ fn tables_that_a_call_could_change_are_not_described() {
         "local t = {'a'} for _, v in pairs(t) do end f() sink(t)",
         "local t = {'a'} t[1] = 'b' f() sink(t)",
         "local t = {'a'} t[x] = t f() sink(t)",
-        "local t = {'a'} local n = t.x f() sink(t)",
         "local t = {'a'} local o = {t} o[1][1] = 'b' sink(t)",
         "local t = {'a'} local o = {k = t} o.k[1] = 'b' sink(t)",
         "local t = {'a'} G = t G[1] = 'b' sink(t)",
@@ -745,7 +746,7 @@ fn a_table_stored_by_unusual_code_is_not_private() {
             abc(Op::Return, 0, 1, 0),
         ]
     });
-    // A second register holds the list while it is written, and then changes it.
+    // A second register holds the list while it is written, and then adds to it.
     let held = chunk_with(&["a", "b", "sink"], |k| {
         vec![
             abc(Op::NewTable, 0, 1, 0),
@@ -776,7 +777,8 @@ fn a_table_stored_by_unusual_code_is_not_private() {
             abc(Op::Return, 0, 1, 0),
         ]
     });
-    for chunk in [stored, captured, copied, rewritten, late, held, tail] {
+    assert_eq!(expressions(&held).pop().unwrap(), r#"sink({"a", a = "b"})"#);
+    for chunk in [stored, captured, copied, rewritten, late, tail] {
         let last = expressions(&chunk).pop().unwrap();
         assert!(
             last.starts_with("sink(") && !last.contains("\"a\""),
@@ -807,6 +809,56 @@ fn a_table_that_holds_itself_is_not_described_inside() {
     );
 }
 
+/// A list with named fields, and tables inside tables, on both versions.
+#[test]
+fn a_table_with_every_kind_of_field_is_described() {
+    for (source, expected) in [
+        ("sink({'a', nil, k = x})", r#"sink({"a", nil, k = x})"#),
+        ("sink({k = 1, 'a', f()})", r#"sink({"a", k = 1, <more>})"#),
+        // What the call returns may replace the third entry.
+        ("sink({[3] = 1, 'a', f()})", r#"sink({"a", <more>})"#),
+        ("local t = {'a'} t.k = 1 sink(t)", r#"sink({"a", k = 1})"#),
+        (
+            "sink({opts = {{'x', v = 1}, {}}, {n = {}}})",
+            r#"sink({{n = {}}, opts = {{"x", v = 1}, {}}})"#,
+        ),
+        // The table inside changes after it was stored.
+        (
+            "local u = {a = 1} local t = {k = u} u.a = 2 sink(t)",
+            "sink({k = <unsupported-value>})",
+        ),
+        (
+            "local t = {k = {a = 1}} t.k.a = 2 sink(t)",
+            "sink({k = <unsupported-value>})",
+        ),
+        (
+            "local t = {k = {a = 1}, 'a'} f() sink(t)",
+            r#"sink({"a", k = <unsupported-value>})"#,
+        ),
+        (
+            "local t = {'a', k = 1} f(t) sink(t)",
+            "sink(<unsupported-value>)",
+        ),
+    ] {
+        let older = compile_and_parse_lua51(source, true).expect("required official Lua 5.1");
+        let newer = compile_and_parse_lua54(source, true).expect("required official Lua 5.4");
+        for chunk in [older, newer] {
+            let found = expressions(&chunk);
+            assert!(
+                found.iter().any(|call| call == expected),
+                "{source}: {found:?}"
+            );
+        }
+    }
+    // The fifty entries of a batch come after the fields written before it.
+    let entries = vec!["'a'"; 52].join(", ");
+    let shown = vec![r#""a""#; 52].join(", ");
+    assert_eq!(
+        sinks(&format!("sink({{{entries}, k = 1}})")),
+        [format!("sink({{{shown}, k = 1}})")]
+    );
+}
+
 /// The same code has to look the same wherever it is and however its branches are laid out, so
 /// that the calls of a decompiled file can be compared with those of the original.
 #[test]
@@ -827,6 +879,26 @@ fn a_call_is_described_the_same_way_in_equivalent_code() {
             "local n = 'a' while x do n = f(n) end sink(n)",
             "g() local n = 'a' while x do n = f(n) end sink(n)",
             r#"sink(<"a" | f(<"a" | f(…)>)>)"#,
+        ),
+        (
+            "sink({'a', 'b', k = 1})",
+            "local t = {} t[2] = 'b' t[1] = 'a' t.k = 1 sink(t)",
+            r#"sink({"a", "b", k = 1})"#,
+        ),
+        (
+            "sink({[10] = 'x', [9] = 'y', [-1] = 'z', k = 1})",
+            "local t = {k = 1} t[9] = 'y' t[-1] = 'z' t[10] = 'x' sink(t)",
+            r#"sink({[-1] = "z", [9] = "y", [10] = "x", k = 1})"#,
+        ),
+        (
+            "local s = f(...) local p = 1 while x do p = s:find('/', p) end sink(p)",
+            "local s, p = f(...), 1 while x do p = s:find('/', p) end sink(p)",
+            r#"sink(<1 | f(...):find("/", <1 | …:find(…)>)>)"#,
+        ),
+        (
+            "local p = 1 while x do p = s:find('/', p) end sink(p)",
+            "local p = 1 while x do local q = s:find('/', p) p = q end sink(p)",
+            r#"sink(<1 | s:find("/", <1 | s:find(…)>)>)"#,
         ),
     ] {
         for source in [one, other] {

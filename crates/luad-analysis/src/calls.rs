@@ -578,7 +578,19 @@ impl Describer<'_> {
             }
             Kind::TableLiteral { fields, incomplete } => {
                 self.push("{");
-                self.list(fields, ", ", |d, field| {
+                let mut fields: Vec<_> = fields.iter().map(|f| (number(&f.key), f)).collect();
+                // By number, then the other keys in their own order.
+                fields.sort_by(|(left, _), (right, _)| match (left, right) {
+                    (Some(left), Some(right)) => left.total_cmp(right),
+                    _ => right.is_some().cmp(&left.is_some()),
+                });
+                let mut next = 1.0;
+                self.list(&fields, ", ", |d, (number, field)| {
+                    // As in `{a, b}`, which can also be filled one entry at a time.
+                    if *number == Some(next) {
+                        next += 1.0;
+                        return d.value(&field.value, depth);
+                    }
                     match &field.key {
                         OriginLiteral::String { value } if is_name(&value.display) => {
                             d.push(&value.display);
@@ -660,7 +672,22 @@ impl Describer<'_> {
         // A loop can pass a result back to the call it came from.
         if depth > MAX_NESTING || self.inside.contains(call_id) {
             match call.callee {
-                CalleeResolution::ResolvedPath { segments, .. } => self.path(segments),
+                CalleeResolution::ResolvedPath { segments, .. } => match segments.as_slice() {
+                    [object @ .., method]
+                        if call.is_method && !object.is_empty() && is_name(method) =>
+                    {
+                        self.path(object);
+                        self.push(&format!(":{method}"));
+                    }
+                    segments => self.path(segments),
+                },
+                CalleeResolution::LookupLabel {
+                    key: ConstantValue::ShortString(name) | ConstantValue::LongString(name),
+                    ..
+                } if is_name(&name.display) => {
+                    self.push(if call.is_method { "…:" } else { "…." });
+                    self.push(&name.display);
+                }
                 _ => self.push("<function>"),
             }
             self.push("(…)");
@@ -750,6 +777,14 @@ impl Describer<'_> {
         }
         self.push(")");
         self.inside.pop();
+    }
+}
+
+/// The value of a key that is a number.
+fn number(key: &OriginLiteral) -> Option<f64> {
+    match key {
+        OriginLiteral::Integer { .. } | OriginLiteral::Float { .. } => key.render().parse().ok(),
+        _ => None,
     }
 }
 

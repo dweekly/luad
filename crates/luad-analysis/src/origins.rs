@@ -24,7 +24,7 @@ use crate::value_view::{
     self, captured_variables, immediate_constant, is_closure_binding, Captured,
 };
 use crate::ControlFlowGraph;
-use table_literals::{BlockTables, StoredField};
+use table_literals::{BlockTables, Stored};
 
 const MAX_EXPRESSION_DEPTH: usize = 24;
 const MAX_EXPRESSION_NODES: usize = 512;
@@ -39,6 +39,8 @@ const LIST_BATCH: usize = 50;
 const MAX_TABLE_LOOKBACK_STEPS: usize = 20_000_000;
 /// Expression nodes and evidence IDs one file may keep for the arguments of its calls.
 const MAX_ARGUMENT_NODES: usize = 2_000_000;
+/// Expression nodes and evidence IDs that one file may take to describe tables in others.
+const MAX_NESTED_TABLE_NODES: usize = 1_000_000;
 
 /// Most arguments of one chunk listed as `analysis-limit` after [`MAX_ARGUMENT_NODES`], so that
 /// a call still lists its arguments. Calls past this report only how many there are.
@@ -541,6 +543,7 @@ impl FlowValue {
 struct ArgumentBudget {
     lookback_steps: Cell<usize>,
     nodes: Cell<usize>,
+    nested_nodes: Cell<usize>,
     /// Arguments that can still be listed without their origin once `nodes` runs out.
     placeholders: Cell<usize>,
     /// Whether a limit on the work for a function or the file was reached.
@@ -552,6 +555,7 @@ impl ArgumentBudget {
         Self {
             lookback_steps: Cell::new(MAX_TABLE_LOOKBACK_STEPS),
             nodes: Cell::new(MAX_ARGUMENT_NODES),
+            nested_nodes: Cell::new(MAX_NESTED_TABLE_NODES),
             placeholders: Cell::new(MAX_ARGUMENT_PLACEHOLDERS),
             stopped: Cell::new(false),
         }
@@ -563,6 +567,17 @@ impl ArgumentBudget {
 
     fn keep(&self, expression: &OriginExpression) -> bool {
         self.charge(&self.nodes, retained_nodes(expression))
+    }
+
+    /// Whether a table may be described as part of another. Otherwise it is only an unsupported
+    /// value there, and nothing else about the file is less certain.
+    fn build_nested(&self, expression: &OriginExpression) -> bool {
+        let left = self
+            .nested_nodes
+            .get()
+            .checked_sub(retained_nodes(expression));
+        self.nested_nodes.set(left.unwrap_or(0));
+        left.is_some()
     }
 
     fn keep_placeholder(&self) -> bool {
@@ -2116,6 +2131,35 @@ fn transfer_setlist(
     cost
 }
 
+/// The entries that a `SETLIST` stores, if it says which positions it fills.
+fn list_entries(
+    instruction: &SemanticInstruction,
+    state: &RegisterState,
+    tables: &mut BlockTables,
+    budget: &ArgumentBudget,
+) -> Option<Stored> {
+    let base = register_operand(instruction, 0)?;
+    let counts = count_operands(instruction);
+    let (count, variable) = *counts.first()?;
+    let batches_before = counts.get(1)?.0.checked_sub(1)?;
+    let first = batches_before.checked_mul(LIST_BATCH)?.checked_add(1)?;
+    let count = if variable {
+        determinable_prefix_length(state, base, state.len()).len()
+    } else {
+        count
+    };
+    let kept = count.min(tables.entries_to_keep(base));
+    let values = (0..kept)
+        .map_while(|offset| u8::try_from(usize::from(base) + 1 + offset).ok())
+        .map(|register| tables.stored_value(base, register, &get_register(state, register), budget))
+        .collect::<Vec<_>>();
+    Some(Stored::Entries {
+        first: i64::try_from(first).ok()?,
+        more: variable || values.len() < count,
+        values,
+    })
+}
+
 /// Mark the registers a `SETLIST` took an open result list from.
 ///
 /// What is left there are single results, no longer the whole list. All share one value, so a
@@ -2768,19 +2812,30 @@ fn collect_calls(
                     budget,
                 ));
             }
-            let stored = (instruction.mnemonic == "SETTABLE").then(|| {
-                let held = |position| match instruction.operands.get(position) {
-                    Some(TypedOperand::Register { index }) => Some(get_register(&state, *index)),
-                    _ => None,
-                };
-                StoredField {
-                    key: held(1).and_then(|key| match origin_from_flow(key).kind {
-                        OriginExpressionKind::Literal { value, .. } => Some(value),
+            let stored = match instruction.mnemonic.as_str() {
+                "SETTABLE" => {
+                    let table = register_operand(instruction, 0);
+                    let value = match (table, instruction.operands.get(2)) {
+                        (Some(table), Some(TypedOperand::Register { index })) => {
+                            let held = get_register(&state, *index);
+                            Some(tables.stored_value(table, *index, &held, budget))
+                        }
                         _ => None,
-                    }),
-                    value: held(2),
+                    };
+                    let key = match instruction.operands.get(1) {
+                        Some(TypedOperand::Register { index }) => {
+                            match origin_from_flow(get_register(&state, *index)).kind {
+                                OriginExpressionKind::Literal { value, .. } => Some(value),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    Some(Stored::Field { key, value })
                 }
-            });
+                "SETLIST" => list_entries(instruction, &state, &mut tables, budget),
+                _ => None,
+            };
             tables.pass(instruction, stored);
             transfer(
                 instruction,

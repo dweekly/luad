@@ -313,7 +313,8 @@ pub(crate) fn immediate_constant(operand: &TypedOperand) -> Option<ConstantValue
     }
 }
 
-fn hex(bytes: [u8; 8]) -> String {
+/// The bytes of a number as constants keep them.
+pub(crate) fn hex(bytes: [u8; 8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 

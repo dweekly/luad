@@ -779,7 +779,10 @@ field left to report carries no contents at all, and a field that holds a table 
 changed since is `unknown`. A call that cannot reach the table leaves its other fields as they
 were, but luad does not check whether it could reach a table inside one, so it forgets what those
 hold. A list that no other register, table, closure or variable refers to keeps its entries
-across a call, except entries that are tables. A list such as `{a, f()}` ends in an
+across a call, except entries that are tables. A table that has both a list and other
+fields is a `table-literal`, whose list entries have integer keys from 1 in every Lua version,
+and is `incomplete` when the list ends in a call or `...`. A table built in the same block is
+described inside another one unless that would make the outer table too large to describe. A list such as `{a, f()}` ends in an
 `open-result-window` entry, which stands for every value of the call or `...` named in its
 evidence.
 

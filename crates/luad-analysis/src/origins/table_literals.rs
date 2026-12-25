@@ -15,19 +15,42 @@ use super::{
 use crate::call_frame::runs_functions_from;
 use crate::closure_writes::ClosureWrites;
 use crate::later_writes::IndexSet;
-use crate::value_view::{captured_variables, immediate_constant, is_close};
+use crate::value_view::{captured_variables, hex, immediate_constant, is_close};
 
 /// Instructions after which a table may have more fields than were followed.
 const MAX_TABLE_SCAN_STEPS: usize = 64;
 const MAX_TABLE_FIELDS: usize = 64;
 
-/// What a `SETTABLE` takes from registers. Constants are in the instruction itself.
-#[derive(Default)]
-pub(super) struct StoredField {
-    /// The key, if it is known to be one literal.
-    pub(super) key: Option<OriginLiteral>,
-    pub(super) value: Option<FlowValue>,
+/// What an instruction puts in a table from registers. Constants are in the instruction itself.
+pub(super) enum Stored {
+    /// By a `SETTABLE`.
+    Field {
+        /// The key, if it is known to be one literal.
+        key: Option<OriginLiteral>,
+        value: Option<StoredValue>,
+    },
+    /// By a `SETLIST`.
+    Entries {
+        /// The key of the first one.
+        first: i64,
+        values: Vec<StoredValue>,
+        /// Whether others follow that are not in `values`.
+        more: bool,
+    },
 }
+
+/// The value of a register that goes into a table. It is shared with the register.
+#[derive(Clone)]
+pub(super) struct StoredValue {
+    expression: Arc<OriginExpression>,
+    /// Whether this is what is known of another table that the block built. Such a value gives
+    /// way when the table it is in would get too large to describe.
+    is_built: bool,
+}
+
+/// Most nodes and nesting in the description of a table that goes into another one.
+const MAX_BUILT_NODES: usize = 256;
+const MAX_BUILT_DEPTH: usize = 8;
 
 /// The tables that one block created, followed from instruction to instruction.
 pub(super) struct BlockTables<'a> {
@@ -38,8 +61,10 @@ pub(super) struct BlockTables<'a> {
     position: usize,
     /// For each register that holds a table of this block, the position of its `NEWTABLE`.
     created_at: BTreeMap<u8, usize>,
-    /// What each `SETTABLE` so far took from registers.
-    stored: BTreeMap<usize, StoredField>,
+    /// What each `SETTABLE` and `SETLIST` so far took from registers.
+    stored: BTreeMap<usize, Stored>,
+    /// How many list entries `stored` has for each table, by the position of its `NEWTABLE`.
+    listed: BTreeMap<usize, usize>,
     /// The tables asked for so far, by the position of their `NEWTABLE`. Each goes on from
     /// where the last question about it stopped.
     scans: BTreeMap<usize, TableScan>,
@@ -58,12 +83,59 @@ impl<'a> BlockTables<'a> {
             position: 0,
             created_at: BTreeMap::new(),
             stored: BTreeMap::new(),
+            listed: BTreeMap::new(),
             scans: BTreeMap::new(),
         }
     }
 
-    /// Go past the current instruction, which stores `stored` if it is a `SETTABLE`.
-    pub(super) fn pass(&mut self, inst: &SemanticInstruction, stored: Option<StoredField>) {
+    /// How many more entries of the list in `register` are worth keeping.
+    pub(super) fn entries_to_keep(&self, register: u8) -> usize {
+        self.created_at.get(&register).map_or(0, |table| {
+            MAX_TABLE_FIELDS - self.listed.get(table).copied().unwrap_or(0)
+        })
+    }
+
+    /// What an instruction that stores `register` in the table in `target` puts there.
+    pub(super) fn stored_value(
+        &mut self,
+        target: u8,
+        register: u8,
+        held: &FlowValue,
+        budget: &ArgumentBudget,
+    ) -> StoredValue {
+        let built = if self.created_at.contains_key(&target) {
+            self.describe(register, budget)
+        } else {
+            None
+        };
+        // A larger or partly unknown description could make the outer table unknown.
+        let built = built.filter(|built| {
+            let (depth, nodes) = expression_size(built);
+            depth <= MAX_BUILT_DEPTH
+                && nodes <= MAX_BUILT_NODES
+                && first_cutoff(built).is_none()
+                && budget.build_nested(built)
+        });
+        match built {
+            Some(built) => StoredValue {
+                expression: Arc::new(built),
+                is_built: true,
+            },
+            None => StoredValue {
+                expression: shared_origin(held),
+                is_built: false,
+            },
+        }
+    }
+
+    /// Go past the current instruction, which puts `stored` in a table.
+    pub(super) fn pass(&mut self, inst: &SemanticInstruction, stored: Option<Stored>) {
+        if let Some(Stored::Entries { values, .. }) = &stored {
+            let table = register_operand(inst, 0).and_then(|table| self.created_at.get(&table));
+            if let Some(&table) = table {
+                *self.listed.entry(table).or_default() += values.len();
+            }
+        }
         if let Some(stored) = stored {
             self.stored.insert(inst.pc, stored);
         }
@@ -179,6 +251,7 @@ struct TableScan {
     nested: Vec<(OriginLiteral, usize)>,
     /// By value, the number that each numeric key was last written as.
     number_keys: BTreeMap<u64, OriginLiteral>,
+    /// Whether an instruction other than a `SETLIST` wrote a field.
     seen_settable: bool,
 }
 
@@ -186,6 +259,7 @@ struct TableScan {
 struct FollowedField {
     key_id: Option<StableId>,
     value: Arc<OriginExpression>,
+    is_built: bool,
     /// The instruction that wrote it.
     pc: usize,
     written_by: StableId,
@@ -213,7 +287,7 @@ impl TableScan {
         &mut self,
         inst: &SemanticInstruction,
         instructions: &[SemanticInstruction],
-        stored: &BTreeMap<usize, StoredField>,
+        stored: &BTreeMap<usize, Stored>,
         closure_writes: &ClosureWrites,
         created: &StableId,
     ) {
@@ -228,19 +302,27 @@ impl TableScan {
 
         if inst.mnemonic == "SETLIST" {
             if let Some(dest) = register_operand(inst, 0) {
-                if self.aliases.contains(dest) {
-                    self.lost = true;
-                    return;
-                }
                 let (count, variable) = count_operands(inst).first().copied().unwrap_or((0, true));
-                let stored = usize::from(dest) + 1..usize::from(dest) + 1 + count;
+                let read = usize::from(dest) + 1..usize::from(dest) + 1 + count;
                 if self
                     .aliases
                     .iter()
-                    .any(|r| r > dest && (variable || stored.contains(&usize::from(r))))
+                    .any(|r| r > dest && (variable || read.contains(&usize::from(r))))
                 {
                     self.reachable_elsewhere = true;
                     self.incomplete = true;
+                }
+                if self.aliases.contains(dest) {
+                    let Some(Stored::Entries {
+                        first,
+                        values,
+                        more,
+                    }) = stored.get(&pc)
+                    else {
+                        self.lost = true;
+                        return;
+                    };
+                    self.store_entries(inst, *first, values, *more, created);
                 }
             }
         }
@@ -267,7 +349,10 @@ impl TableScan {
             if let Some(dest) = register_operand(inst, 0) {
                 if self.aliases.contains(dest) {
                     self.seen_settable = true;
-                    let from_registers = stored.get(&pc);
+                    let (known_key, value) = match stored.get(&pc) {
+                        Some(Stored::Field { key, value }) => (key.clone(), value.as_ref()),
+                        _ => (None, None),
+                    };
                     let key = match inst.operands.get(1) {
                         Some(TypedOperand::Constant { index, value }) => {
                             let proto = proto_from_instruction(&inst.id);
@@ -281,23 +366,14 @@ impl TableScan {
                         }
                         // The compiler loads a key into a register when the function has more
                         // constants than an instruction can name.
-                        _ => from_registers
-                            .and_then(|field| field.key.clone())
-                            .map(|key| (Some(key), None)),
+                        _ => known_key.map(|key| (Some(key), None)),
                     };
                     match key {
                         Some((key, key_id)) => {
                             if let Some(key) = key {
-                                if let Some(number) = number_key(&key) {
-                                    let held = self.number_keys.insert(number, key.clone());
-                                    if let Some(held) = held.filter(|held| *held != key) {
-                                        self.fields.remove(&held);
-                                        self.nested.retain(|(key, _)| *key != held);
-                                        self.incomplete = true;
-                                    }
-                                }
-                                let stored = match from_registers.and_then(|f| f.value.as_ref()) {
-                                    Some(value) => Some(shared_origin(value)),
+                                let is_built = value.is_some_and(|value| value.is_built);
+                                let stored = match value {
+                                    Some(value) => Some(Arc::clone(&value.expression)),
                                     None => expression_operand(inst, 2, &[]).map(Arc::new),
                                 };
                                 let stored = stored.map(|value| match inst.operands.get(2) {
@@ -312,37 +388,7 @@ impl TableScan {
                                     }
                                     _ => value,
                                 });
-                                if let Some(mut val_expr) = stored {
-                                    // The value may hold this table, which this write changes.
-                                    let is_this = |value: &OriginExpression| {
-                                        is_table(value) && value.evidence.contains(created)
-                                    };
-                                    if any_part(&val_expr, &is_this) {
-                                        forget_tables(Arc::make_mut(&mut val_expr), &is_this, inst);
-                                    }
-                                    let replaces = self.fields.contains_key(&key);
-                                    self.incomplete |= replaces;
-                                    if self.fields.len() >= MAX_TABLE_FIELDS && !replaces {
-                                        self.incomplete = true;
-                                    } else {
-                                        self.nested.retain(|(held, _)| *held != key);
-                                        if contains_table(&val_expr) {
-                                            self.nested.push((key.clone(), pc));
-                                        }
-                                        self.fields.insert(
-                                            key,
-                                            FollowedField {
-                                                key_id,
-                                                value: val_expr,
-                                                pc,
-                                                written_by: inst.id.clone(),
-                                            },
-                                        );
-                                    }
-                                } else {
-                                    self.fields.remove(&key);
-                                    self.incomplete = true;
-                                }
+                                self.store(inst, (key, key_id), stored, is_built, created);
                             } else {
                                 self.incomplete = true;
                             }
@@ -552,6 +598,97 @@ impl TableScan {
         }
     }
 
+    /// Put `value` under `key`, or an unknown value if there is none.
+    fn store(
+        &mut self,
+        inst: &SemanticInstruction,
+        (key, key_id): (OriginLiteral, Option<StableId>),
+        value: Option<Arc<OriginExpression>>,
+        is_built: bool,
+        created: &StableId,
+    ) {
+        if let Some(number) = number_key(&key) {
+            let held = self.number_keys.insert(number, key.clone());
+            if let Some(held) = held.filter(|held| *held != key) {
+                self.fields.remove(&held);
+                self.nested.retain(|(key, _)| *key != held);
+                self.incomplete = true;
+            }
+        }
+        let Some(mut value) = value else {
+            self.fields.remove(&key);
+            self.incomplete = true;
+            return;
+        };
+        // The value may hold this table, which this write changes.
+        let is_this =
+            |value: &OriginExpression| is_table(value) && value.evidence.contains(created);
+        if any_part(&value, &is_this) {
+            forget_tables(Arc::make_mut(&mut value), &is_this, inst);
+        }
+        let replaces = self.fields.contains_key(&key);
+        self.incomplete |= replaces;
+        if self.fields.len() >= MAX_TABLE_FIELDS && !replaces {
+            self.incomplete = true;
+            return;
+        }
+        self.nested.retain(|(held, _)| *held != key);
+        if contains_table(&value) {
+            self.nested.push((key.clone(), inst.pc));
+        }
+        self.fields.insert(
+            key,
+            FollowedField {
+                key_id,
+                value,
+                is_built,
+                pc: inst.pc,
+                written_by: inst.id.clone(),
+            },
+        );
+    }
+
+    /// Put `values` in the list part from the key `first` on.
+    fn store_entries(
+        &mut self,
+        inst: &SemanticInstruction,
+        first: i64,
+        values: &[StoredValue],
+        more: bool,
+        created: &StableId,
+    ) {
+        let base = register_operand(inst, 0).unwrap_or(0);
+        let mut position = first;
+        for (register, value) in (usize::from(base) + 1..).zip(values) {
+            let key = OriginLiteral::Integer {
+                value: position,
+                raw_hex: hex(position.to_le_bytes()),
+            };
+            let is_this = u8::try_from(register).is_ok_and(|r| self.aliases.contains(r));
+            let expression = if is_this {
+                Arc::new(unknown(
+                    OriginUnknownReason::UnsupportedValue,
+                    [inst.id.clone()],
+                ))
+            } else {
+                Arc::clone(&value.expression)
+            };
+            self.store(inst, (key, None), Some(expression), value.is_built, created);
+            position += 1;
+        }
+        if more {
+            // The others may replace any entry from here on.
+            #[allow(clippy::cast_precision_loss)]
+            let next = position as f64;
+            let replaced = |key: &OriginLiteral| {
+                number_key(key).is_some_and(|number| f64::from_bits(number) >= next)
+            };
+            self.fields.retain(|key, _| !replaced(key));
+            self.nested.retain(|(key, _)| !replaced(key));
+            self.incomplete = true;
+        }
+    }
+
     /// The table as an argument in `register`, `steps` instructions after it was created.
     fn describe(
         &self,
@@ -577,17 +714,24 @@ impl TableScan {
         // that do survive are a subset of the table and not a description of it.
         let incomplete =
             self.incomplete || self.last_escape_pc.is_some() || steps > MAX_TABLE_SCAN_STEPS;
-        if !self.seen_settable && !incomplete {
+        let is_list = !self.seen_settable && !self.fields.is_empty();
+        // The dataflow says what remains of a list, or that the table is empty.
+        if (is_list && incomplete) || (!self.seen_settable && !is_list && !incomplete) {
             return None;
         }
         // Fields that make the table too large to describe are not worth copying.
         let (mut depth, mut nodes) = (0, 1usize);
-        for (_, field) in &kept {
+        for (_, field) in kept.iter().filter(|(_, field)| !field.is_built) {
             let (field_depth, field_nodes) = expression_size(&field.value);
             depth = depth.max(field_depth);
             nodes = nodes.saturating_add(field_nodes).saturating_add(1);
         }
+        // A table inside that does not fit as well counts as one unknown value.
+        nodes += 2 * kept.iter().filter(|(_, field)| field.is_built).count();
         if nodes > MAX_EXPRESSION_NODES {
+            if is_list {
+                return None;
+            }
             let hidden = kept
                 .iter()
                 .find_map(|(_, field)| first_cutoff(&field.value));
@@ -598,12 +742,38 @@ impl TableScan {
             };
             return Some(unknown(hidden.unwrap_or(limit), [created.id.clone()]));
         }
+        let mut value_of = |field: &FollowedField| {
+            if field.is_built {
+                let more = expression_size(&field.value).1.saturating_sub(1);
+                if nodes + more > MAX_EXPRESSION_NODES {
+                    return unknown(
+                        OriginUnknownReason::UnsupportedValue,
+                        [field.written_by.clone()],
+                    );
+                }
+                nodes += more;
+            }
+            OriginExpression::clone(&field.value)
+        };
+        if is_list {
+            let in_order = (1..).zip(&kept).all(|(position, (key, _))| {
+                matches!(key, OriginLiteral::Integer { value, .. } if *value == position)
+            });
+            let evidence: BTreeSet<StableId> = kept
+                .iter()
+                .map(|(_, field)| field.written_by.clone())
+                .chain([created.id.clone()])
+                .collect();
+            let entries = kept.iter().map(|(_, field)| value_of(field)).collect();
+            return in_order
+                .then(|| bounded_expression(OriginExpressionKind::Table { entries }, evidence));
+        }
         let fields = kept
             .into_iter()
             .map(|(key, field)| TableLiteralField {
                 key: key.clone(),
                 key_id: field.key_id.clone(),
-                value: OriginExpression::clone(&field.value),
+                value: value_of(field),
                 evidence: vec![field.written_by.clone()],
             })
             .collect();
