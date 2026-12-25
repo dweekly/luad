@@ -37,7 +37,7 @@ fn function(
     upvalue_names: &[Vec<u8>],
 ) -> Vec<u8> {
     // Source, first and last line, parameters, vararg flag, registers.
-    let mut out = vec![0x80, 0x80, 0x80, 0, 1, 2];
+    let mut out = vec![0x80, 0x80, 0x80, 0, 0, 2];
     out.extend(varint(code.len()));
     out.extend(code.iter().flat_map(|word| word.to_le_bytes()));
     out.extend(varint(constants.len()));
