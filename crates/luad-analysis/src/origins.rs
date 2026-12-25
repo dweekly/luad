@@ -319,7 +319,7 @@ pub struct CallOriginFact {
     /// fact, which leaves naming the callee to `callees`.
     #[serde(skip)]
     #[schemars(skip)]
-    pub callee_origin: Option<OriginExpression>,
+    pub(crate) callee_origin: Option<OriginExpression>,
 }
 
 /// Whether a parameter-rooted table access reads the key or writes it.
@@ -410,21 +410,7 @@ impl ChunkOriginAnalysis {
             .prototypes
             .iter()
             .flat_map(|prototype| &prototype.calls)
-            .filter(|call| {
-                let unsettled =
-                    |argument: &FixedArgumentOrigin| kind_is_unsettled(&argument.origin);
-                match &call.argument_window {
-                    CallArgumentWindow::Fixed { arguments } => arguments.iter().any(unsettled),
-                    CallArgumentWindow::Open {
-                        arguments,
-                        argument_count,
-                        ..
-                    } => {
-                        argument_count.is_some_and(|count| count > 0)
-                            || arguments.iter().any(unsettled)
-                    }
-                }
-            });
+            .filter(|call| has_unsettled_argument(&call.argument_window));
         let first = limited.next()?;
         let count = 1 + limited.count();
         Some(Diagnostic::error(
@@ -433,6 +419,19 @@ impl ChunkOriginAnalysis {
             first.call_id.clone(),
             format!("Argument origins may be missing: an analysis limit may have affected {count} call(s)"),
         ))
+    }
+}
+
+/// Whether an argument is missing, or could have another kind of origin if more were known.
+pub(crate) fn has_unsettled_argument(window: &CallArgumentWindow) -> bool {
+    let unsettled = |argument: &FixedArgumentOrigin| kind_is_unsettled(&argument.origin);
+    match window {
+        CallArgumentWindow::Fixed { arguments } => arguments.iter().any(unsettled),
+        CallArgumentWindow::Open {
+            arguments,
+            argument_count,
+            ..
+        } => argument_count.is_some_and(|count| count > 0) || arguments.iter().any(unsettled),
     }
 }
 
