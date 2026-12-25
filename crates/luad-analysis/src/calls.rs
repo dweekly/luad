@@ -535,9 +535,22 @@ impl Describer<'_> {
     fn function(&mut self, label: &str, prototype: &ProtoPath) {
         match self.comparing.map(|numbers| numbers.get(prototype)) {
             Some(Some(number)) => self.push(&format!("{label}{HIDDEN}{number}{HIDDEN}")),
-            Some(None) => self.push(label),
+            // Which of the others it is.
+            Some(None) => self.push(&format!("{label}{UNKNOWN}")),
             None => self.push(&format!("{label} {prototype}")),
         }
+    }
+
+    fn called_function(&mut self, prototype: &ProtoPath) {
+        // The same as for one that a branch chooses.
+        let (start, end) = if self.is_comparing() {
+            ("(", ")")
+        } else {
+            ("<", ">")
+        };
+        self.push(start);
+        self.function("function", prototype);
+        self.push(end);
     }
 
     fn literal(&mut self, value: &OriginLiteral) {
@@ -998,9 +1011,7 @@ impl Describer<'_> {
                 _ => self.path(segments),
             },
             CalleeResolution::ResolvedPrototype { prototype, .. } => {
-                self.push("<");
-                self.function("function", prototype);
-                self.push(">");
+                self.called_function(prototype);
             }
             CalleeResolution::LookupLabel { key, .. } => {
                 let name = match key {
@@ -1039,9 +1050,7 @@ impl Describer<'_> {
             CalleeResolution::Unresolved { reason } => match call.origin {
                 Some(origin) => match &origin.kind {
                     OriginExpressionKind::Prototype { prototype } => {
-                        self.push("<");
-                        self.function("function", prototype);
-                        self.push(">");
+                        self.called_function(prototype);
                     }
                     _ => self.prefix(origin, depth),
                 },

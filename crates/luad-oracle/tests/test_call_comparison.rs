@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use luad_analysis::{compare_calls, CallComparison, UnmatchedCall};
+use luad_core::model::{ConstantValue, Prototype};
 use luad_oracle::{
     compile_and_parse_lua51, compile_and_parse_lua54, compile_source_lua51, luad_binary_path,
 };
@@ -207,6 +208,57 @@ fn another_function_of_the_file_is_another_value() {
     let found = compare("on(function() f(1) g(2) end)", "on(function() f(1) end)");
     assert_eq!(texts(&found.only_old), ["g(2)"]);
     assert!(found.unsure_old.is_empty());
+}
+
+#[test]
+fn whole_numbers_of_other_compilers_do_not_hide_a_function() {
+    // Compilers for OpenWrt store them as integers.
+    fn store_integers(function: &mut Prototype) {
+        for constant in &mut function.constants {
+            if let ConstantValue::Float { val, .. } = constant.value {
+                constant.value = ConstantValue::Integer {
+                    #[allow(clippy::cast_possible_truncation)]
+                    val: val as i64,
+                    raw_hex: String::new(),
+                };
+            }
+        }
+        function.protos.iter_mut().for_each(store_integers);
+    }
+    let two = "local function a() return 1 end local function b() return 2 end";
+    let compile = |source: String| compile_and_parse_lua51(&source, true).expect("official Lua");
+    let mut old = compile(format!("{two} on(1, a) on(2, b)"));
+    store_integers(&mut old.main_proto);
+    let same = compare_calls(&old, &compile(format!("{two} on(1, a) on(2, b)")));
+    assert!(same.only_old.is_empty() && same.partly_known.is_empty());
+    let swapped = compare_calls(&old, &compile(format!("{two} on(1, b) on(2, a)")));
+    assert_eq!((swapped.only_old.len(), swapped.only_new.len()), (2, 2));
+}
+
+#[test]
+fn a_function_that_only_one_file_has_can_be_any_other() {
+    // The new `used` has the constants of the old `unused`.
+    let old = "local function unused(x) return x + 112 end
+        local function used(x) local n = 14 return x + n * 8 end on(used)";
+    let new = "local function used(x) return x + 112 end on(used)";
+    let [certain, ..] = counts(old, new);
+    assert_eq!(certain, 0);
+}
+
+#[test]
+fn a_chosen_function_is_called_like_any_other() {
+    let two = "local function a(x) h(x) end local function b(x) k(x) end";
+    let old = format!("{two} local g = a if q then g = b end g(1)");
+    assert_eq!(
+        counts(&old, &format!("{two} if q then b(1) else a(1) end")),
+        [0, 0, 0]
+    );
+}
+
+#[test]
+fn what_a_condition_compares_is_not_known() {
+    let old = "assert(type(x) == 'string')";
+    assert_eq!(counts(old, &old.replace("string", "number")), [0, 0, 1]);
 }
 
 #[test]

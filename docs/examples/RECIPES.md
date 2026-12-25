@@ -732,9 +732,9 @@ What to know about the result:
 - The last lines say how many calls look the same but have a part that `luad` can't tell, such as
   an argument `a == b` or a table that changed after it was made. A change there goes unseen.
   `-f json` lists these calls under `partly_known`.
-- `luad` can't always tell two functions of the file apart, or two captured variables, or the
-  variables of two loops over the same values. If one was swapped for the other, that can go
-  unseen too.
+- `luad` can't tell two captured variables apart, the variables of two loops over the same values,
+  or two functions of the file with the same parameters and constants. If one was swapped for the
+  other, that goes unseen.
 - Most harmless rewriting is not listed: a call written in both branches of an `if` instead of one
   call with a chosen value, `a.f(a, x)` for `a:f(x)`, a table filled one entry at a time, or
   `14 * 8` worked out. Calls that can't run are left out.

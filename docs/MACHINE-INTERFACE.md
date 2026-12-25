@@ -35,6 +35,7 @@ luad schema capabilities
 luad schema diagnostics
 luad schema callees
 luad schema callgraph
+luad schema diff-calls
 luad schema origins
 luad schema export
 luad schema link
@@ -488,7 +489,7 @@ A branch can choose the function or an argument of a call. Such a call has one f
 value, up to 64, and matches when the other file has calls with all its forms. Calls are compared
 without their place or order, and without debug names or the numbers of functions and upvalues.
 Functions of the file are told apart by their parameters and constants, if both files have the
-same number of functions with these. Otherwise any function of the file equals any other. All
+same number of functions with these. Which one any other function is counts as unknown. All
 upvalues of one function are alike, and so are the variables of loops over the same values.
 `a:f(x)` equals `a.f(a, x)`, the result of `require("m")` equals a global `m`, and `+`,
 `-`, `*` and `/` on constants are worked out. Calls that can't run are left out.
@@ -502,12 +503,12 @@ upvalues of one function are alike, and so are the variables of loops over the s
   may never happen, because two choices can depend on one condition.
 - `fewer_places`: a form is in both files, but fewer calls of the new one have it.
 - `partly_known`: calls of the old file that read the same in the new one, unknown values included.
-  Those values can differ. The text output only says how many there are. A call described in more
+  Those values can differ. So can what a condition such as `a == b` in an argument compares. The text output only says how many there are. A call described in more
   than 8,000 bytes is unknown past that.
 
 If all lists are empty, both files make the same calls as far as `luad` describes them. That
 doesn't mean that the files do the same. With `is_limited`, the files were too large to compare,
-the lists can't be relied on, and the exit code is 5.
+the lists can't be relied on, and the exit code is 5. The text output then has only an error.
 The ordinary [library](../crates/luad-oracle/tests/test_analysis.rs) and
 [required-compiler CLI](../crates/luad-oracle/tests/test_diff_cli.rs) regressions
 exercise equal controls and isolated changes in both modes and every output format.

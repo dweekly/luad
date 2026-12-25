@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::calls::{visit_comparable_calls, ComparableCall};
 use crate::calls::{CHOICE_END, CHOICE_NEXT, CHOICE_START, HIDDEN, UNKNOWN};
+use crate::value_view::globals_are_an_upvalue;
 
 /// Most forms of one call, by the values that branches choose. Past this, a choice counts as
 /// something unknown.
@@ -212,7 +213,10 @@ fn forms(marked: &str) -> Vec<Form> {
 /// How a form is shown.
 fn shown(form: &str) -> String {
     let parts = form.split(HIDDEN).step_by(2);
-    parts.collect::<String>().replace(UNKNOWN, "<unknown>")
+    let text = parts.collect::<String>();
+    // A function that only one file has.
+    let text = text.replace(&format!("function{UNKNOWN}"), "function");
+    text.replace(UNKNOWN, "<unknown>")
 }
 
 /// What stays the same in a function when a decompiler renames and renumbers everything in it.
@@ -224,11 +228,20 @@ struct FunctionKey<'a> {
 }
 
 impl<'a> FunctionKey<'a> {
-    fn new(function: &'a Prototype) -> Self {
-        let constant = |value: &'a ConstantValue| match value.string_bytes() {
-            Some(bytes) => Cow::Borrowed(bytes),
+    fn new(function: &'a Prototype, has_integers: bool) -> Self {
+        let constant = |value: &'a ConstantValue| {
+            let text = match value {
+                ConstantValue::ShortString(text) | ConstantValue::LongString(text) => {
+                    return Cow::Borrowed(&text.raw_bytes[..]);
+                }
+                // Compilers for some devices store whole numbers of Lua 5.1 as integers.
+                #[allow(clippy::cast_precision_loss)]
+                ConstantValue::Integer { val, .. } if !has_integers => (*val as f64).to_string(),
+                ConstantValue::Float { val, .. } if !has_integers => val.to_string(),
+                other => render_constant_full(other),
+            };
             // No text of a file starts like this by accident.
-            None => Cow::Owned(format!("\0constant {}", render_constant_full(value)).into_bytes()),
+            Cow::Owned(format!("\0constant {text}").into_bytes())
         };
         Self {
             parameters: function.numparams,
@@ -247,9 +260,13 @@ impl<'a> FunctionKey<'a> {
 /// some of its code.
 fn function_numbers(old: &Chunk, new: &Chunk) -> [HashMap<ProtoPath, usize>; 2] {
     let keys = [old, new].map(|chunk| {
+        let has_integers = globals_are_an_upvalue(&chunk.dialect);
         let (mut keys, mut left) = (Vec::new(), vec![&chunk.main_proto]);
         while let Some(function) = left.pop() {
-            keys.push((function.path.clone(), FunctionKey::new(function)));
+            keys.push((
+                function.path.clone(),
+                FunctionKey::new(function, has_integers),
+            ));
             left.extend(function.protos.iter().rev());
         }
         keys
@@ -412,7 +429,8 @@ fn fits(pattern: &str, text: &str) -> bool {
 /// The forms of the calls in one file.
 #[derive(Default)]
 struct File {
-    calls: Vec<(ComparableCall, Vec<Form>)>,
+    /// The forms of each, and whether one of its values is the result of a condition.
+    calls: Vec<(ComparableCall, Vec<Form>, bool)>,
     is_limited: bool,
 }
 
@@ -430,12 +448,16 @@ impl File {
         let mut left = MAX_FORM_BYTES;
         let mut calls = Vec::new();
         let visited: Result<(), ()> = visit_comparable_calls(chunk, numbers, |mut call| {
-            let forms = forms(&std::mem::take(&mut call.marked));
+            let marked = std::mem::take(&mut call.marked);
+            // `a == b` is one of these. What it compares is not known.
+            let condition = format!("{CHOICE_START}false{CHOICE_NEXT}true{CHOICE_END}");
+            let has_condition = marked.contains(&condition);
+            let forms = forms(&marked);
             let bytes: usize = forms.iter().map(|form| form.text.len()).sum();
             left = left
                 .checked_sub(bytes + call.expression.len() + BYTES_PER_CALL)
                 .ok_or(())?;
-            calls.push((call, forms));
+            calls.push((call, forms, has_condition));
             Ok(())
         });
         Self {
@@ -446,7 +468,7 @@ impl File {
 
     fn index(&self) -> Index<'_> {
         let mut index = Index::default();
-        for form in self.calls.iter().flat_map(|(_, forms)| forms) {
+        for form in self.calls.iter().flat_map(|(_, forms, _)| forms) {
             let form = &form.text[..];
             let places = index.all.entry(form).or_default();
             *places += 1;
@@ -527,9 +549,9 @@ pub fn compare_calls(old: &Chunk, new: &Chunk) -> CallComparison {
     let (old_index, new_index) = (old.index(), new.index());
     let mut compare = |file: &File, other: &Index<'_>| {
         let (mut only, mut unsure, mut partly_known) = (Vec::new(), Vec::new(), Vec::new());
-        for (call, forms) in &file.calls {
+        for (call, forms, has_condition) in &file.calls {
             let (mut missing, mut found) = (Vec::new(), HashSet::<usize>::new());
-            let (mut is_unsure, mut is_partly_known) = (false, false);
+            let (mut is_unsure, mut is_partly_known) = (false, *has_condition);
             for form in forms {
                 if left == 0 {
                     break;
@@ -581,7 +603,7 @@ pub fn compare_calls(old: &Chunk, new: &Chunk) -> CallComparison {
     ) = compare(&old, &new_index);
     (comparison.only_new, comparison.unsure_new, _) = compare(&new, &old_index);
     let mut seen = HashSet::new();
-    for (call, forms) in &old.calls {
+    for (call, forms, _) in &old.calls {
         for form in forms {
             let old_places = old_index.all[&form.text[..]];
             let new_places = new_index.all.get(&form.text[..]).copied().unwrap_or(0);

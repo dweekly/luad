@@ -2730,7 +2730,7 @@ fn diff_calls<D: serde::Serialize>(
     };
     if args.format == OutputFormat::Json {
         render::print_json(&document(comparison), writer)?;
-    } else {
+    } else if code == ExitCode::Success {
         render::render_call_comparison(&comparison, &args.old_file, &args.new_file, writer)?;
     }
     Ok(code)
