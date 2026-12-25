@@ -700,3 +700,18 @@ fn test_looking_for_copies_of_a_table_counts_towards_the_limit() {
         assert_eq!(code, Some(5));
     }
 }
+
+#[test]
+fn test_loop_variables_can_be_found_by_kind() {
+    let query = [
+        "query",
+        "-f",
+        "jsonl",
+        "--where",
+        "origin.kind == \"loop-variable\"",
+    ];
+    let source = "for i = 1, 3 do sink(i, x) end for _, v in ipairs(t) do sink(v) end";
+    let (code, records) = json_lines(source, &query);
+    assert_eq!(code, Some(0));
+    assert_eq!(records.last().expect("summary")["total_records"], 2);
+}
