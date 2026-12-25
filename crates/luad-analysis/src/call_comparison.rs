@@ -3,25 +3,31 @@
 //! A decompiler may write one call in both branches of an `if` where the original chose a value
 //! first. So calls are compared by each value that a branch can choose, not one to one.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use luad_core::model::Chunk;
-use luad_core::StableId;
+use luad_core::model::{Chunk, ConstantValue, Prototype};
+use luad_core::scalar::render_constant_full;
+use luad_core::{ProtoPath, StableId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::calls::{comparable_calls, ComparableCall};
-use crate::calls::{CHOICE_END, CHOICE_NEXT, CHOICE_START, UNKNOWN};
+use crate::calls::{visit_comparable_calls, ComparableCall};
+use crate::calls::{CHOICE_END, CHOICE_NEXT, CHOICE_START, HIDDEN, UNKNOWN};
 
 /// Most forms of one call, by the values that branches choose. Past this, a choice counts as
 /// something unknown.
 const MAX_FORMS: usize = 64;
-/// Bytes that all forms of the calls in one file may take.
+/// Bytes that the calls in one file may take, with their forms.
 const MAX_FORM_BYTES: usize = 128_000_000;
 /// Bytes that may be looked at to match forms with unknown parts.
-const MAX_MATCHED_BYTES: usize = 4_000_000_000;
+const MAX_MATCHED_BYTES: usize = 1_000_000_000;
+/// Forms listed for one call.
+const MAX_LISTED_FORMS: usize = 8;
 /// Bytes that take about as long to compare as it takes to get to the next form.
 const BYTES_PER_FORM: usize = 64;
+/// Bytes that a call takes besides its text.
+const BYTES_PER_CALL: usize = 200;
 /// Lists inside each other that are compared item by item.
 const MAX_DEPTH: usize = 8;
 
@@ -33,8 +39,8 @@ pub struct UnmatchedCall {
     pub byte_offset: usize,
     /// A bounded description of the call. It resembles Lua but is not recovered source.
     pub expression: String,
-    /// The forms of the call that the other file lacks, when it has others. A call has several
-    /// if a branch chooses the function or an argument.
+    /// The forms of the call that the other file lacks, when it has others, up to eight. A call
+    /// has several if a branch chooses the function or an argument.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_forms: Vec<String>,
 }
@@ -63,11 +69,13 @@ pub struct CallComparison {
     /// Calls that the new file makes in fewer places than the old one. It still makes each.
     pub fewer_places: Vec<RepeatedCall>,
     /// Calls of either file whose only match has a part that luad can't tell, or that have such
-    /// a part themselves and match nothing in the same words.
+    /// a part themselves and match nothing in the same words. Also calls with several choices of
+    /// which the other file has each value, but not every combination.
     pub unsure_old: Vec<UnmatchedCall>,
     pub unsure_new: Vec<UnmatchedCall>,
-    /// Calls of the old file that read the same in the new one but have a part that luad can't tell.
-    pub partly_known: usize,
+    /// Calls of the old file that read the same in the new one but have a part that luad can't
+    /// tell. That part can differ.
+    pub partly_known: Vec<UnmatchedCall>,
     /// Whether a limit stopped the comparison before every call was looked at.
     pub is_limited: bool,
 }
@@ -75,12 +83,13 @@ pub struct CallComparison {
 enum Part<'a> {
     Text(&'a str),
     Unknown,
-    /// One of these.
-    Choice(Vec<Vec<Part<'a>>>),
+    /// One of these. Each option has a number of its own in the call.
+    Choice(Vec<(usize, Vec<Part<'a>>)>),
 }
 
-/// The parts of a marked description up to the end of the choice it is in.
-fn parts<'a>(text: &mut &'a str) -> Vec<Part<'a>> {
+/// The parts of a marked description up to the end of the choice it is in. `count` is how many
+/// options were found so far.
+fn parts<'a>(text: &mut &'a str, count: &mut usize) -> Vec<Part<'a>> {
     let mut found = Vec::new();
     loop {
         let marks = [CHOICE_START, CHOICE_NEXT, CHOICE_END, UNKNOWN];
@@ -100,7 +109,8 @@ fn parts<'a>(text: &mut &'a str) -> Vec<Part<'a>> {
                 while !text.is_empty() && !text.starts_with(CHOICE_END) {
                     // Past the mark before this option.
                     *text = &text[1..];
-                    options.push(parts(text));
+                    *count += 1;
+                    options.push((*count, parts(text, count)));
                 }
                 *text = text.get(1..).unwrap_or("");
                 found.push(Part::Choice(options));
@@ -117,38 +127,66 @@ fn parts<'a>(text: &mut &'a str) -> Vec<Part<'a>> {
     }
 }
 
+/// One way that a call can be made.
+#[derive(Debug, Clone, Default)]
+struct Form {
+    text: String,
+    /// The options chosen in it.
+    options: Vec<usize>,
+}
+
+/// Adds a form, or its options to those of a form that reads the same.
+fn add_form(forms: &mut Vec<Form>, places: &mut HashMap<String, usize>, form: Form) {
+    if let Some(&at) = places.get(&form.text) {
+        forms[at].options.extend(form.options);
+    } else {
+        places.insert(form.text.clone(), forms.len());
+        forms.push(form);
+    }
+}
+
 /// Every text that some choice gives, each once.
-fn forms_of(parts: &[Part<'_>]) -> Vec<String> {
-    let mut forms = vec![String::new()];
+fn forms_of(parts: &[Part<'_>]) -> Vec<Form> {
+    let mut forms = vec![Form::default()];
     for part in parts {
-        let unknown = [UNKNOWN.to_string()];
-        let options: Vec<String>;
-        let options: &[String] = match part {
+        let choices = match part {
             Part::Text(text) => {
-                forms.iter_mut().for_each(|form| form.push_str(text));
+                forms.iter_mut().for_each(|form| form.text.push_str(text));
                 continue;
             }
-            Part::Unknown => &unknown,
-            Part::Choice(choices) => {
-                let mut seen = HashSet::new();
-                let all = choices.iter().flat_map(|parts| forms_of(parts));
-                options = all.filter(|form| seen.insert(form.clone())).collect();
-                if options.len() * forms.len() > MAX_FORMS {
-                    &unknown
-                } else {
-                    &options
-                }
+            Part::Unknown => {
+                forms.iter_mut().for_each(|form| form.text.push(UNKNOWN));
+                continue;
             }
+            Part::Choice(choices) => choices,
         };
-        forms = forms
-            .iter()
-            .flat_map(|form| options.iter().map(move |option| format!("{form}{option}")))
-            .collect();
+        let (mut options, mut places) = (Vec::new(), HashMap::new());
+        for (number, parts) in choices {
+            for mut form in forms_of(parts) {
+                form.options.push(*number);
+                add_form(&mut options, &mut places, form);
+            }
+        }
+        if options.len() * forms.len() > MAX_FORMS {
+            forms.iter_mut().for_each(|form| form.text.push(UNKNOWN));
+            continue;
+        }
+        let (mut longer, mut places) = (Vec::new(), HashMap::new());
+        for form in &forms {
+            for option in &options {
+                let form = Form {
+                    text: format!("{}{}", form.text, option.text),
+                    options: [&form.options[..], &option.options].concat(),
+                };
+                add_form(&mut longer, &mut places, form);
+            }
+        }
+        forms = longer;
     }
     forms
 }
 
-fn forms(marked: &str) -> Vec<String> {
+fn forms(marked: &str) -> Vec<Form> {
     // A cut description can end inside a choice. What is chosen there is not known.
     let mut open = Vec::new();
     for (at, mark) in marked.char_indices() {
@@ -168,7 +206,73 @@ fn forms(marked: &str) -> Vec<String> {
         }
         None => marked,
     };
-    forms_of(&parts(&mut text))
+    forms_of(&parts(&mut text, &mut 0))
+}
+
+/// How a form is shown.
+fn shown(form: &str) -> String {
+    let parts = form.split(HIDDEN).step_by(2);
+    parts.collect::<String>().replace(UNKNOWN, "<unknown>")
+}
+
+/// What stays the same in a function when a decompiler renames and renumbers everything in it.
+#[derive(PartialEq, Eq, Hash)]
+struct FunctionKey<'a> {
+    parameters: u8,
+    is_vararg: bool,
+    constants: BTreeSet<Cow<'a, [u8]>>,
+}
+
+impl<'a> FunctionKey<'a> {
+    fn new(function: &'a Prototype) -> Self {
+        let constant = |value: &'a ConstantValue| match value.string_bytes() {
+            Some(bytes) => Cow::Borrowed(bytes),
+            // No text of a file starts like this by accident.
+            None => Cow::Owned(format!("\0constant {}", render_constant_full(value)).into_bytes()),
+        };
+        Self {
+            parameters: function.numparams,
+            is_vararg: function.is_vararg != 0,
+            constants: function
+                .constants
+                .iter()
+                .map(|c| constant(&c.value))
+                .collect(),
+        }
+    }
+}
+
+/// A number for each function that both files have. Functions with the same key share one. They
+/// have none if the files have another count of them, because one can then be a copy or have lost
+/// some of its code.
+fn function_numbers(old: &Chunk, new: &Chunk) -> [HashMap<ProtoPath, usize>; 2] {
+    let keys = [old, new].map(|chunk| {
+        let (mut keys, mut left) = (Vec::new(), vec![&chunk.main_proto]);
+        while let Some(function) = left.pop() {
+            keys.push((function.path.clone(), FunctionKey::new(function)));
+            left.extend(function.protos.iter().rev());
+        }
+        keys
+    });
+    let mut counts: HashMap<_, [usize; 2]> = HashMap::new();
+    for (file, keys) in keys.iter().enumerate() {
+        for (_, key) in keys {
+            counts.entry(key).or_default()[file] += 1;
+        }
+    }
+    let mut numbers = HashMap::new();
+    for (_, key) in keys[0]
+        .iter()
+        .filter(|(_, key)| counts[key][0] == counts[key][1])
+    {
+        let next = numbers.len();
+        numbers.entry(key).or_insert(next);
+    }
+    [&keys[0], &keys[1]].map(|keys| {
+        keys.iter()
+            .filter_map(|(path, key)| Some((path.clone(), *numbers.get(key)?)))
+            .collect()
+    })
 }
 
 /// The start of a call that is known and has to be the same for two calls to match.
@@ -179,8 +283,13 @@ fn start_of(form: &str) -> Option<&str> {
 
 /// Whether two descriptions can be of the same thing, with anything where one has an unknown part.
 ///
-/// Parts inside each other are compared up to `depth`. Below that, more can be the same.
-fn can_be_same(a: &str, b: &str, depth: usize) -> bool {
+/// Parts inside each other are compared up to `depth`. Below that, more can be the same. `left` is
+/// how many more bytes may be looked at. At 0 the answer is yes, and means nothing.
+fn can_be_same(a: &str, b: &str, depth: usize, left: &mut usize) -> bool {
+    *left = left.saturating_sub(a.len() + b.len() + BYTES_PER_FORM);
+    if *left == 0 {
+        return true;
+    }
     let is_possible = match (a.contains(UNKNOWN), b.contains(UNKNOWN)) {
         (false, false) => return a == b,
         (true, false) => fits(a, b),
@@ -203,33 +312,42 @@ fn can_be_same(a: &str, b: &str, depth: usize) -> bool {
     // The last brackets of both are then the same pair.
     match (last_list(a), last_list(b)) {
         (Some((a_head, a_items)), Some((b_head, b_items))) => {
-            can_be_same(a_head, b_head, depth - 1)
-                && lists_can_be_same(a_items.iter(), b_items.iter(), depth - 1)
-                && lists_can_be_same(a_items.iter().rev(), b_items.iter().rev(), depth - 1)
+            can_be_same(a_head, b_head, depth - 1, left)
+                && lists_can_be_same(&a_items, &b_items, depth - 1, left)
         }
         _ => true,
     }
 }
 
-/// Whether two lists can be the same up to the first item of either that is unknown. That one can
-/// also be several.
-fn lists_can_be_same<'a>(
-    mut a: impl Iterator<Item = &'a &'a str>,
-    mut b: impl Iterator<Item = &'a &'a str>,
-    depth: usize,
-) -> bool {
-    let is_unknown = |item: Option<&&str>| item.is_some_and(|item| item.chars().eq([UNKNOWN]));
-    loop {
-        let (a, b) = (a.next(), b.next());
-        if is_unknown(a) || is_unknown(b) {
-            return true;
-        }
-        match (a, b) {
-            (Some(a), Some(b)) if can_be_same(a, b, depth) => {}
-            (None, None) => return true,
-            _ => return false,
-        }
+/// Whether two lists can be the same. An item that is unknown can also be several, so only what is
+/// before the first and after the last of them is compared.
+fn lists_can_be_same(a: &[&str], b: &[&str], depth: usize, left: &mut usize) -> bool {
+    let is_unknown = |item: &&str| item.chars().eq([UNKNOWN]);
+    // Known items before and after the unknown ones, and the fewest there can be. Only at the end
+    // can an unknown item be none.
+    let counts = |items: &[&str]| {
+        let before = items.iter().take_while(|item| !is_unknown(item)).count();
+        let after = items.iter().rev().take_while(|item| !is_unknown(item));
+        let least = items.len() - usize::from(items.last().is_some_and(is_unknown));
+        (before, after.count(), least)
+    };
+    let ((a_before, a_after, a_least), (b_before, b_after, b_least)) = (counts(a), counts(b));
+    let (a_all, b_all) = (a_before == a.len(), b_before == b.len());
+    if a_all && b_least > a.len() || b_all && a_least > b.len() {
+        return false;
     }
+    let before = a_before.min(b_before);
+    // Without an unknown item, the first pass looks at all.
+    let after = if a_all && b_all {
+        0
+    } else {
+        a_after.min(b_after)
+    };
+    a.iter()
+        .zip(b)
+        .take(before)
+        .chain(a.iter().rev().zip(b.iter().rev()).take(after))
+        .all(|(a, b)| can_be_same(a, b, depth, left))
 }
 
 /// For a description that ends in a list in brackets, all before the list, and its items.
@@ -292,8 +410,9 @@ fn fits(pattern: &str, text: &str) -> bool {
 }
 
 /// The forms of the calls in one file.
+#[derive(Default)]
 struct File {
-    calls: Vec<(ComparableCall, Vec<String>)>,
+    calls: Vec<(ComparableCall, Vec<Form>)>,
     is_limited: bool,
 }
 
@@ -307,26 +426,28 @@ struct Index<'a> {
 }
 
 impl File {
-    fn read(chunk: &Chunk) -> Self {
+    fn read(chunk: &Chunk, numbers: &HashMap<ProtoPath, usize>) -> Self {
         let mut left = MAX_FORM_BYTES;
-        let mut is_limited = false;
         let mut calls = Vec::new();
-        for call in comparable_calls(chunk) {
-            let forms = forms(&call.marked);
-            let bytes: usize = forms.iter().map(String::len).sum();
-            let Some(rest) = left.checked_sub(bytes) else {
-                is_limited = true;
-                break;
-            };
-            left = rest;
+        let visited: Result<(), ()> = visit_comparable_calls(chunk, numbers, |mut call| {
+            let forms = forms(&std::mem::take(&mut call.marked));
+            let bytes: usize = forms.iter().map(|form| form.text.len()).sum();
+            left = left
+                .checked_sub(bytes + call.expression.len() + BYTES_PER_CALL)
+                .ok_or(())?;
             calls.push((call, forms));
+            Ok(())
+        });
+        Self {
+            calls,
+            is_limited: visited.is_err(),
         }
-        Self { calls, is_limited }
     }
 
     fn index(&self) -> Index<'_> {
         let mut index = Index::default();
         for form in self.calls.iter().flat_map(|(_, forms)| forms) {
+            let form = &form.text[..];
             let places = index.all.entry(form).or_default();
             *places += 1;
             if *places == 1 {
@@ -362,11 +483,7 @@ impl Index<'_> {
             };
         }
         let start = start_of(form);
-        let mut can_be_same = |other: &str| {
-            *left = left.saturating_sub(form.len() + other.len() + BYTES_PER_FORM);
-            // Ends the search at the limit.
-            *left == 0 || can_be_same(form, other, MAX_DEPTH)
-        };
+        let mut can_be_same = |other: &str| can_be_same(form, other, MAX_DEPTH, left);
         let found = if has_unknown && start.is_none() {
             self.all.keys().any(|other| can_be_same(other))
         } else {
@@ -390,7 +507,13 @@ impl Index<'_> {
 /// This says nothing about the order of calls, how often one runs, or any other code.
 #[must_use]
 pub fn compare_calls(old: &Chunk, new: &Chunk) -> CallComparison {
-    let (old, new) = (File::read(old), File::read(new));
+    let [old_numbers, new_numbers] = function_numbers(old, new);
+    let old = File::read(old, &old_numbers);
+    let new = if old.is_limited {
+        File::default()
+    } else {
+        File::read(new, &new_numbers)
+    };
     let mut comparison = CallComparison {
         old_calls: old.calls.len(),
         new_calls: new.calls.len(),
@@ -403,38 +526,50 @@ pub fn compare_calls(old: &Chunk, new: &Chunk) -> CallComparison {
     let mut left = MAX_MATCHED_BYTES;
     let (old_index, new_index) = (old.index(), new.index());
     let mut compare = |file: &File, other: &Index<'_>| {
-        let (mut only, mut unsure, mut partly_known) = (Vec::new(), Vec::new(), 0);
+        let (mut only, mut unsure, mut partly_known) = (Vec::new(), Vec::new(), Vec::new());
         for (call, forms) in &file.calls {
-            let mut missing = Vec::new();
-            let mut is_unsure = false;
-            let mut is_partly_known = false;
+            let (mut missing, mut found) = (Vec::new(), HashSet::<usize>::new());
+            let (mut is_unsure, mut is_partly_known) = (false, false);
             for form in forms {
                 if left == 0 {
                     break;
                 }
-                match other.find(form, &mut left) {
+                match other.find(&form.text, &mut left) {
                     Match::Same => {}
                     Match::PartlyKnown => is_partly_known = true,
                     Match::Unsure => is_unsure = true,
-                    Match::None => missing.push(form.replace(UNKNOWN, "<unknown>")),
+                    Match::None => {
+                        missing.push(form);
+                        continue;
+                    }
                 }
+                found.extend(&form.options);
             }
-            let is_missing = !missing.is_empty();
-            if missing.len() == forms.len() {
-                missing.clear();
+            let has_none = missing.len() == forms.len();
+            // Two choices can depend on one condition. Then not every combination can happen, and
+            // only a value that is nowhere in the other file is surely missing.
+            let is_lost = |form: &&Form| form.options.iter().any(|option| !found.contains(option));
+            let is_missing = has_none || missing.iter().any(is_lost);
+            is_unsure |= !missing.is_empty();
+            if is_missing && !has_none {
+                missing.retain(is_lost);
             }
-            let unmatched = || UnmatchedCall {
+            let listed = |missing: &[&Form]| UnmatchedCall {
                 call_id: call.call_id.clone(),
                 byte_offset: call.byte_offset,
                 expression: call.expression.clone(),
-                missing_forms: missing,
+                missing_forms: missing
+                    .iter()
+                    .take(MAX_LISTED_FORMS)
+                    .map(|form| shown(&form.text))
+                    .collect(),
             };
             if is_missing {
-                only.push(unmatched());
+                only.push(listed(if has_none { &[] } else { &missing }));
             } else if is_unsure {
-                unsure.push(unmatched());
-            } else {
-                partly_known += usize::from(is_partly_known);
+                unsure.push(listed(&missing));
+            } else if is_partly_known {
+                partly_known.push(listed(&[]));
             }
         }
         (only, unsure, partly_known)
@@ -447,18 +582,19 @@ pub fn compare_calls(old: &Chunk, new: &Chunk) -> CallComparison {
     (comparison.only_new, comparison.unsure_new, _) = compare(&new, &old_index);
     let mut seen = HashSet::new();
     for (call, forms) in &old.calls {
-        let form = forms.iter().find_map(|form| {
-            let (old, new) = (old_index.all[&form[..]], *new_index.all.get(&form[..])?);
-            (new < old).then_some((form, old, new))
-        });
-        let Some((form, old_places, new_places)) = form else {
-            continue;
-        };
-        if seen.insert(form) {
+        for form in forms {
+            let old_places = old_index.all[&form.text[..]];
+            let new_places = new_index.all.get(&form.text[..]).copied().unwrap_or(0);
+            if new_places == 0 || new_places >= old_places || !seen.insert(&form.text) {
+                continue;
+            }
             comparison.fewer_places.push(RepeatedCall {
                 call_id: call.call_id.clone(),
                 byte_offset: call.byte_offset,
-                expression: call.expression.clone(),
+                expression: match forms.len() {
+                    1 => call.expression.clone(),
+                    _ => shown(&form.text),
+                },
                 old_places,
                 new_places,
             });
@@ -474,14 +610,18 @@ mod tests {
 
     #[test]
     fn every_choice_gives_a_form() {
+        let texts =
+            |marked| -> Vec<String> { forms(marked).into_iter().map(|form| form.text).collect() };
         let text = "f(\u{1}a\u{2}g(\u{1}b\u{2}c\u{3})\u{3}, d)";
-        assert_eq!(forms(text), ["f(a, d)", "f(g(b), d)", "f(g(c), d)"]);
+        assert_eq!(texts(text), ["f(a, d)", "f(g(b), d)", "f(g(c), d)"]);
         // Cut inside a choice.
-        assert_eq!(forms("f(\u{1}a\u{2}b"), [format!("f({UNKNOWN}")]);
+        assert_eq!(texts("f(\u{1}a\u{2}b"), [format!("f({UNKNOWN}")]);
         // Too many.
         let choice = "\u{1}a\u{2}b\u{3}".repeat(7);
         assert_eq!(forms(&choice).len(), 64);
-        assert!(forms(&choice).iter().all(|form| form.ends_with(UNKNOWN)));
+        assert!(forms(&choice)
+            .iter()
+            .all(|form| form.text.ends_with(UNKNOWN)));
     }
 
     #[test]
@@ -497,8 +637,8 @@ mod tests {
     fn unknown_parts_in_different_places_can_be_the_same_call() {
         let same = |a: &str, b: &str| {
             let [a, b] = [a, b].map(|form| form.replace('?', &UNKNOWN.to_string()));
-            let is_same = can_be_same(&a, &b, MAX_DEPTH);
-            assert_eq!(is_same, can_be_same(&b, &a, MAX_DEPTH));
+            let is_same = can_be_same(&a, &b, MAX_DEPTH, &mut 100_000);
+            assert_eq!(is_same, can_be_same(&b, &a, MAX_DEPTH, &mut 100_000));
             is_same
         };
         assert!(same("f(?, 1)", "f(2, ?)"));
@@ -519,6 +659,21 @@ mod tests {
         assert!(same("?(1)", "f(?.x)(?)"));
         // Cut in the middle.
         assert!(same("f(g(1, ?", "f(g(1, 2), ?)"));
+    }
+
+    #[test]
+    fn nested_lists_are_looked_at_once_for_each_level() {
+        let nested = |inner: &str| {
+            let call = (0..MAX_DEPTH).fold(inner.to_string(), |call, _| {
+                format!("g({UNKNOWN}[1], {call}, {UNKNOWN}[3])")
+            });
+            format!("f({call})")
+        };
+        let (a, b) = (nested("1"), nested("2"));
+        let mut left = usize::MAX;
+        can_be_same(&a, &b, MAX_DEPTH, &mut left);
+        let looked_at = usize::MAX - left;
+        assert!(looked_at < 60 * a.len(), "{looked_at} for {}", a.len());
     }
 
     #[test]

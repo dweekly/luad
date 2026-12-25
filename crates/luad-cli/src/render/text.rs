@@ -1198,11 +1198,12 @@ pub fn render_call_comparison(
         comparison.unsure_old.len() + comparison.unsure_new.len(),
         comparison.fewer_places.len(),
     )?;
-    if comparison.partly_known > 0 {
+    if !comparison.partly_known.is_empty() {
         writeln!(
             writer,
-            "{} calls look the same but have a part that luad can't tell.",
-            comparison.partly_known
+            "Not in these counts: {} calls look the same but have a part that luad can't tell, so \
+             they can differ. `-f json` lists them.",
+            comparison.partly_known.len()
         )?;
     }
     writeln!(

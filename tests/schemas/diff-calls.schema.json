@@ -148,10 +148,11 @@
           }
         },
         "partly_known": {
-          "description": "Calls of the old file that read the same in the new one but have a part that luad can't tell.",
-          "type": "integer",
-          "format": "uint",
-          "minimum": 0.0
+          "description": "Calls of the old file that read the same in the new one but have a part that luad can't tell. That part can differ.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/UnmatchedCall"
+          }
         },
         "unsure_new": {
           "type": "array",
@@ -160,7 +161,7 @@
           }
         },
         "unsure_old": {
-          "description": "Calls of either file whose only match has a part that luad can't tell, or that have such a part themselves and match nothing in the same words.",
+          "description": "Calls of either file whose only match has a part that luad can't tell, or that have such a part themselves and match nothing in the same words. Also calls with several choices of which the other file has each value, but not every combination.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/UnmatchedCall"
@@ -609,7 +610,7 @@
           "type": "string"
         },
         "missing_forms": {
-          "description": "The forms of the call that the other file lacks, when it has others. A call has several if a branch chooses the function or an argument.",
+          "description": "The forms of the call that the other file lacks, when it has others, up to eight. A call has several if a branch chooses the function or an argument.",
           "type": "array",
           "items": {
             "type": "string"

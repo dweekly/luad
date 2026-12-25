@@ -38,6 +38,8 @@ pub(crate) const CHOICE_NEXT: char = '\u{2}';
 pub(crate) const CHOICE_END: char = '\u{3}';
 /// Something that is not known.
 pub(crate) const UNKNOWN: char = '\u{4}';
+/// Before and after a part that is compared but not shown.
+pub(crate) const HIDDEN: char = '\u{5}';
 /// How deeply results of other calls are described inside an argument.
 const MAX_NESTING: usize = 12;
 /// Text in the arguments listed for one file, in units of `text_cost`: about 16 MB.
@@ -476,10 +478,11 @@ struct Describer<'a> {
     caller: &'a ProtoPath,
     out: String,
     full: bool,
-    /// Whether the text is only compared with that of another file. Then what can't be known is
+    /// Set when the text is only compared with that of another file. Then what can't be known is
     /// marked, equivalent forms look the same, and nothing depends on names for debugging or on
-    /// the numbers of functions and upvalues.
-    comparing: bool,
+    /// the numbers of functions and upvalues. It has a number for each function that both files
+    /// have.
+    comparing: Option<&'a HashMap<ProtoPath, usize>>,
     /// How many more values this description may look at.
     values: usize,
     /// The calls whose description is under way, one inside the other.
@@ -487,15 +490,24 @@ struct Describer<'a> {
 }
 
 impl Describer<'_> {
+    fn is_comparing(&self) -> bool {
+        self.comparing.is_some()
+    }
+
+    /// Longest description in bytes.
+    fn most(&self) -> usize {
+        if self.is_comparing() {
+            MAX_COMPARED_EXPRESSION
+        } else {
+            MAX_EXPRESSION
+        }
+    }
+
     fn push(&mut self, text: &str) {
         if self.full {
             return;
         }
-        let most = if self.comparing {
-            MAX_COMPARED_EXPRESSION
-        } else {
-            MAX_EXPRESSION
-        };
+        let most = self.most();
         if self.out.len() + text.len() > most {
             let room = most.saturating_sub(self.out.len());
             let cut = (0..=room).rev().find(|&at| text.is_char_boundary(at));
@@ -508,22 +520,23 @@ impl Describer<'_> {
 
     /// End the description here, because it is too long or has too many values.
     fn push_cut(&mut self) {
-        self.out.push(if self.comparing { UNKNOWN } else { '…' });
+        self.out
+            .push(if self.is_comparing() { UNKNOWN } else { '…' });
         self.full = true;
     }
 
     /// Something that luad can't tell, and how to show that.
     fn push_unknown(&mut self, shown: &str) {
         let mark = UNKNOWN.to_string();
-        self.push(if self.comparing { &mark } else { shown });
+        self.push(if self.is_comparing() { &mark } else { shown });
     }
 
     /// A function of the file. `label` is how it is shown.
     fn function(&mut self, label: &str, prototype: &ProtoPath) {
-        if self.comparing {
-            self.push(label);
-        } else {
-            self.push(&format!("{label} {prototype}"));
+        match self.comparing.map(|numbers| numbers.get(prototype)) {
+            Some(Some(number)) => self.push(&format!("{label}{HIDDEN}{number}{HIDDEN}")),
+            Some(None) => self.push(label),
+            None => self.push(&format!("{label} {prototype}")),
         }
     }
 
@@ -541,7 +554,8 @@ impl Describer<'_> {
 
     /// The values that a branch chooses between, each once. They are sorted, because their
     /// order in the file depends on how the branches are laid out. Options that all read the
-    /// same are one value, in parentheses if `needs_parentheses` says so of any.
+    /// same are one value, in parentheses if `needs_parentheses` says so of any. Text that is
+    /// compared has them for each option, because the other file can have each on its own.
     fn choice(
         &mut self,
         options: &[OriginExpression],
@@ -551,7 +565,11 @@ impl Describer<'_> {
         let before = std::mem::take(&mut self.out);
         let mut texts = Vec::new();
         for option in options {
-            self.value(option, depth);
+            if self.is_comparing() {
+                self.grouped(option, depth, needs_parentheses);
+            } else {
+                self.value(option, depth);
+            }
             // Values that differ only after a cut are still two.
             let cut = self.full.then_some(texts.len());
             texts.push((std::mem::take(&mut self.out), cut));
@@ -562,14 +580,15 @@ impl Describer<'_> {
         texts.dedup();
         match &texts[..] {
             [(only, _)]
-                if options
-                    .iter()
-                    .any(|option| self.is_grouped(option, needs_parentheses)) =>
+                if !self.is_comparing()
+                    && options
+                        .iter()
+                        .any(|option| self.is_grouped(option, needs_parentheses)) =>
             {
                 self.push(&format!("({only})"));
             }
             [(only, _)] => self.push(only),
-            _ if self.comparing => {
+            _ if self.is_comparing() => {
                 self.push(&CHOICE_START.to_string());
                 let next = CHOICE_NEXT.to_string();
                 self.list(&texts, &next, |d, (text, _)| d.push(text));
@@ -586,7 +605,7 @@ impl Describer<'_> {
     /// Escapes only as much of a long string as the description can hold.
     fn quoted(&mut self, value: &LuaString) {
         // Four more bytes, so that a character cut in half lies past the end of the output.
-        let end = value.raw_bytes.len().min(MAX_EXPRESSION + 4);
+        let end = value.raw_bytes.len().min(self.most() + 4);
         self.push(&render_byte_string_full(&value.raw_bytes[..end]));
     }
 
@@ -625,7 +644,7 @@ impl Describer<'_> {
     /// A value of another function shows which one.
     fn owned(&mut self, owner: &ProtoPath, text: &str) {
         if owner != self.caller {
-            if self.comparing {
+            if self.is_comparing() {
                 let levels = self.caller.depth().abs_diff(owner.depth());
                 self.push(&format!("{levels} out:"));
             } else {
@@ -723,7 +742,7 @@ impl Describer<'_> {
                         .iter()
                         .filter_map(string)
                         .flat_map(|s| s.raw_bytes.iter());
-                    let text: Vec<u8> = bytes.take(MAX_EXPRESSION + 4).copied().collect();
+                    let text: Vec<u8> = bytes.take(d.most() + 4).copied().collect();
                     d.quoted(&LuaString::from_bytes(&text));
                 }
             }
@@ -742,9 +761,9 @@ impl Describer<'_> {
             Kind::Literal { value, .. } => self.literal(value),
             Kind::Parameter { owner, index } => self.owned(owner, &format!("param[{index}]")),
             Kind::Upvalue { owner, index, name } => match name {
-                Some(name) if !self.comparing => self.push(name),
+                Some(name) if !self.is_comparing() => self.push(name),
                 _ if self.has_env && owner.depth() == 0 && *index == 0 => self.push("_ENV"),
-                _ if self.comparing => self.owned(owner, "upvalue"),
+                _ if self.is_comparing() => self.owned(owner, "upvalue"),
                 _ => self.owned(owner, &format!("upvalue[{index}]")),
             },
             Kind::Prototype { prototype } => self.function("function", prototype),
@@ -759,7 +778,7 @@ impl Describer<'_> {
             } => {
                 match self.calls.get(call_id) {
                     // The callee of a call names a module like this too.
-                    Some(call) if self.comparing && *result_index == 0 => {
+                    Some(call) if self.is_comparing() && *result_index == 0 => {
                         match required_module(call) {
                             Some(module) => self.push(prefix(&module.display)),
                             None => self.call(call_id, call, depth + 1),
@@ -811,7 +830,7 @@ impl Describer<'_> {
             }
             Kind::TableLiteral { fields, incomplete } => {
                 self.push("{");
-                if self.comparing && *incomplete {
+                if self.is_comparing() && *incomplete {
                     // The others could be anywhere among these.
                     self.push_unknown("");
                     return self.push("}");
@@ -914,7 +933,7 @@ impl Describer<'_> {
             expression.kind,
             OriginExpressionKind::Binary { .. } | OriginExpressionKind::Unary { .. }
         );
-        (self.comparing && is_arithmetic)
+        (self.is_comparing() && is_arithmetic)
             .then(|| worked_out(expression, self.has_env))
             .flatten()
     }
@@ -929,7 +948,7 @@ impl Describer<'_> {
 
     fn call(&mut self, call_id: &StableId, call: &Call<'_>, depth: usize) {
         // A loop can pass a result back to the call it came from.
-        if self.comparing && (depth > MAX_NESTING || self.inside.contains(call_id)) {
+        if self.is_comparing() && (depth > MAX_NESTING || self.inside.contains(call_id)) {
             return self.push_unknown("");
         }
         if depth > MAX_NESTING || self.inside.contains(call_id) {
@@ -968,7 +987,7 @@ impl Describer<'_> {
         }
         // `a:f(x)` and `a.f(a, x)` are the same call, but for a name that has no such form.
         let is_method =
-            !self.comparing && call.is_method && matches!(arguments.first(), Some(Some(_)));
+            !self.is_comparing() && call.is_method && matches!(arguments.first(), Some(Some(_)));
         match call.callee {
             CalleeResolution::ResolvedPath { segments, .. } => match &segments[..] {
                 [object @ .., method] if is_method && !object.is_empty() && is_name(method) => {
@@ -1113,7 +1132,7 @@ fn number(key: &OriginLiteral) -> Option<f64> {
 
 /// As much of a long name as a description can hold.
 fn prefix(text: &str) -> &str {
-    let end = text.len().min(MAX_EXPRESSION + 4);
+    let end = text.len().min(MAX_COMPARED_EXPRESSION + 4);
     let end = (0..=end).rev().find(|&at| text.is_char_boundary(at));
     &text[..end.unwrap_or(0)]
 }
@@ -1283,31 +1302,35 @@ pub(crate) struct ComparableCall {
     pub marked: String,
 }
 
-pub(crate) fn comparable_calls(chunk: &Chunk) -> Vec<ComparableCall> {
+/// Pass every call of a chunk that can run to `visit`, until that returns an error. `numbers` are
+/// those of the functions that both files have.
+pub(crate) fn visit_comparable_calls<E>(
+    chunk: &Chunk,
+    numbers: &HashMap<ProtoPath, usize>,
+    mut visit: impl FnMut(ComparableCall) -> Result<(), E>,
+) -> Result<(), E> {
     let filter = CallFilter {
         without_arguments: true,
         ..CallFilter::default()
     };
-    let mut comparable = Vec::new();
-    let listing = visit_described::<Infallible>(chunk, filter, true, |call, marked| {
+    visit_described(chunk, filter, Some(numbers), |call, marked| {
         let is_unreachable = matches!(
             call.callee,
             CalleeResolution::Unresolved {
                 reason: CalleeUnresolvedReason::Unreachable
             }
         );
-        if !is_unreachable {
-            comparable.push(ComparableCall {
-                call_id: call.call_id,
-                byte_offset: call.byte_offset,
-                expression: call.expression,
-                marked,
-            });
+        if is_unreachable {
+            return Ok(());
         }
-        Ok(())
-    });
-    let Ok(_) = listing;
-    comparable
+        visit(ComparableCall {
+            call_id: call.call_id,
+            byte_offset: call.byte_offset,
+            expression: call.expression,
+            marked,
+        })
+    })?;
+    Ok(())
 }
 
 /// Pass every call that `filter` selects to `visit`, one at a time, because a file can hold many
@@ -1317,15 +1340,15 @@ pub fn visit_calls<E>(
     filter: CallFilter<'_>,
     mut visit: impl FnMut(ListedCall) -> Result<(), E>,
 ) -> Result<CallListing, E> {
-    visit_described(chunk, filter, false, |call, _| visit(call))
+    visit_described(chunk, filter, None, |call, _| visit(call))
 }
 
-/// `visit_calls`, which with `with_marked` also passes a description of the call for comparing.
-/// Without it that text is empty.
+/// `visit_calls`, which with `numbers` also passes a description of the call for comparing.
+/// Without them that text is empty.
 fn visit_described<E>(
     chunk: &Chunk,
     filter: CallFilter<'_>,
-    with_marked: bool,
+    numbers: Option<&HashMap<ProtoPath, usize>>,
     mut visit: impl FnMut(ListedCall, String) -> Result<(), E>,
 ) -> Result<CallListing, E> {
     let CallFilter {
@@ -1398,7 +1421,7 @@ fn visit_described<E>(
         if filter.computed && constant_arguments {
             continue;
         }
-        let describe = |comparing: bool| {
+        let describe = |comparing| {
             let mut describer = Describer {
                 calls: &calls,
                 shapes: &shapes,
@@ -1420,11 +1443,7 @@ fn visit_described<E>(
             bounded_window(window, &mut text_left)
         };
         listing.limited += usize::from(left_out && !is_limited);
-        let marked = if with_marked {
-            describe(true)
-        } else {
-            String::new()
-        };
+        let marked = numbers.map_or_else(String::new, |_| describe(numbers));
         let listed = ListedCall {
             call_id: fact.call_id.clone(),
             caller_proto: fact.proto_path.clone(),
@@ -1432,7 +1451,7 @@ fn visit_described<E>(
             byte_offset: byte_offset(chunk, &fact.proto_path, fact.pc),
             call_kind: fact.call_kind.clone(),
             matched,
-            expression: describe(false),
+            expression: describe(None),
             constant_arguments,
             callee: fact.resolution.clone(),
             argument_window,

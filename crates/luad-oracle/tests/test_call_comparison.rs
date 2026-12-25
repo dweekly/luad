@@ -159,7 +159,138 @@ fn what_luad_cannot_tell_is_not_called_lost() {
     assert_eq!(texts(&found.only_old), ["g({<1 | x>})"]);
     // The same unknown on both sides.
     let found = compare(new, new);
-    assert_eq!((found.partly_known, found.unsure_old.len()), (1, 0));
+    assert_eq!((found.partly_known.len(), found.unsure_old.len()), (1, 0));
+}
+
+/// The calls that only one file makes, are unsure or have an unknown part, in this order.
+fn counts(old: &str, new: &str) -> [usize; 3] {
+    let found = compare(old, new);
+    [
+        found.only_old.len() + found.only_new.len(),
+        found.unsure_old.len() + found.unsure_new.len(),
+        found.partly_known.len(),
+    ]
+}
+
+#[test]
+fn a_change_far_into_a_long_string_is_found() {
+    let long = "a".repeat(2_500);
+    for call in [
+        "f('LONG?')",
+        "t['LONG?'].f()",
+        "f('LONG?' .. x)",
+        "f({k = 'LONG?'})",
+    ] {
+        let call = call.replace("LONG", &long);
+        let (old, new) = (call.replace('?', "x"), call.replace('?', "y"));
+        assert_eq!(counts(&old, &old), [0, 0, 0]);
+        assert_eq!(counts(&old, &new), [2, 0, 0]);
+    }
+    // Longer than what is compared.
+    let old = format!("f('{}', 1)", "a".repeat(9_000));
+    assert_eq!(counts(&old, &old.replace("1", "2")), [0, 0, 1]);
+}
+
+#[test]
+fn another_function_of_the_file_is_another_value() {
+    let two = "local function a(x) h(x) end local function b(x) k(x) end ";
+    let old = format!("{two} a(2) on(1, a) on(2, b)");
+    assert_eq!(counts(&old, &old), [0, 0, 0]);
+    let new = format!("{two} b(2) on(1, a) on(2, b)");
+    assert_eq!(counts(&old, &new), [2, 0, 0]);
+    let new = format!("{two} a(2) on(1, b) on(2, a)");
+    assert_eq!(counts(&old, &new), [4, 0, 0]);
+    // The other order gives the functions other numbers.
+    let new = "local function b(x) k(x) end local function a(y) h(y) end a(2) on(1, a) on(2, b)";
+    assert_eq!(counts(&old, new), [0, 0, 0]);
+    // A function that lost a call is still the one passed on.
+    let found = compare("on(function() f(1) g(2) end)", "on(function() f(1) end)");
+    assert_eq!(texts(&found.only_old), ["g(2)"]);
+    assert!(found.unsure_old.is_empty());
+}
+
+#[test]
+fn a_chosen_value_has_its_own_parentheses() {
+    let old = "local s = a .. b if q then s = c .. d end ";
+    let new = "if q then f((not c) .. d) else f((not a) .. b) end";
+    assert_ne!(counts(&format!("{old} f(not s)"), new), [0, 0, 0]);
+    for call in ["f(not s)", "f(-s)", "f(s.x)", "f(#s .. 'x')"] {
+        let branch = |value: &str| call.replace('s', value);
+        let new = format!(
+            "if q then {} else {} end",
+            branch("(c .. d)"),
+            branch("(a .. b)")
+        );
+        assert_same(&format!("{old} {call}"), &new);
+    }
+}
+
+#[test]
+fn combinations_that_may_not_happen_are_not_called_lost() {
+    for (old, new) in [
+        (
+            "local obj = a if q then obj = b end obj:run()",
+            "if q then b:run() else a:run() end",
+        ),
+        (
+            "local x = 1 if q then x = 2 end f(x, x)",
+            "if q then f(2, 2) else f(1, 1) end",
+        ),
+        (
+            "local x, y = 1, 3 if q then x = 2 y = 4 end f(x, y)",
+            "if q then f(2, 4) else f(1, 3) end",
+        ),
+    ] {
+        let found = compare(old, new);
+        assert!(
+            found.only_old.is_empty() && found.only_new.is_empty(),
+            "{old}"
+        );
+        assert_eq!(found.unsure_old[0].missing_forms.len(), 2, "{old}");
+        assert!(found.unsure_new.is_empty());
+    }
+    // A value that is nowhere in the other file is lost.
+    let old = "local x, y = 1, 3 if q then x = 2 y = 4 end f(x, y)";
+    let found = compare(old, "f(1, 3) f(1, 4)");
+    assert_eq!(found.only_old[0].missing_forms, ["f(2, 3)", "f(2, 4)"]);
+}
+
+#[test]
+fn calls_with_a_part_that_luad_cannot_tell_are_listed() {
+    let old = "local t = {mode = 'ro'} t[k] = v f(t)";
+    let found = compare(old, &old.replace("ro", "rw"));
+    assert_eq!(found.partly_known.len(), 1);
+    assert_eq!(found.partly_known[0].call_id.to_string(), "proto:0:pc:7");
+}
+
+#[test]
+fn every_form_in_fewer_places_is_listed() {
+    let old = "local x = 'a' if p then x = 'b' end f(x) local y = 'a' if q then y = 'c' end f(y)
+        local z = 'b' if r then z = 'c' end f(z)";
+    let found = compare(old, "f('a') f('b') f('c')");
+    let mut forms = found
+        .fewer_places
+        .iter()
+        .map(|call| &call.expression[..])
+        .collect::<Vec<_>>();
+    forms.sort_unstable();
+    assert_eq!(forms, [r#"f("a")"#, r#"f("b")"#, r#"f("c")"#]);
+}
+
+#[test]
+fn files_with_too_much_to_compare_are_refused() {
+    // Each call has 64 forms with all of the long string.
+    let long = "a".repeat(7_500);
+    let choices = (0..6).map(|at| format!("local x{at} = 1 if q{at} then x{at} = 2 end "));
+    let source = format!(
+        "local s = '{long}' {} {}",
+        choices.collect::<String>(),
+        "f(s, x0, x1, x2, x3, x4, x5) ".repeat(300)
+    );
+    let chunk = compile_and_parse_lua51(&source, true).expect("required official Lua");
+    let found = compare_calls(&chunk, &chunk);
+    assert!(found.is_limited);
+    assert!(found.old_calls < 300);
 }
 
 fn diff(arguments: &[&str], old: &Path, new: &Path) -> Output {

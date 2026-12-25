@@ -1365,7 +1365,7 @@ fn handle_schema(args: SchemaArgs, writer: &mut impl io::Write) -> io::Result<Ex
         }
         other => {
             eprintln!(
-                "{}: Unknown schema '{other}'. Supported: chunk, disasm, validate, diagnostic, diagnostics, instruction, cfg, callees, callgraph, callers, calls, origins, xrefs, query, analysis, diff, capabilities, manifest, export, link",
+                "{}: Unknown schema '{other}'. Supported: chunk, disasm, validate, diagnostic, diagnostics, instruction, cfg, callees, callgraph, callers, calls, origins, xrefs, query, analysis, diff, diff-calls, capabilities, manifest, export, link",
                 "error".red()
             );
             return Ok(ExitCode::UsageError);

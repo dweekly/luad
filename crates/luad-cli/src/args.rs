@@ -399,7 +399,8 @@ pub struct DiffArgs {
     pub new_file: String,
 
     /// Compare only which calls the files make, with their arguments, as after decompiling and
-    /// compiling again. Ignores order, place and how often a call is written. Lua 5.1 and 5.4.
+    /// compiling again. Ignores their order and place, and says when a call is in fewer places.
+    /// Lua 5.1 and 5.4.
     #[arg(long, conflicts_with_all = ["semantic", "ignore"])]
     pub calls: bool,
 
