@@ -3056,7 +3056,32 @@ fn joins_of_many_large_values_reach_a_limit_and_many_writes_to_a_table_do_not() 
         joins += &format!(" elseif q == {branch} then {body}");
     }
     joins += " end sink(r0)";
-    for (source, reaches_a_limit) in [(fields, false), (joins, true)] {
+    // The same with strings that differ only at the end.
+    let same_start = "x".repeat(200_000);
+    let mut texts = String::new();
+    for text in 0..17 {
+        texts += &format!(" local t{text} = '{same_start}{text}'");
+    }
+    texts += &format!(" local {} if q == 0 then x = 0", set(16));
+    for branch in 0..150 {
+        texts += &format!(" elseif q == {branch} then {}", set(branch % 16));
+    }
+    texts += " end sink(r0)";
+    // Each write describes `t` again, which is too large to be part of another table.
+    let parts = (0..60)
+        .map(|i| format!("f{i} = a.b.c.d.e"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let nested = format!(
+        "local t = {{{parts}}} local o = {{}} {} sink(t)",
+        "o.x = t ".repeat(40_000)
+    );
+    for (source, reaches_a_limit) in [
+        (fields, false),
+        (joins, true),
+        (texts, true),
+        (nested, true),
+    ] {
         let chunk = luad_oracle::compile_and_parse_lua51(&source, false).expect("compile");
         let analysis = analyze_chunk_origins(&chunk);
         let is_limited = matches!(

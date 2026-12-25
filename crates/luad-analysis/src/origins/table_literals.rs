@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use luad_core::{EffectTarget, SemanticInstruction, StableId, TypedOperand};
+use luad_core::{model::ConstantValue, EffectTarget, SemanticInstruction, StableId, TypedOperand};
 
 use super::{
     any_part, bounded_expression, contains_table, count_operands, expression_operand,
@@ -11,6 +11,7 @@ use super::{
     origin_literal, proto_from_instruction, register_operand, retained_nodes, unknown,
     ArgumentBudget, FlowValue, OriginExpression, OriginExpressionKind, OriginLiteral,
     OriginUnknownReason, TableLiteralField, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES,
+    NODES_LOOKED_AT_PER_WORK,
 };
 use crate::call_frame::runs_functions_from;
 use crate::closure_writes::ClosureWrites;
@@ -20,6 +21,8 @@ use crate::value_view::{captured_variables, hex, immediate_constant, is_close};
 /// Instructions after which a table may have more fields than were followed.
 const MAX_TABLE_SCAN_STEPS: usize = 64;
 const MAX_TABLE_FIELDS: usize = 64;
+/// Bytes of a key that take about as long to compare with others as going past an instruction.
+const KEY_BYTES_PER_STEP: usize = 64;
 
 /// What an instruction puts in a table from registers. Constants are in the instruction itself.
 pub(super) enum Stored {
@@ -46,6 +49,8 @@ pub(super) struct StoredValue {
     /// Whether this is what is known of another table that the block built. Such a value gives
     /// way when the table it is in would get too large to describe.
     is_built: bool,
+    /// The nodes and evidence IDs in it.
+    cost: usize,
 }
 
 /// Most nodes and nesting in the description of a table that goes into another one.
@@ -118,10 +123,15 @@ impl<'a> BlockTables<'a> {
         });
         match built {
             Some(built) => StoredValue {
+                cost: retained_nodes(&built),
                 expression: Arc::new(built),
                 is_built: true,
             },
             None => StoredValue {
+                cost: match held {
+                    FlowValue::Origin(held) => held.cost,
+                    _ => 1,
+                },
                 expression: shared_origin(held),
                 is_built: false,
             },
@@ -189,16 +199,15 @@ impl<'a> BlockTables<'a> {
         let scan = self
             .scans
             .entry(created_at)
-            .or_insert_with(|| TableScan::new(created_at + 1, register_operand(created, 0)));
+            .or_insert_with(|| TableScan::new(created_at + 1, created));
         while scan.next < self.position {
-            if !budget.look_back(1) {
+            let inst = self.pcs.get(scan.next);
+            let inst = inst.and_then(|&pc| self.instructions.get(pc));
+            let cost = inst.map_or(0, |inst| scan.cost_of(inst, &self.stored));
+            if !budget.look_back(1 + cost) {
                 return Some(self.at_limit());
             }
-            if let Some(inst) = self
-                .pcs
-                .get(scan.next)
-                .and_then(|&pc| self.instructions.get(pc))
-            {
+            if let Some(inst) = inst {
                 if !scan.lost {
                     scan.pass(
                         inst,
@@ -254,7 +263,7 @@ struct TableScan {
     possible_aliases: IndexSet,
     /// Where the table in a register was created, for tables newer than this one.
     newer_tables: BTreeMap<u8, usize>,
-    fields: BTreeMap<OriginLiteral, FollowedField>,
+    fields: BTreeMap<OriginLiteral, StoredField>,
     /// Fields that hold a table, in the order of the writes.
     nested: Vec<(OriginLiteral, usize)>,
     /// By value, the number that each numeric key was last written as.
@@ -264,7 +273,7 @@ struct TableScan {
 }
 
 /// One field of a followed table. The value is shared with the register that it came from.
-struct FollowedField {
+struct StoredField {
     key_id: Option<StableId>,
     value: Arc<OriginExpression>,
     is_built: bool,
@@ -274,7 +283,8 @@ struct FollowedField {
 }
 
 impl TableScan {
-    fn new(next: usize, register: Option<u8>) -> Self {
+    fn new(next: usize, created: &SemanticInstruction) -> Self {
+        let register = register_operand(created, 0);
         Self {
             next,
             lost: false,
@@ -289,6 +299,35 @@ impl TableScan {
             number_keys: BTreeMap::new(),
             seen_settable: false,
         }
+    }
+
+    /// What going past an instruction costs besides one step: comparing the keys that it
+    /// writes in this table with the others, and looking for tables in the values.
+    fn cost_of(&self, inst: &SemanticInstruction, stored: &BTreeMap<usize, Stored>) -> usize {
+        let writes_here = !self.lost
+            && matches!(inst.mnemonic.as_str(), "SETTABLE" | "SETLIST")
+            && register_operand(inst, 0).is_some_and(|table| self.aliases.contains(table));
+        if !writes_here {
+            return 0;
+        }
+        let named = match inst.operands.get(1) {
+            Some(TypedOperand::Constant {
+                value: ConstantValue::ShortString(key) | ConstantValue::LongString(key),
+                ..
+            }) => key.raw_bytes.len(),
+            _ => 0,
+        };
+        let (loaded, nodes) = match stored.get(&inst.pc) {
+            Some(Stored::Field { key, value }) => (
+                key.as_ref().map_or(0, literal_bytes),
+                value.as_ref().map_or(0, |value| value.cost),
+            ),
+            Some(Stored::Entries { values, .. }) => {
+                (0, values.iter().map(|value| value.cost + 1).sum())
+            }
+            None => (0, 0),
+        };
+        (named + loaded) / KEY_BYTES_PER_STEP + nodes / NODES_LOOKED_AT_PER_WORK
     }
 
     fn pass(
@@ -645,7 +684,7 @@ impl TableScan {
         }
         self.fields.insert(
             key,
-            FollowedField {
+            StoredField {
                 key_id,
                 value,
                 is_built,
@@ -706,7 +745,7 @@ impl TableScan {
         if self.lost || !self.aliases.contains(register) {
             return None;
         }
-        let kept: Vec<(&OriginLiteral, &FollowedField)> = self
+        let kept: Vec<(&OriginLiteral, &StoredField)> = self
             .fields
             .iter()
             .filter(|(_, field)| self.last_unknown_write.is_none_or(|write| field.pc > write))
@@ -747,7 +786,7 @@ impl TableScan {
             };
             return Some(unknown(hidden.unwrap_or(limit), [created.id.clone()]));
         }
-        let mut value_of = |field: &FollowedField| {
+        let mut value_of = |field: &StoredField| {
             if field.is_built {
                 let more = expression_size(&field.value).1.saturating_sub(1);
                 if nodes + more > MAX_EXPRESSION_NODES {
@@ -799,11 +838,19 @@ fn shared_origin(value: &FlowValue) -> Arc<OriginExpression> {
 
 /// Give up the contents of the table that a field holds, which `instruction` may have changed.
 fn forget_nested_table(
-    fields: &mut BTreeMap<OriginLiteral, FollowedField>,
+    fields: &mut BTreeMap<OriginLiteral, StoredField>,
     key: &OriginLiteral,
     instruction: &SemanticInstruction,
 ) {
     if let Some(field) = fields.get_mut(key) {
         forget_tables(Arc::make_mut(&mut field.value), &is_table, instruction);
+    }
+}
+
+/// The bytes that comparing a key with another may look at.
+fn literal_bytes(key: &OriginLiteral) -> usize {
+    match key {
+        OriginLiteral::String { value } => value.raw_bytes.len(),
+        _ => 0,
     }
 }

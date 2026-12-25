@@ -43,6 +43,9 @@ const MAX_FILE_VALUE_WORK: usize = 24_000_000;
 /// Registers compared where paths meet, for each unit of work.
 const REGISTERS_MET_PER_WORK: usize = 16;
 
+/// Registers copied for an instruction, for each unit of work.
+const REGISTERS_COPIED_PER_WORK: usize = 64;
+
 /// Nodes or evidence IDs compared for each unit of work.
 const COMPARED_PER_WORK: usize = 8;
 
@@ -67,7 +70,8 @@ impl<'a> ValueWork<'a> {
         Self {
             file,
             left: Cell::new(MAX_VALUE_WORK),
-            exceeded: Cell::new(false),
+            // Nothing is left for the functions after the one that reached the limit.
+            exceeded: Cell::new(file.0.get() == 0),
         }
     }
 
@@ -88,6 +92,11 @@ impl<'a> ValueWork<'a> {
     /// Count the comparison of every register in each state that reaches a block.
     pub(crate) fn charge_meet(&self, predecessors: usize, frame_size: usize) {
         self.charge((predecessors * frame_size).div_ceil(REGISTERS_MET_PER_WORK));
+    }
+
+    /// Count the copy of every register made for one instruction.
+    pub(crate) fn charge_step(&self, frame_size: usize) {
+        self.charge(frame_size.div_ceil(REGISTERS_COPIED_PER_WORK));
     }
 
     pub(crate) fn exceeded(&self) -> bool {
@@ -127,6 +136,13 @@ impl EvidenceBudget {
     /// Whether `count` more IDs fit for a call or a capture.
     fn keep(&self, count: usize) -> bool {
         self.charge(&self.values, count)
+    }
+
+    /// Whether nothing more fits for a call or a capture, so there is no use in building one.
+    fn is_used_up(&self) -> bool {
+        let is_used_up = self.values.get() == 0;
+        self.stopped.set(self.stopped.get() || is_used_up);
+        is_used_up
     }
 
     /// Whether `count` more IDs fit for a global store.
@@ -407,6 +423,16 @@ enum UnsharedValue {
 }
 
 impl FlowValue {
+    /// Whether both are the same shared value, without comparing what is in it.
+    fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Bottom, Self::Bottom) => true,
+            (Self::Known(left), Self::Known(right)) => Arc::ptr_eq(left, right),
+            (Self::Unknown(left), Self::Unknown(right)) => left == right,
+            _ => false,
+        }
+    }
+
     fn known(value: KnownValue) -> Self {
         Self::Known(Arc::new(value))
     }
@@ -518,6 +544,8 @@ fn run_dataflow(
     captures: Captures<CaptureValue>,
     file_work: &FileWork,
 ) -> DataflowResult {
+    // Reused by `transfer`.
+    let mut before = RegisterState::new();
     let frame_size = entry_state.len();
     if exceeds_state_slots(cfg, frame_size) {
         return DataflowResult {
@@ -575,7 +603,8 @@ fn run_dataflow(
                 break;
             }
             if let Some(inst) = instructions.get(pc) {
-                transfer(inst, &mut state, captures, frame_size);
+                work.charge_step(frame_size);
+                transfer(inst, &mut state, &mut before, captures, frame_size);
                 if let Some(value) =
                     register_operand(inst, 0).and_then(|index| state.get(usize::from(index)))
                 {
@@ -630,11 +659,30 @@ fn value_cost(value: &FlowValue) -> usize {
     }
 }
 
+/// Bytes of text that take about as long to compare as one evidence ID.
+const TEXT_COMPARED_PER_EVIDENCE: usize = 32;
+
+fn text_len(kind: &ValueKind) -> usize {
+    match kind {
+        ValueKind::LiteralString(text) => text.len(),
+        ValueKind::SymbolicPath { segments, .. } => segments.iter().map(|text| text.len()).sum(),
+        ValueKind::LookupLabel {
+            key:
+                luad_core::model::ConstantValue::ShortString(key)
+                | luad_core::model::ConstantValue::LongString(key),
+            ..
+        } => key.raw_bytes.len(),
+        _ => 0,
+    }
+}
+
 /// Most evidence IDs looked at to compare two values, or nothing if they are one value.
 fn comparison_cost(left: &FlowValue, right: &FlowValue) -> usize {
     match (left, right) {
         (FlowValue::Known(left), FlowValue::Known(right)) if !Arc::ptr_eq(left, right) => {
-            left.evidence.len() + right.evidence.len()
+            left.evidence.len()
+                + right.evidence.len()
+                + text_len(&left.kind).min(text_len(&right.kind)) / TEXT_COMPARED_PER_EVIDENCE
         }
         _ => 0,
     }
@@ -657,7 +705,9 @@ fn meet_predecessors(
 ) -> RegisterState {
     let meet = |left: &FlowValue, right: &FlowValue| {
         work.charge_compared(comparison_cost(left, right));
-        meet_value(left, right)
+        let joined = meet_value(left, right);
+        work.charge(value_cost(&joined));
+        joined
     };
     let mut result = vec![FlowValue::Bottom; frame_size];
     let states = || {
@@ -914,9 +964,20 @@ fn flow_limit(value: &FlowValue) -> Option<CalleeUnresolvedReason> {
     }
 }
 
+/// Make `copy` equal to `state`, touching only the registers that differ. Most instructions
+/// change one of up to 250.
+fn copy_changed(copy: &mut RegisterState, state: &RegisterState) {
+    copy.resize(state.len(), FlowValue::Bottom);
+    for (copy, value) in copy.iter_mut().zip(state) {
+        if !copy.is_same(value) {
+            copy.clone_from(value);
+        }
+    }
+}
 fn transfer(
     inst: &SemanticInstruction,
     state: &mut RegisterState,
+    before: &mut RegisterState,
     captures: Captures<CaptureValue>,
     frame_size: usize,
 ) {
@@ -924,7 +985,8 @@ fn transfer(
         return;
     }
 
-    let before = state.clone();
+    copy_changed(before, state);
+    let before: &RegisterState = before;
     if let Some(start) = crate::call_frame::runs_functions_from(inst) {
         invalidate_from(
             state,
@@ -991,7 +1053,7 @@ fn transfer(
             if let (Some(dest), Some(source)) =
                 (register_operand(inst, 0), register_operand(inst, 1))
             {
-                let value = get_register(&before, source);
+                let value = get_register(before, source);
                 set_register(state, dest, add_evidence(value, &inst.id));
             }
         }
@@ -1006,10 +1068,10 @@ fn transfer(
                 set_register(state, dest, value);
             }
         }
-        "GETTABLE" => transfer_table_lookup(inst, &before, state, captures, false),
-        "GETTABUP" => transfer_table_lookup(inst, &before, state, captures, false),
-        "SELF" => transfer_table_lookup(inst, &before, state, captures, true),
-        "CALL" => transfer_require(inst, &before, state, frame_size),
+        "GETTABLE" => transfer_table_lookup(inst, before, state, captures, false),
+        "GETTABUP" => transfer_table_lookup(inst, before, state, captures, false),
+        "SELF" => transfer_table_lookup(inst, before, state, captures, true),
+        "CALL" => transfer_require(inst, before, state, frame_size),
         "CLOSURE" => {
             if let (Some(dest), Some(path)) = (register_operand(inst, 0), prototype_operand(inst)) {
                 set_known(state, dest, ValueKind::Closure(path), [inst.id.clone()]);
@@ -1060,48 +1122,42 @@ fn transfer_table_lookup(
     } else {
         CalleeLookupKind::Gettable
     };
-    let receiver = table.into_unshared();
+    let receiver = table;
     let str_segment = match &key_val {
         luad_core::model::ConstantValue::ShortString(s)
         | luad_core::model::ConstantValue::LongString(s) => Some(s.display.clone()),
         _ => None,
     };
-    match (receiver, str_segment) {
-        (
-            UnsharedValue::Known(KnownValue {
-                kind:
-                    ValueKind::SymbolicPath {
-                        basis,
-                        mut segments,
-                    },
-                mut evidence,
-            }),
-            Some(segment),
-        ) => {
-            if segments.len() >= MAX_PATH_SEGMENTS {
-                set_register(
-                    state,
-                    dest,
-                    FlowValue::Unknown(CalleeUnresolvedReason::PathLimit),
-                );
+    let path = match &receiver {
+        FlowValue::Known(known) => match &known.kind {
+            ValueKind::SymbolicPath { basis, segments } => Some((basis, segments, known)),
+            _ => None,
+        },
+        _ => None,
+    };
+    match (path, str_segment) {
+        (Some((basis, segments, known)), Some(segment)) => {
+            // Copied only for a result that holds it.
+            let value = if segments.len() >= MAX_PATH_SEGMENTS {
+                FlowValue::Unknown(CalleeUnresolvedReason::PathLimit)
             } else {
+                let mut segments = segments.clone();
                 segments.push(segment);
+                let mut evidence = known.evidence.clone();
                 evidence.extend(key_load);
                 evidence.insert(inst.id.clone());
-                set_register(
-                    state,
-                    dest,
-                    FlowValue::known(KnownValue {
-                        kind: ValueKind::SymbolicPath { basis, segments },
-                        evidence,
-                    }),
-                );
-            }
+                FlowValue::known(KnownValue {
+                    kind: ValueKind::SymbolicPath {
+                        basis: *basis,
+                        segments,
+                    },
+                    evidence,
+                })
+            };
+            set_register(state, dest, value);
         }
         // The receiver could have been a path or a module, so the key alone is not the answer.
-        (UnsharedValue::Unknown(reason), _) if reason.is_limit() => {
-            set_register(state, dest, FlowValue::Unknown(reason));
-        }
+        _ if flow_limit(&receiver).is_some() => set_register(state, dest, receiver),
         _ => {
             set_register(
                 state,
@@ -1136,27 +1192,30 @@ fn transfer_require(
         })
         .collect();
     let exact_shape = matches!(counts.as_slice(), [(2, false), (2, false)]);
-    let is_require = matches!(
-        get_register(before, base).into_unshared(),
-        UnsharedValue::Known(KnownValue {
-            kind: ValueKind::SymbolicPath {
+    let is_require = match before.get(usize::from(base)) {
+        Some(FlowValue::Known(callee)) => matches!(
+            &callee.kind,
+            ValueKind::SymbolicPath {
                 basis: SymbolicPathBasis::GlobalLabel,
                 segments,
-            },
-            ..
-        }) if matches!(segments.as_slice(), [name] if &**name == "require")
-    );
+            } if matches!(segments.as_slice(), [name] if &**name == "require")
+        ),
+        _ => false,
+    };
     let argument = get_register(before, base.saturating_add(1));
     let limit = flow_limit(&get_register(before, base))
         .or_else(|| flow_limit(&argument).filter(|_| is_require));
     if let (true, Some(reason)) = (exact_shape, limit) {
         set_register(state, base, FlowValue::Unknown(reason));
     } else if exact_shape && is_require {
-        if let UnsharedValue::Known(KnownValue {
-            kind: ValueKind::LiteralString(module),
-            mut evidence,
-        }) = argument.into_unshared()
-        {
+        let argument = match &argument {
+            FlowValue::Known(known) => match &known.kind {
+                ValueKind::LiteralString(module) => Some((module, &known.evidence)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((module, evidence)) = argument {
             let too_long = module.len() > MAX_MODULE_NAME_BYTES;
             let segments: Vec<_> = module
                 .split('.')
@@ -1165,7 +1224,7 @@ fn transfer_require(
                 .take(MAX_PATH_SEGMENTS + 1)
                 .map(|segment| {
                     if segment.len() == module.len() {
-                        Arc::clone(&module)
+                        Arc::clone(module)
                     } else {
                         Arc::from(segment)
                     }
@@ -1182,6 +1241,7 @@ fn transfer_require(
                     FlowValue::Unknown(CalleeUnresolvedReason::PathLimit),
                 );
             } else {
+                let mut evidence = evidence.clone();
                 if let FlowValue::Known(callee) = get_register(before, base) {
                     evidence.extend(callee.evidence.iter().cloned());
                 }
@@ -1278,6 +1338,8 @@ fn collect_final_calls(
     frame_size: usize,
     budget: &EvidenceBudget,
 ) -> Vec<CalleeFact> {
+    // Reused by `transfer`.
+    let mut before = RegisterState::new();
     let mut facts = Vec::new();
     let reachable_pcs: BTreeSet<_> = cfg
         .blocks
@@ -1302,7 +1364,7 @@ fn collect_final_calls(
                     },
                 );
             }
-            transfer(inst, &mut state, captures, frame_size);
+            transfer(inst, &mut state, &mut before, captures, frame_size);
         }
     }
     for inst in instructions.iter().filter(|inst| is_call(inst)) {
@@ -1708,6 +1770,8 @@ pub fn analyze_chunk_callees(chunk: &luad_core::model::Chunk) -> ChunkCalleeAnal
 pub(crate) fn analyze_root_global_stores(
     chunk: &luad_core::model::Chunk,
 ) -> Result<Vec<GlobalStoreFact>, CalleeUnresolvedReason> {
+    // Reused by `transfer`.
+    let mut before = RegisterState::new();
     let proto = &chunk.main_proto;
     let instructions = value_view::lift(&chunk.dialect, proto);
     let cfg = ControlFlowGraph::build(proto, &instructions);
@@ -1758,7 +1822,7 @@ pub(crate) fn analyze_root_global_stores(
                 });
             }
         }
-        transfer(instruction, &mut state, captures, frame_size);
+        transfer(instruction, &mut state, &mut before, captures, frame_size);
         // Callee analysis need not retain the type of a non-callable overwrite.
         // Root export absence does: these two instructions prove non-closures.
         if matches!(instruction.mnemonic.as_str(), "LOADNIL" | "LOADBOOL") {
@@ -1846,6 +1910,8 @@ fn collect_reachable_global_stores(
     budget: &EvidenceBudget,
     GlobalFacts { stores, lookups }: &mut GlobalFacts,
 ) {
+    // Reused by `transfer`.
+    let mut before = RegisterState::new();
     for block in cfg.blocks.iter().filter(|block| block.is_reachable) {
         let mut state = in_states[block.index].clone();
         for &pc in &block.instruction_pcs {
@@ -1872,6 +1938,7 @@ fn collect_reachable_global_stores(
             transfer(
                 instruction,
                 &mut state,
+                &mut before,
                 captures,
                 proto.maxstacksize as usize,
             );
@@ -2182,17 +2249,23 @@ fn derive_child_captures(
 
         let mut captured = captured_variables(instructions, pc);
         for slot in 0..child.upvalues.len().min(MAX_UPVALUES) {
-            let value = captured.next().map_or(
-                CaptureValue::Unknown {
-                    reason: CalleeUnresolvedReason::AmbiguousCapture,
-                },
-                |captured| captured_by_closure(&captured, &derivation),
-            );
-            let value = if budget.keep(value.evidence_len()) {
-                value
+            let limited = CaptureValue::Unknown {
+                reason: CalleeUnresolvedReason::AnalysisLimit,
+            };
+            let captured = captured.next();
+            let value = if budget.is_used_up() {
+                limited
             } else {
-                CaptureValue::Unknown {
-                    reason: CalleeUnresolvedReason::AnalysisLimit,
+                let value = captured.map_or(
+                    CaptureValue::Unknown {
+                        reason: CalleeUnresolvedReason::AmbiguousCapture,
+                    },
+                    |captured| captured_by_closure(&captured, &derivation),
+                );
+                if budget.keep(value.evidence_len()) {
+                    value
+                } else {
+                    limited
                 }
             };
             candidate
@@ -2224,6 +2297,8 @@ struct StateCursor<'a> {
     /// How many instructions of `block` have been applied to `state`.
     applied: usize,
     state: RegisterState,
+    /// Reused by `transfer`.
+    previous: RegisterState,
 }
 
 impl<'a> StateCursor<'a> {
@@ -2243,6 +2318,7 @@ impl<'a> StateCursor<'a> {
             block: usize::MAX,
             applied: 0,
             state: RegisterState::default(),
+            previous: RegisterState::default(),
         }
     }
 
@@ -2255,7 +2331,13 @@ impl<'a> StateCursor<'a> {
         }
         for &pc in &self.cfg.blocks[block].instruction_pcs[self.applied..position] {
             if let Some(instruction) = self.instructions.get(pc) {
-                transfer(instruction, &mut self.state, self.captures, self.frame_size);
+                transfer(
+                    instruction,
+                    &mut self.state,
+                    &mut self.previous,
+                    self.captures,
+                    self.frame_size,
+                );
             }
         }
         self.applied = position;

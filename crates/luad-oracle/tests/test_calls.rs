@@ -1081,7 +1081,7 @@ fn both_zeros_are_one_key() {
             is_inf: false,
         };
     }
-    assert_eq!(expressions(&chunk), [r#"sink({[0] = "b", <more>})"#]);
+    assert_eq!(expressions(&chunk), [r#"sink({[0] = "b"})"#]);
 }
 
 /// `{k = x, f()}` leaves its results in registers, where each is one value.

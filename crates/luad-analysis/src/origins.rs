@@ -45,6 +45,8 @@ const MAX_TABLE_LOOKBACK_STEPS: usize = 20_000_000;
 const MAX_ARGUMENT_NODES: usize = 2_000_000;
 /// Expression nodes and evidence IDs that one file may take to describe tables in others.
 const MAX_NESTED_TABLE_NODES: usize = 1_000_000;
+/// Most keys on the paths of the parameter fields listed for one chunk.
+const MAX_PARAMETER_FIELD_KEYS: usize = 1_000_000;
 
 /// Most arguments of one chunk listed as `analysis-limit` after [`MAX_ARGUMENT_NODES`], so that
 /// a call still lists its arguments. Calls past this report only how many there are.
@@ -469,6 +471,8 @@ struct HeldOrigin {
     expression: Arc<OriginExpression>,
     /// What copying the expression costs, in nodes and evidence IDs.
     cost: usize,
+    /// What comparing the text of its strings costs on top of that. Copies share the text.
+    text_cost: usize,
     /// Whether a table is anywhere in it.
     has_table: bool,
     /// Whether the entries of this list hold a table. False for any other value.
@@ -481,6 +485,13 @@ struct HeldOrigin {
     counts: Option<Arc<OriginExpression>>,
 }
 
+impl HeldOrigin {
+    /// What comparing the expression with another one may cost, in nodes and evidence IDs.
+    fn comparison_cost(&self) -> usize {
+        self.cost + self.text_cost
+    }
+}
+
 impl std::ops::Deref for HeldOrigin {
     type Target = OriginExpression;
 
@@ -490,6 +501,15 @@ impl std::ops::Deref for HeldOrigin {
 }
 
 impl FlowValue {
+    /// Whether both are the same shared value, without comparing what is in it.
+    fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Bottom, Self::Bottom) => true,
+            (Self::Origin(left), Self::Origin(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+
     fn origin(expression: OriginExpression) -> Self {
         Self::table(expression, false)
     }
@@ -502,6 +522,7 @@ impl FlowValue {
         };
         let cost = retained_nodes(&expression);
         Self::Origin(Arc::new(HeldOrigin {
+            text_cost: text_cost(&expression),
             expression: Arc::new(expression),
             cost,
             has_table,
@@ -515,6 +536,7 @@ impl FlowValue {
     fn counter(expression: OriginExpression, counts: Arc<OriginExpression>) -> Self {
         Self::Origin(Arc::new(HeldOrigin {
             cost: retained_nodes(&expression) + retained_nodes(&counts),
+            text_cost: text_cost(&expression) + text_cost(&counts),
             expression: Arc::new(expression),
             has_table: false,
             has_nested_table: false,
@@ -529,6 +551,7 @@ impl FlowValue {
             Self::Origin(held) if held.is_only_copy => Self::Origin(Arc::new(HeldOrigin {
                 expression: Arc::clone(&held.expression),
                 cost: held.cost,
+                text_cost: held.text_cost,
                 has_table: held.has_table,
                 has_nested_table: held.has_nested_table,
                 is_only_copy: false,
@@ -548,6 +571,8 @@ struct ArgumentBudget {
     lookback_steps: Cell<usize>,
     nodes: Cell<usize>,
     nested_nodes: Cell<usize>,
+    /// Keys on the paths of the parameter fields that can still be listed.
+    field_keys: Cell<usize>,
     /// Arguments that can still be listed without their origin once `nodes` runs out.
     placeholders: Cell<usize>,
     /// Whether a limit on the work for a function or the file was reached.
@@ -561,6 +586,7 @@ impl ArgumentBudget {
             lookback_steps: Cell::new(MAX_TABLE_LOOKBACK_STEPS),
             nodes: Cell::new(MAX_ARGUMENT_NODES),
             nested_nodes: Cell::new(MAX_NESTED_TABLE_NODES),
+            field_keys: Cell::new(MAX_PARAMETER_FIELD_KEYS),
             placeholders: Cell::new(MAX_ARGUMENT_PLACEHOLDERS),
             stopped: Cell::new(false),
             work: FileWork::new(),
@@ -583,6 +609,20 @@ impl ArgumentBudget {
             .get()
             .checked_sub(retained_nodes(expression));
         self.nested_nodes.set(left.unwrap_or(0));
+        left.is_some()
+    }
+
+    /// Whether no expression fits any more, so there is no use in building one.
+    fn is_used_up(&self) -> bool {
+        let is_used_up = self.nodes.get() == 0;
+        self.stopped.set(self.stopped.get() || is_used_up);
+        is_used_up
+    }
+
+    /// Whether a parameter field below `path` fits. The arguments don't depend on that.
+    fn keep_field(&self, path: &[OriginLiteral]) -> bool {
+        let left = self.field_keys.get().checked_sub(path.len() + 1);
+        self.field_keys.set(left.unwrap_or(0));
         left.is_some()
     }
 
@@ -694,7 +734,14 @@ fn analyze_proto_tree(
             may_access_parameter_fields(proto, &instructions),
         )
     } else {
-        collect_parameter_fields(proto, &instructions, &cfg, &dataflow.in_states, captures)
+        collect_parameter_fields(
+            proto,
+            &instructions,
+            &cfg,
+            &dataflow.in_states,
+            captures,
+            budget,
+        )
     };
     for fact in &mut parameter_fields {
         if let Some(mnemonic) = value_view::file_mnemonic(dialect, proto, fact.pc) {
@@ -754,6 +801,8 @@ fn run_dataflow(
     captures: Captures<OriginExpression>,
     file_work: &FileWork,
 ) -> DataflowResult {
+    // Reused by `transfer`.
+    let mut before = RegisterState::new();
     let frame_size = usize::from(proto.maxstacksize);
     if frame_size > MAX_REGISTER_WINDOW || exceeds_state_slots(cfg, frame_size) {
         return DataflowResult {
@@ -853,7 +902,14 @@ fn run_dataflow(
                 // `FORLOOP` sets the loop's variable only when it goes round again.
                 let variable = loop_variable_register(instruction)
                     .map(|register| (register, get_register(&state, register)));
-                work.charge(transfer(instruction, &mut state, captures, frame_size));
+                work.charge_step(frame_size);
+                work.charge(transfer(
+                    instruction,
+                    &mut state,
+                    &mut before,
+                    captures,
+                    frame_size,
+                ));
                 if let Some((register, value)) = variable {
                     let mut ended = state.clone();
                     set_register(&mut ended, register, value);
@@ -897,6 +953,9 @@ fn run_dataflow(
         }
         let kept = &out_states[block_index];
         work.charge_compared(states_comparison_cost(&state, kept));
+        if let (Some(next), Some(kept)) = (&skip_state, &skip_states[block_index]) {
+            work.charge_compared(states_comparison_cost(&next.1, &kept.1));
+        }
         if work.exceeded() {
             exhausted = true;
             break;
@@ -950,6 +1009,10 @@ fn run_dataflow(
             }
             if !circulating.is_empty() {
                 pool_evidence(&mut state, &out_states[block_index], &circulating, &work);
+                if work.exceeded() {
+                    exhausted = true;
+                    break;
+                }
             }
             // Widening can restore the state already stored, and then nothing has changed.
             if state == out_states[block_index] && skip_state == skip_states[block_index] {
@@ -1164,7 +1227,7 @@ fn meet_many<'a>(values: impl Iterator<Item = &'a FlowValue>, work: &ValueWork) 
         (FlowValue::Origin(left), FlowValue::Origin(right)) => {
             let one = Arc::ptr_eq(&left.expression, &right.expression);
             if !one {
-                work.charge_compared(left.cost.min(right.cost));
+                work.charge_compared(left.comparison_cost().min(right.comparison_cost()));
             }
             one || same_shape(left, right)
         }
@@ -1192,7 +1255,7 @@ fn meet_many<'a>(values: impl Iterator<Item = &'a FlowValue>, work: &ValueWork) 
         if work.exceeded() {
             break;
         }
-        work.charge_compared(origin.cost);
+        work.charge_compared(origin.comparison_cost());
         cutoff = cutoff.or_else(|| first_cutoff(origin));
         has_conflict = has_conflict || has_control_flow_conflict(origin);
         let known = kinds.iter().position(|(first, _)| same(first, value));
@@ -1231,22 +1294,15 @@ fn meet_value(left: &FlowValue, right: &FlowValue, work: &ValueWork) -> FlowValu
         (FlowValue::Origin(same), FlowValue::Origin(right)) if Arc::ptr_eq(same, right) => {
             left.clone()
         }
-        (FlowValue::Origin(left), FlowValue::Origin(right))
-            if left.expression == right.expression && left.counts == right.counts =>
-        {
-            // Not worth copying: most registers hold the same on every way in.
-            let other_copy = left.is_only_copy && !right.is_only_copy;
-            FlowValue::Origin(Arc::clone(if other_copy { right } else { left }))
-        }
         (FlowValue::Origin(left), FlowValue::Origin(right)) => {
             // The one that may have a copy, if either does.
             let known = if left.is_only_copy { right } else { left };
-            let is_counter = left.counts.is_some() || right.counts.is_some();
-            if !is_counter && Arc::ptr_eq(&left.expression, &right.expression) {
+            let is_same_loop = || left.counts == right.counts;
+            if Arc::ptr_eq(&left.expression, &right.expression) && is_same_loop() {
                 return FlowValue::Origin(Arc::clone(known));
             }
-            work.charge_compared(left.cost + right.cost);
-            if !is_counter && left.expression == right.expression {
+            work.charge_compared(left.comparison_cost() + right.comparison_cost());
+            if left.expression == right.expression && is_same_loop() {
                 return FlowValue::Origin(Arc::clone(known));
             }
             // Either way both are copied from here on.
@@ -1341,11 +1397,22 @@ fn states_comparison_cost(left: &RegisterState, right: &RegisterState) -> usize 
             (FlowValue::Origin(left), FlowValue::Origin(right))
                 if !Arc::ptr_eq(&left.expression, &right.expression) =>
             {
-                left.cost + right.cost
+                left.comparison_cost() + right.comparison_cost()
             }
             _ => 0,
         })
         .sum()
+}
+
+/// Make `copy` equal to `state`, touching only the registers that differ. Most instructions
+/// change one of up to 250.
+fn copy_changed(copy: &mut RegisterState, state: &RegisterState) {
+    copy.resize(state.len(), FlowValue::Bottom);
+    for (copy, value) in copy.iter_mut().zip(state) {
+        if !copy.is_same(value) {
+            copy.clone_from(value);
+        }
+    }
 }
 
 /// Update the registers for one instruction, and return what that cost besides the value of its
@@ -1353,6 +1420,7 @@ fn states_comparison_cost(left: &RegisterState, right: &RegisterState) -> usize 
 fn transfer(
     instruction: &SemanticInstruction,
     state: &mut RegisterState,
+    before: &mut RegisterState,
     captures: Captures<OriginExpression>,
     frame_size: usize,
 ) -> usize {
@@ -1370,7 +1438,8 @@ fn transfer(
 
     note_copies(instruction, state);
     let mut cost = 0;
-    let before = state.clone();
+    copy_changed(before, state);
+    let before: &RegisterState = before;
     invalidate_writes(instruction, state, frame_size);
     if let Some(start) = crate::call_frame::runs_functions_from(instruction) {
         invalidate_from(
@@ -1407,7 +1476,7 @@ fn transfer(
                 set_register(
                     state,
                     destination,
-                    add_evidence(get_register(&before, source), &instruction.id),
+                    add_evidence(get_register(before, source), &instruction.id),
                 );
             }
         }
@@ -1426,7 +1495,7 @@ fn transfer(
                 set_register(
                     state,
                     destination,
-                    add_evidence(get_register(&before, source), &instruction.id),
+                    add_evidence(get_register(before, source), &instruction.id),
                 );
             }
         }
@@ -1451,7 +1520,7 @@ fn transfer(
         "LOADI" | "LOADF" => {
             if let (Some(destination), Some(value)) = (
                 register_operand(instruction, 0),
-                expression_operand(instruction, 1, &before),
+                expression_operand(instruction, 1, before),
             ) {
                 set_register(state, destination, FlowValue::origin(value));
             }
@@ -1539,8 +1608,8 @@ fn transfer(
                 }
             }
         }
-        "GETTABLE" | "GETTABUP" => transfer_gettable(instruction, &before, state, captures, false),
-        "SELF" => transfer_gettable(instruction, &before, state, captures, true),
+        "GETTABLE" | "GETTABUP" => transfer_gettable(instruction, before, state, captures, false),
+        "SELF" => transfer_gettable(instruction, before, state, captures, true),
         "NEWTABLE" => {
             if let Some(destination) = register_operand(instruction, 0) {
                 set_register(
@@ -1576,10 +1645,10 @@ fn transfer(
                 set_register(state, destination, FlowValue::origin(result));
             }
         }
-        "SETLIST" => cost = transfer_setlist(instruction, &before, state, captures),
+        "SETLIST" => cost = transfer_setlist(instruction, before, state, captures),
         "SETTABLE" => {
             let base = register_operand(instruction, 0);
-            cost = invalidate_table_aliases(state, &before, base, instruction, captures);
+            cost = invalidate_table_aliases(state, before, base, instruction, captures);
         }
         // The table may be a copy of any in a register, unless it is the table of globals.
         "SETTABUP" => {
@@ -1589,9 +1658,9 @@ fn transfer(
             }
         }
         "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "POW" | "IDIV" | "BAND" | "BOR" | "BXOR"
-        | "SHL" | "SHR" => transfer_binary(instruction, &before, state),
-        "UNM" | "NOT" | "LEN" | "BNOT" => transfer_unary(instruction, &before, state),
-        "CONCAT" => transfer_concat(instruction, &before, state),
+        | "SHL" | "SHR" => transfer_binary(instruction, before, state),
+        "UNM" | "NOT" | "LEN" | "BNOT" => transfer_unary(instruction, before, state),
+        "CONCAT" => transfer_concat(instruction, before, state),
         // A tail call to a C function goes on with the next instruction.
         "CALL" | "TAILCALL" => {
             cost = invalidate_table_values(state, instruction, captures);
@@ -1602,16 +1671,16 @@ fn transfer(
         _ if value_view::runs_close_methods(instruction) => {
             cost = invalidate_table_values(state, instruction, captures);
         }
-        "FORPREP" => transfer_forprep(instruction, &before, state),
-        "FORLOOP" => cost = transfer_forloop(instruction, &before, state),
+        "FORPREP" => transfer_forprep(instruction, before, state),
+        "FORLOOP" => cost = transfer_forloop(instruction, before, state),
         "TFORLOOP" | "TFORCALL" => {
             // The iterator is a call like any other, and can change tables.
             cost = invalidate_table_values(state, instruction, captures);
-            cost += transfer_tforloop(instruction, &before, state);
+            cost += transfer_tforloop(instruction, before, state);
         }
         _ => {}
     }
-    cost + lost_operands_cost(instruction, &before, state)
+    cost + lost_operands_cost(instruction, before, state)
 }
 
 /// What was copied from the registers an instruction reads for a result that does not hold it,
@@ -2337,10 +2406,10 @@ fn invalidate_table_aliases(
     if aliases.iter().any(may_be_any_copy) {
         return invalidate_table_values(state, instruction, captures);
     }
-    aliases.retain(|alias| contains_table(alias));
-    if aliases.is_empty() {
+    if !base.has_table {
         return 0;
     }
+    aliases.retain(|alias| contains_table(alias));
     let compared = Cell::new(base.cost);
     let is_alias = |part: &OriginExpression| {
         let mut aliases = aliases.iter();
@@ -2676,7 +2745,10 @@ fn collect_parameter_fields(
     cfg: &ControlFlowGraph,
     in_states: &[RegisterState],
     captures: Captures<OriginExpression>,
+    budget: &ArgumentBudget,
 ) -> (Vec<ParameterFieldFact>, bool) {
+    // Reused by `transfer`.
+    let mut before = RegisterState::new();
     if proto.numparams == 0 {
         return (Vec::new(), false);
     }
@@ -2710,12 +2782,19 @@ fn collect_parameter_fields(
                         // call may have made any local unknown, also one that has a parameter.
                         incomplete |= captures.limited || lost.may_be(base);
                     } else if !repeated {
-                        facts.extend(parameter_field_fact(proto, instruction, &state, access));
+                        if let Some(fact) = parameter_field_fact(proto, instruction, &state, access)
+                        {
+                            if budget.keep_field(&fact.base_path) {
+                                facts.push(fact);
+                            } else {
+                                incomplete = true;
+                            }
+                        }
                     }
                 }
                 let reads = access == Some(ParameterFieldAccess::Read);
                 let hides = reads && lost.may_hide(instruction, &state);
-                transfer(instruction, &mut state, captures, frame_size);
+                transfer(instruction, &mut state, &mut before, captures, frame_size);
                 if hides {
                     lost.note_result(instruction, &state);
                 }
@@ -2844,8 +2923,10 @@ fn parameter_field_fact(
     access: ParameterFieldAccess,
 ) -> Option<ParameterFieldFact> {
     let (base_register, key_position) = accessed_base_and_key(instruction, access)?;
-    let base = origin_from_flow(get_register(state, base_register));
-    let (parameter_index, base_path) = parameter_root_path(&base, &proto.path)?;
+    let Some(FlowValue::Origin(base)) = state.get(usize::from(base_register)) else {
+        return None;
+    };
+    let (parameter_index, base_path) = parameter_root_path(base, &proto.path)?;
     let (constant_index, constant) = literal_at(instruction, key_position)?;
     let key = origin_literal(&constant)?;
     let key_id = constant_index
@@ -2885,6 +2966,8 @@ fn collect_calls(
     captures: Captures<OriginExpression>,
     budget: &ArgumentBudget,
 ) -> Vec<CallOriginFact> {
+    // Reused by `transfer`.
+    let mut before = RegisterState::new();
     let mut calls = Vec::new();
     let reachable_pcs: BTreeSet<_> = cfg
         .blocks
@@ -2936,6 +3019,7 @@ fn collect_calls(
             transfer(
                 instruction,
                 &mut state,
+                &mut before,
                 captures,
                 usize::from(proto.maxstacksize),
             );
@@ -3146,31 +3230,36 @@ fn derive_child_captures(
         let candidate = environments.entry(child_index).or_default();
         let mut captured = captured_variables(instructions, pc);
         for slot in 0..child.upvalues.len().min(MAX_UPVALUES) {
-            let value = captured
-                .next()
-                .map(|captured| {
-                    captured_by_closure(
-                        child,
-                        slot as u8,
-                        closure,
-                        own_variables,
-                        &captured,
-                        state,
-                        &later_writes,
-                        parent_captures,
-                        summary,
-                    )
-                })
-                .unwrap_or_else(|| {
-                    unknown(
-                        OriginUnknownReason::AmbiguousCapture,
-                        [StableId::upvalue(child.path.clone(), slot)],
-                    )
-                });
-            let value = if budget.keep(&value) {
-                value
+            let limited = unknown(OriginUnknownReason::AnalysisLimit, []);
+            let captured = captured.next();
+            let value = if budget.is_used_up() {
+                limited
             } else {
-                unknown(OriginUnknownReason::AnalysisLimit, [])
+                let value = captured
+                    .map(|captured| {
+                        captured_by_closure(
+                            child,
+                            slot as u8,
+                            closure,
+                            own_variables,
+                            &captured,
+                            state,
+                            &later_writes,
+                            parent_captures,
+                            summary,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        unknown(
+                            OriginUnknownReason::AmbiguousCapture,
+                            [StableId::upvalue(child.path.clone(), slot)],
+                        )
+                    });
+                if budget.keep(&value) {
+                    value
+                } else {
+                    limited
+                }
             };
             candidate
                 .entry(slot as u8)
@@ -3332,6 +3421,8 @@ struct StateCursor<'a> {
     /// How many instructions of `block` have been applied to `state`.
     applied: usize,
     state: RegisterState,
+    /// Reused by `transfer`.
+    previous: RegisterState,
 }
 
 impl<'a> StateCursor<'a> {
@@ -3351,6 +3442,7 @@ impl<'a> StateCursor<'a> {
             block: usize::MAX,
             applied: 0,
             state: RegisterState::default(),
+            previous: RegisterState::default(),
         }
     }
 
@@ -3363,7 +3455,13 @@ impl<'a> StateCursor<'a> {
         }
         for &pc in &self.cfg.blocks[block].instruction_pcs[self.applied..position] {
             if let Some(instruction) = self.instructions.get(pc) {
-                transfer(instruction, &mut self.state, self.captures, self.frame_size);
+                transfer(
+                    instruction,
+                    &mut self.state,
+                    &mut self.previous,
+                    self.captures,
+                    self.frame_size,
+                );
             }
         }
         self.applied = position;
@@ -3722,6 +3820,33 @@ fn retained_nodes(expression: &OriginExpression) -> usize {
         _ => 0,
     };
     1 + expression.evidence.len() + children
+}
+
+/// What comparing the strings in an expression costs, in nodes. Only strings of a file with long
+/// ones add anything.
+fn text_cost(expression: &OriginExpression) -> usize {
+    let of_key = |key: &OriginLiteral| match key {
+        OriginLiteral::String { value } => value.raw_bytes.len() / BYTES_PER_NODE,
+        _ => 0,
+    };
+    match &expression.kind {
+        OriginExpressionKind::Literal { value, .. } => of_key(value),
+        OriginExpressionKind::Global { name } => name.raw_bytes.len() / BYTES_PER_NODE,
+        OriginExpressionKind::Field { base, key, .. } => of_key(key) + text_cost(base),
+        OriginExpressionKind::Unary { operand, .. } => text_cost(operand),
+        OriginExpressionKind::Binary { left, right, .. } => text_cost(left) + text_cost(right),
+        OriginExpressionKind::Concat { parts }
+        | OriginExpressionKind::Table { entries: parts }
+        | OriginExpressionKind::LoopVariable { over: parts, .. }
+        | OriginExpressionKind::Alternatives { options: parts } => {
+            parts.iter().map(text_cost).sum()
+        }
+        OriginExpressionKind::TableLiteral { fields, .. } => fields
+            .iter()
+            .map(|field| of_key(&field.key) + text_cost(&field.value))
+            .sum(),
+        _ => 0,
+    }
 }
 
 /// What a loop goes over where two ways into it meet, as when an outer loop comes back to it.
