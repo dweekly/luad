@@ -156,6 +156,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - `export` and `query --input-list` say when a file is empty or is LuaJIT bytecode, and tell
   you to list the files when they find a folder. `convert` counts the LuaJIT files
   in a folder.
+- `convert` says when an OpenWrt or TP-Link file stores whole numbers as floats though they
+  fit an integer, like `1.0`. The standard format stores them like `1`, so a decompiler can
+  show them that way.
 
 ## 0.6.0 — 2026-12-24
 
