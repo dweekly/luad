@@ -27,13 +27,19 @@ const MAX_REGISTER_WINDOW: usize = 256;
 const MAX_TRANSFER_STEPS: usize = 1_000_000;
 /// Looking at a node costs much less than building one.
 const NODES_LOOKED_AT_PER_WORK: usize = 16;
+/// Going through two equal expressions side by side costs less still.
+const NODES_MATCHED_PER_WORK: usize = 64;
 const MAX_ALTERNATIVES: usize = 8;
 /// Instructions one file may have looked back over to describe tables passed to calls.
 const MAX_TABLE_LOOKBACK_STEPS: usize = 20_000_000;
-/// Expression nodes and evidence IDs one file may keep for the arguments of its calls.
+/// Expression nodes and evidence IDs one file may keep for the arguments of its calls. Long
+/// strings count too, because every argument is printed with all of its text.
 const MAX_ARGUMENT_NODES: usize = 2_000_000;
-/// Most keys on the paths of the parameter fields listed for one chunk.
+/// Most keys on the paths of the parameter fields listed for one chunk. A long key counts more.
 const MAX_PARAMETER_FIELD_KEYS: usize = 1_000_000;
+/// Evidence IDs of one function's values that may be looked up among the reads whose result a
+/// limit left unknown.
+const MAX_LOST_FIELD_LOOKUPS: usize = 2_000_000;
 
 /// Most arguments of one chunk listed as `analysis-limit` after [`MAX_ARGUMENT_NODES`], so that
 /// a call still lists its arguments. Calls past this report only how many there are.
@@ -385,11 +391,20 @@ struct HeldOrigin {
     expression: Arc<OriginExpression>,
     /// What copying the expression costs, in nodes and evidence IDs.
     cost: usize,
+    /// What comparing the text of its strings costs on top of that. Copies share the text.
+    text_cost: usize,
     /// Whether a table is anywhere in it.
     has_table: bool,
     /// Whether it is a table that no instruction has read from this register since it was made,
     /// except to fill it. Then no other register holds the table or anything made from it.
     is_only_copy: bool,
+}
+
+impl HeldOrigin {
+    /// What comparing the expression with another one may cost, in nodes and evidence IDs.
+    fn comparison_cost(&self) -> usize {
+        self.cost + self.text_cost
+    }
 }
 
 impl std::ops::Deref for HeldOrigin {
@@ -418,6 +433,7 @@ impl FlowValue {
         let has_table = contains_table(&expression);
         let cost = retained_nodes(&expression);
         Self::Origin(Arc::new(HeldOrigin {
+            text_cost: text_cost(&expression),
             expression: Arc::new(expression),
             cost,
             has_table,
@@ -463,6 +479,14 @@ impl ArgumentBudget {
         self.charge(&self.nodes, retained_nodes(expression))
     }
 
+    /// `keep` for an argument, which is printed with all of its text.
+    fn keep_argument(&self, expression: &OriginExpression) -> bool {
+        self.charge(
+            &self.nodes,
+            retained_nodes(expression) + text_cost(expression),
+        )
+    }
+
     /// Whether no expression fits any more, so there is no use in building one.
     fn is_used_up(&self) -> bool {
         let is_used_up = self.nodes.get() == 0;
@@ -470,9 +494,12 @@ impl ArgumentBudget {
         is_used_up
     }
 
-    /// Whether a parameter field below `path` fits. The arguments don't depend on that.
-    fn keep_field(&self, path: &[OriginLiteral]) -> bool {
-        let left = self.field_keys.get().checked_sub(path.len() + 1);
+    /// Whether a parameter field fits, with the text of the keys that lead to it. The arguments
+    /// don't depend on that.
+    fn keep_field(&self, fact: &ParameterFieldFact) -> bool {
+        let keys = fact.base_path.iter().chain([&fact.key]);
+        let cost = keys.map(|key| 1 + literal_text_cost(key)).sum();
+        let left = self.field_keys.get().checked_sub(cost);
         self.field_keys.set(left.unwrap_or(0));
         left.is_some()
     }
@@ -859,6 +886,28 @@ fn pool_evidence(
     }
 }
 
+/// Numbers for expressions, the same for those that are equal apart from their evidence.
+#[derive(Default)]
+struct Shapes<'a>(Vec<&'a HeldOrigin>);
+
+impl<'a> Shapes<'a> {
+    /// Means nothing once `work` is used up.
+    fn find(&mut self, value: &'a HeldOrigin, work: &ValueWork) -> usize {
+        let known = self.0.iter().position(|known| {
+            if work.exceeded() || Arc::ptr_eq(&known.expression, &value.expression) {
+                return true;
+            }
+            let compared = known.comparison_cost().min(value.comparison_cost());
+            work.charge(compared / NODES_MATCHED_PER_WORK);
+            same_shape(known, value)
+        });
+        known.unwrap_or_else(|| {
+            self.0.push(value);
+            self.0.len() - 1
+        })
+    }
+}
+
 /// The groups of two or more registers whose values reach each other.
 ///
 /// Every instruction that copies a value adds itself to the evidence, so one register's value
@@ -867,15 +916,24 @@ fn pool_evidence(
 fn circles(held: &[(usize, Arc<HeldOrigin>, &HeldOrigin)], work: &ValueWork) -> Vec<Vec<usize>> {
     let mut reached_by: Vec<Vec<usize>> = Vec::with_capacity(held.len());
     let mut reaches: Vec<Vec<usize>> = vec![Vec::new(); held.len()];
+    let mut shapes = Shapes::default();
+    let shapes: Vec<(usize, usize)> = held
+        .iter()
+        .map(|(_, next, prior)| (shapes.find(next, work), shapes.find(prior, work)))
+        .collect();
     for (to, (_, next, _)) in held.iter().enumerate() {
         let sources: Vec<usize> = held
             .iter()
             .enumerate()
             .filter(|(from, (_, _, prior))| {
-                *from != to
-                    && next.evidence.len() >= prior.evidence.len()
-                    && includes(&next.evidence, &prior.evidence)
-                    && same_shape(next, prior)
+                let may_reach = *from != to
+                    && !work.exceeded()
+                    && shapes[to].0 == shapes[*from].1
+                    && next.evidence.len() >= prior.evidence.len();
+                may_reach && {
+                    work.charge(next.evidence.len() / NODES_MATCHED_PER_WORK);
+                    includes(&next.evidence, &prior.evidence)
+                }
             })
             .map(|(from, _)| from)
             .collect();
@@ -988,7 +1046,7 @@ fn meet_many<'a>(values: impl Iterator<Item = &'a FlowValue>, work: &ValueWork) 
         (FlowValue::Origin(left), FlowValue::Origin(right)) => {
             let one = Arc::ptr_eq(&left.expression, &right.expression);
             if !one {
-                work.charge_compared(left.cost.min(right.cost));
+                work.charge_compared(left.comparison_cost().min(right.comparison_cost()));
             }
             one || same_shape(left, right)
         }
@@ -1016,7 +1074,7 @@ fn meet_many<'a>(values: impl Iterator<Item = &'a FlowValue>, work: &ValueWork) 
         if work.exceeded() {
             break;
         }
-        work.charge_compared(origin.cost);
+        work.charge_compared(origin.comparison_cost());
         cutoff = cutoff.or_else(|| first_cutoff(origin));
         has_conflict = has_conflict || has_control_flow_conflict(origin);
         let known = kinds.iter().position(|(first, _)| same(first, value));
@@ -1061,7 +1119,7 @@ fn meet_value(left: &FlowValue, right: &FlowValue, work: &ValueWork) -> FlowValu
             if Arc::ptr_eq(&left.expression, &right.expression) {
                 return FlowValue::Origin(Arc::clone(known));
             }
-            work.charge_compared(left.cost + right.cost);
+            work.charge_compared(left.comparison_cost() + right.comparison_cost());
             if left.expression == right.expression {
                 return FlowValue::Origin(Arc::clone(known));
             }
@@ -1140,7 +1198,7 @@ fn meet_value(left: &FlowValue, right: &FlowValue, work: &ValueWork) -> FlowValu
     }
 }
 
-/// Most nodes and evidence IDs looked at to compare the registers of two states.
+/// Most nodes, evidence IDs and text looked at to compare the registers of two states.
 fn states_comparison_cost(left: &RegisterState, right: &RegisterState) -> usize {
     let slots = left.iter().zip(right);
     slots
@@ -1148,7 +1206,7 @@ fn states_comparison_cost(left: &RegisterState, right: &RegisterState) -> usize 
             (FlowValue::Origin(left), FlowValue::Origin(right))
                 if !Arc::ptr_eq(&left.expression, &right.expression) =>
             {
-                left.cost + right.cost
+                left.comparison_cost() + right.comparison_cost()
             }
             _ => 0,
         })
@@ -1836,7 +1894,7 @@ fn invalidate_table_aliases(
         return 0;
     }
     aliases.retain(|alias| contains_table(alias));
-    let looked_at = Cell::new(base.cost);
+    let looked_at = Cell::new(base.comparison_cost());
     let nodes = expression_size(base).1;
     let is_alias = |part: &OriginExpression| {
         looked_at.set(looked_at.get() + 1);
@@ -2174,7 +2232,7 @@ fn collect_parameter_fields(
                     } else if !repeated {
                         if let Some(fact) = parameter_field_fact(proto, instruction, &state, access)
                         {
-                            if budget.keep_field(&fact.base_path) {
+                            if budget.keep_field(&fact) {
                                 facts.push(fact);
                             } else {
                                 incomplete = true;
@@ -2206,6 +2264,8 @@ struct LostFields<'a> {
     /// Captured values that a limit left unknown. One may be the key of a field.
     captures: BTreeSet<StableId>,
     reads: BTreeSet<StableId>,
+    /// How many more IDs may be looked up in `reads`.
+    lookups_left: Cell<usize>,
 }
 
 impl<'a> LostFields<'a> {
@@ -2220,6 +2280,7 @@ impl<'a> LostFields<'a> {
             owner: &proto.path,
             captures: limited,
             reads: BTreeSet::new(),
+            lookups_left: Cell::new(MAX_LOST_FIELD_LOOKUPS),
         }
     }
 
@@ -2253,8 +2314,14 @@ impl<'a> LostFields<'a> {
         }
     }
 
+    /// Whether the value may come from one of the reads. It may once no lookups are left.
     fn may_be(&self, value: &OriginExpression) -> bool {
-        value.evidence.iter().any(|id| self.reads.contains(id))
+        if self.reads.is_empty() {
+            return false;
+        }
+        let left = self.lookups_left.get().checked_sub(value.evidence.len());
+        self.lookups_left.set(left.unwrap_or(0));
+        left.is_none() || value.evidence.iter().any(|id| self.reads.contains(id))
     }
 }
 
@@ -2489,7 +2556,7 @@ fn call_fact(
                     .unwrap_or_else(|| origin_from_flow(get_register(state, register))),
                 Err(reason) => unknown(*reason, [instruction.id.clone()]),
             };
-            budget.keep(&origin).then_some(origin)
+            budget.keep_argument(&origin).then_some(origin)
         };
         let origin = match described {
             Some(origin) => origin,
@@ -3080,6 +3147,40 @@ fn expression_size(expression: &OriginExpression) -> (usize, usize) {
             (depth.saturating_add(1), nodes)
         }
         _ => (1, 1),
+    }
+}
+
+/// Bytes of a string that take about as long to compare as one node, and that make about as much
+/// output.
+const BYTES_PER_NODE: usize = 32;
+
+fn literal_text_cost(literal: &OriginLiteral) -> usize {
+    match literal {
+        OriginLiteral::String { value } => value.raw_bytes.len() / BYTES_PER_NODE,
+        _ => 0,
+    }
+}
+
+/// What comparing or printing the strings in an expression costs, in nodes. Only strings of a
+/// file with long ones add anything.
+fn text_cost(expression: &OriginExpression) -> usize {
+    let of_key = literal_text_cost;
+    match &expression.kind {
+        OriginExpressionKind::Literal { value, .. } => of_key(value),
+        OriginExpressionKind::Global { name } => name.raw_bytes.len() / BYTES_PER_NODE,
+        OriginExpressionKind::Field { base, key, .. } => of_key(key) + text_cost(base),
+        OriginExpressionKind::Unary { operand, .. } => text_cost(operand),
+        OriginExpressionKind::Binary { left, right, .. } => text_cost(left) + text_cost(right),
+        OriginExpressionKind::Concat { parts }
+        | OriginExpressionKind::Table { entries: parts }
+        | OriginExpressionKind::Alternatives { options: parts } => {
+            parts.iter().map(text_cost).sum()
+        }
+        OriginExpressionKind::TableLiteral { fields, .. } => fields
+            .iter()
+            .map(|field| of_key(&field.key) + text_cost(&field.value))
+            .sum(),
+        _ => 0,
     }
 }
 

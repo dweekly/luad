@@ -261,7 +261,8 @@ impl TableScan {
             Some(FlowValue::Origin(held)) => held.cost / NODES_LOOKED_AT_PER_WORK,
             _ => 0,
         };
-        key + value
+        // The key is compared with those of the fields that hold a table one by one.
+        key * (1 + self.nested.len()) + value
     }
 
     fn pass(

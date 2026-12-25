@@ -612,11 +612,41 @@ fn value_cost(value: &FlowValue) -> usize {
     }
 }
 
+/// Bytes of text that take about as long to compare as one evidence ID, and that make about as
+/// much output.
+const TEXT_COMPARED_PER_EVIDENCE: usize = 32;
+
+fn text_len(kind: &ValueKind) -> usize {
+    match kind {
+        ValueKind::LiteralString(text) => text.len(),
+        ValueKind::SymbolicPath { segments, .. } => segments.iter().map(|text| text.len()).sum(),
+        ValueKind::LookupLabel {
+            key:
+                luad_core::model::ConstantValue::ShortString(key)
+                | luad_core::model::ConstantValue::LongString(key),
+            ..
+        } => key.raw_bytes.len(),
+        _ => 0,
+    }
+}
+
+/// What listing a call with this target costs, in evidence IDs.
+fn listing_cost(value: &FlowValue) -> usize {
+    match value {
+        FlowValue::Known(known) => {
+            known.evidence.len() + text_len(&known.kind) / TEXT_COMPARED_PER_EVIDENCE
+        }
+        _ => 0,
+    }
+}
+
 /// Most evidence IDs looked at to compare two values, or nothing if they are one value.
 fn comparison_cost(left: &FlowValue, right: &FlowValue) -> usize {
     match (left, right) {
         (FlowValue::Known(left), FlowValue::Known(right)) if !Arc::ptr_eq(left, right) => {
-            left.evidence.len() + right.evidence.len()
+            left.evidence.len()
+                + right.evidence.len()
+                + text_len(&left.kind).min(text_len(&right.kind)) / TEXT_COMPARED_PER_EVIDENCE
         }
         _ => 0,
     }
@@ -1312,7 +1342,7 @@ fn collect_final_calls(
             if is_call(inst) {
                 let callee = register_operand(inst, 0).unwrap_or(0);
                 facts.push(
-                    if budget.keep(get_register(&state, callee).evidence_len()) {
+                    if budget.keep(listing_cost(&get_register(&state, callee))) {
                         fact_from_state(proto_path, inst, &state)
                     } else {
                         fact_with_reason(proto_path, inst, CalleeUnresolvedReason::AnalysisLimit)
