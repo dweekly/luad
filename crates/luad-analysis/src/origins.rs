@@ -430,7 +430,8 @@ enum FlowValue {
 /// The expression in a register, with what table writes ask of every register.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HeldOrigin {
-    expression: OriginExpression,
+    /// Shared on its own, so that a note about it can change without a copy.
+    expression: Arc<OriginExpression>,
     /// Whether a table is anywhere in it.
     has_table: bool,
     /// Whether the entries of this list hold a table. False for any other value.
@@ -460,11 +461,23 @@ impl FlowValue {
             _ => false,
         };
         Self::Origin(Arc::new(HeldOrigin {
-            expression,
+            expression: Arc::new(expression),
             has_table,
             has_nested_table,
             is_only_copy,
         }))
+    }
+
+    /// The same value, once another register may hold the table as well.
+    fn with_other_copies(&self) -> Self {
+        match self {
+            Self::Origin(held) if held.is_only_copy => Self::Origin(Arc::new(HeldOrigin {
+                expression: Arc::clone(&held.expression),
+                is_only_copy: false,
+                ..**held
+            })),
+            _ => self.clone(),
+        }
     }
 
     fn is_only_copy(&self) -> bool {
@@ -834,7 +847,7 @@ fn pool_evidence(
         })
         .collect();
     for members in circles(&held, work) {
-        let mut value = held[members[0]].1.expression.clone();
+        let mut value = OriginExpression::clone(&held[members[0]].1.expression);
         for &member in &members {
             union_expression_evidence(&mut value, &held[member].1);
             union_expression_evidence(&mut value, held[member].2);
@@ -1018,7 +1031,7 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
         }
         (FlowValue::Origin(left), FlowValue::Origin(right)) => {
             if let Some(merged) = merge_equal(left, right) {
-                if merged != left.expression {
+                if merged != *left.expression {
                     return FlowValue::origin(merged);
                 }
                 if left.is_only_copy && !right.is_only_copy {
@@ -1358,7 +1371,7 @@ fn note_copies(instruction: &SemanticInstruction, state: &mut RegisterState) {
         let slots = state.iter_mut().zip(0..=u8::MAX).skip(usize::from(start));
         for (slot, register) in slots.take_while(|(_, register)| *register <= end) {
             if slot.is_only_copy() && Some(register) != filled {
-                *slot = FlowValue::origin(origin_from_flow(slot.clone()));
+                *slot = slot.with_other_copies();
             }
         }
     }
@@ -1778,7 +1791,8 @@ fn invalidate_table_aliases(
 
 /// Forget the tables of every register that `may_change` selects, but keep the entries of a
 /// list that only its own register refers to. Tables inside such a list can still change.
-/// Returns how many expression nodes were looked at, with those of new values counted in full.
+/// Returns how many expression nodes were looked at, with those of copied values counted in
+/// full.
 fn forget_tables_in_registers(
     state: &mut RegisterState,
     may_change: &dyn Fn(&OriginExpression) -> bool,
@@ -1814,7 +1828,15 @@ fn forget_tables_in_registers(
         if !changes {
             continue;
         }
-        let mut rewritten = origin.expression.clone();
+        if !is_private && may_change(origin) {
+            *value = FlowValue::origin(unknown(
+                OriginUnknownReason::UnsupportedValue,
+                [instruction.id.clone()],
+            ));
+            continue;
+        }
+        looked_at.set(looked_at.get() + retained_nodes(origin) * NODES_LOOKED_AT_PER_WORK);
+        let mut rewritten = OriginExpression::clone(origin);
         match &mut rewritten.kind {
             OriginExpressionKind::Table { entries } if is_private => {
                 for entry in entries {
@@ -1825,7 +1847,6 @@ fn forget_tables_in_registers(
                 forget_tables(&mut rewritten, &may_change, instruction);
             }
         }
-        looked_at.set(looked_at.get() + retained_nodes(&rewritten) * NODES_LOOKED_AT_PER_WORK);
         *value = FlowValue::table(rewritten, is_private);
     }
     looked_at.get()
@@ -2697,7 +2718,7 @@ fn hidden_base<'a>(
     let (base_register, key_position) = accessed_base_and_key(instruction, access)?;
     constant_at(instruction, key_position)?;
     match state.get(usize::from(base_register)) {
-        Some(FlowValue::Origin(base)) => first_cutoff(base).map(|_| &base.expression),
+        Some(FlowValue::Origin(base)) => first_cutoff(base).map(|_| &*base.expression),
         _ => None,
     }
 }
@@ -3528,6 +3549,9 @@ fn same_shape(left: &OriginExpression, right: &OriginExpression) -> bool {
     shapes_match(left, right, &Cell::new(0))
 }
 
+/// Bytes of a string that take about as long to compare as one node.
+const BYTES_PER_NODE: usize = 32;
+
 /// `same_shape`, adding the number of nodes compared to `compared`.
 fn shapes_match(left: &OriginExpression, right: &OriginExpression, compared: &Cell<usize>) -> bool {
     compared.set(compared.get() + 1);
@@ -3609,7 +3633,27 @@ fn shapes_match(left: &OriginExpression, right: &OriginExpression, compared: &Ce
                 && shapes_match(left_right, right_right, compared)
         }
         // Every remaining kind is a leaf, whose evidence is outside its `kind`.
-        (left, right) => left == right,
+        (left, right) => {
+            if let (
+                OriginExpressionKind::Global { name },
+                OriginExpressionKind::Global { name: other },
+            )
+            | (
+                OriginExpressionKind::Literal {
+                    value: OriginLiteral::String { value: name },
+                    ..
+                },
+                OriginExpressionKind::Literal {
+                    value: OriginLiteral::String { value: other },
+                    ..
+                },
+            ) = (left, right)
+            {
+                let bytes = name.raw_bytes.len().min(other.raw_bytes.len());
+                compared.set(compared.get() + bytes / BYTES_PER_NODE);
+            }
+            left == right
+        }
     }
 }
 
@@ -3721,7 +3765,7 @@ fn add_evidence(value: FlowValue, evidence: &StableId) -> FlowValue {
         FlowValue::Origin(expression) => match expression.evidence.binary_search(evidence) {
             Ok(_) => FlowValue::Origin(expression),
             Err(_) => FlowValue::origin(add_expression_evidence(
-                Arc::unwrap_or_clone(expression).expression,
+                Arc::unwrap_or_clone(Arc::unwrap_or_clone(expression).expression),
                 [evidence.clone()],
             )),
         },
@@ -3731,7 +3775,7 @@ fn add_evidence(value: FlowValue, evidence: &StableId) -> FlowValue {
 
 fn origin_from_flow(value: FlowValue) -> OriginExpression {
     match value {
-        FlowValue::Origin(origin) => Arc::unwrap_or_clone(origin).expression,
+        FlowValue::Origin(origin) => Arc::unwrap_or_clone(Arc::unwrap_or_clone(origin).expression),
         FlowValue::Bottom => unknown(OriginUnknownReason::MissingDefinition, []),
     }
 }
