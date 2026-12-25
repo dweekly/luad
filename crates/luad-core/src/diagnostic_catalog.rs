@@ -142,6 +142,13 @@ pub const DIAGNOSTIC_ENTRIES: &[StaticDiagnosticDescriptor] = &[
         suggested_action: "Inspect the chunk with `luad disasm`; a Lua compiler emits one CLOSURE for each function, so the file was altered or generated.",
     },
     StaticDiagnosticDescriptor {
+        code: "CORE-LIMIT-006",
+        severity: Severity::Error,
+        category: DiagnosticCategory::Parse,
+        semantics: "The chunk's functions, instructions, constants, upvalues and debug entries need more memory than the reader safety limit.",
+        suggested_action: "Inspect the file for functions with very many empty constants or debug entries, which no ordinary program needs.",
+    },
+    StaticDiagnosticDescriptor {
         code: "CORE-OVERFLOW-001",
         severity: Severity::Error,
         category: DiagnosticCategory::Parse,

@@ -155,6 +155,71 @@ fn read_constant_text(reader: &mut SafeReader, id: &StableId) -> Result<Vec<u8>,
     }
 }
 
+/// Read `k_size` constants. Apart from the functions, so that nested ones need less stack.
+fn load_constants(
+    reader: &mut SafeReader,
+    proto_path: &ProtoPath,
+    k_size: usize,
+) -> Result<Vec<Constant>, Diagnostic> {
+    let mut constants = Vec::with_capacity(reader.safe_capacity(k_size, 1));
+    for k_idx in 0..k_size {
+        let k_pos = reader.position();
+        let k_cursor = reader.cursor_offset();
+        let tag = reader.read_u8()?;
+        let const_id = StableId::constant(proto_path.clone(), k_idx);
+
+        let value = match tag {
+            LUA_VNIL => ConstantValue::Nil,
+            LUA_VFALSE => ConstantValue::Boolean(false),
+            LUA_VTRUE => ConstantValue::Boolean(true),
+            LUA_VNUMINT => {
+                let val = reader.read_i64()?;
+                ConstantValue::Integer {
+                    val,
+                    raw_hex: reader.hex(&val.to_le_bytes())?,
+                }
+            }
+            LUA_VNUMFLT => {
+                let val = reader.read_f64()?;
+                ConstantValue::Float {
+                    val,
+                    raw_hex: reader.hex(&val.to_le_bytes())?,
+                    is_nan: val.is_nan(),
+                    is_inf: val.is_infinite(),
+                }
+            }
+            LUA_VSHRSTR => {
+                let raw = read_constant_text(reader, &const_id)?;
+                ConstantValue::ShortString(reader.lua_string(&raw)?)
+            }
+            LUA_VLNGSTR => {
+                let raw = read_constant_text(reader, &const_id)?;
+                ConstantValue::LongString(reader.lua_string(&raw)?)
+            }
+            unknown => {
+                let diag = Diagnostic::error(
+                    "L54-CONST-002",
+                    DiagnosticCategory::Parse,
+                    const_id.clone(),
+                    format!("Unknown constant tag: 0x{unknown:02x}"),
+                )
+                .with_source(SourceLocation::new(k_pos, &[unknown]));
+                reader.record_diagnostic(diag.clone())?;
+                return Err(diag);
+            }
+        };
+
+        let source = reader.source_of::<Constant>(k_cursor)?;
+        constants.push(Constant {
+            id: const_id,
+            index: k_idx,
+            value,
+            source,
+        });
+    }
+    Ok(constants)
+}
+
 /// Recursively decode a Lua 5.4 function prototype.
 pub fn decode_proto_lua54(
     reader: &mut SafeReader,
@@ -168,7 +233,8 @@ pub fn decode_proto_lua54(
     // source name string
     let (source_name_bytes, _) = reader.read_string_lua54()?;
     let source_name = source_name_bytes
-        .map(|b| LuaString::from_bytes(&b))
+        .map(|b| reader.lua_string(&b))
+        .transpose()?
         .or_else(|| parent_source.cloned());
 
     // line defined & last line defined (varints)
@@ -202,14 +268,15 @@ pub fn decode_proto_lua54(
 
     let mut instructions = Vec::with_capacity(reader.safe_capacity(code_size, 4));
     for pc in 0..code_size {
+        let inst_cursor = reader.cursor_offset();
         let word = reader.read_u32()?;
         instructions.push(InstructionWord {
             id: StableId::instruction(proto_path.clone(), pc),
             pc,
             raw_word: word,
             standard_opcode: None,
-            raw_hex: hex::encode(word.to_le_bytes()),
-            source: reader.last_read(4)?,
+            raw_hex: reader.hex(&word.to_le_bytes())?,
+            source: reader.source_of::<InstructionWord>(inst_cursor)?,
         });
     }
 
@@ -229,62 +296,7 @@ pub fn decode_proto_lua54(
         return Err(diag);
     }
 
-    let mut constants = Vec::with_capacity(reader.safe_capacity(k_size, 1));
-    for k_idx in 0..k_size {
-        let k_pos = reader.position();
-        let k_cursor = reader.cursor_offset();
-        let tag = reader.read_u8()?;
-        let const_id = StableId::constant(proto_path.clone(), k_idx);
-
-        let value = match tag {
-            LUA_VNIL => ConstantValue::Nil,
-            LUA_VFALSE => ConstantValue::Boolean(false),
-            LUA_VTRUE => ConstantValue::Boolean(true),
-            LUA_VNUMINT => {
-                let val = reader.read_i64()?;
-                ConstantValue::Integer {
-                    val,
-                    raw_hex: hex::encode(val.to_le_bytes()),
-                }
-            }
-            LUA_VNUMFLT => {
-                let val = reader.read_f64()?;
-                ConstantValue::Float {
-                    val,
-                    raw_hex: hex::encode(val.to_le_bytes()),
-                    is_nan: val.is_nan(),
-                    is_inf: val.is_infinite(),
-                }
-            }
-            LUA_VSHRSTR => {
-                let raw = read_constant_text(reader, &const_id)?;
-                ConstantValue::ShortString(LuaString::from_bytes(&raw))
-            }
-            LUA_VLNGSTR => {
-                let raw = read_constant_text(reader, &const_id)?;
-                ConstantValue::LongString(LuaString::from_bytes(&raw))
-            }
-            unknown => {
-                let diag = Diagnostic::error(
-                    "L54-CONST-002",
-                    DiagnosticCategory::Parse,
-                    const_id.clone(),
-                    format!("Unknown constant tag: 0x{unknown:02x}"),
-                )
-                .with_source(SourceLocation::new(k_pos, &[unknown]));
-                reader.record_diagnostic(diag.clone())?;
-                return Err(diag);
-            }
-        };
-
-        let source = reader.source_since(k_cursor)?;
-        constants.push(Constant {
-            id: const_id,
-            index: k_idx,
-            value,
-            source,
-        });
-    }
+    let constants = load_constants(reader, proto_path, k_size)?;
 
     // 4. Upvalues vector
     let (upvalues_size_val, upvalues_size_loc) = reader.read_varint_lua54()?;
@@ -308,7 +320,7 @@ pub fn decode_proto_lua54(
         let instack = reader.read_u8()?;
         let idx = reader.read_u8()?;
         let kind = reader.read_u8()?;
-        let source = reader.source_since(u_cursor)?;
+        let source = reader.source_of::<UpvalueDesc>(u_cursor)?;
 
         upvalues.push(UpvalueDesc {
             id: StableId::upvalue(proto_path.clone(), u_idx),
@@ -353,6 +365,7 @@ pub fn decode_proto_lua54(
     let (lineinfo_size_val, _) = reader.read_varint_lua54()?;
     let lineinfo_size = lineinfo_size_val as usize;
     let line_info_bytes = reader.read_exact(lineinfo_size)?;
+    reader.charge_memory(lineinfo_size)?;
     let line_info = line_info_bytes.to_vec();
 
     // Absolute line info
@@ -363,7 +376,7 @@ pub fn decode_proto_lua54(
         let abs_cursor = reader.cursor_offset();
         let (pc_val, _) = reader.read_varint_lua54()?;
         let (line_val, _) = reader.read_varint_lua54()?;
-        let source = reader.source_since(abs_cursor)?;
+        let source = reader.source_of::<AbsLineInfo>(abs_cursor)?;
         abs_line_info.push(AbsLineInfo {
             pc: pc_val as usize,
             line: line_val as usize,
@@ -380,11 +393,10 @@ pub fn decode_proto_lua54(
         let (varname_bytes, _) = reader.read_string_lua54()?;
         let (startpc_val, _) = reader.read_varint_lua54()?;
         let (endpc_val, _) = reader.read_varint_lua54()?;
-        let source = reader.source_since(loc_cursor)?;
+        let source = reader.source_of::<LocalVar>(loc_cursor)?;
 
-        let varname = varname_bytes
-            .map(|b| LuaString::from_bytes(&b))
-            .unwrap_or_else(|| LuaString::from_bytes(b"?"));
+        let varname =
+            varname_bytes.map_or_else(|| reader.lua_string(b"?"), |b| reader.lua_string(&b))?;
 
         loc_vars.push(LocalVar {
             id: StableId::local(proto_path.clone(), l_idx),
@@ -402,14 +414,15 @@ pub fn decode_proto_lua54(
     let mut upvalue_names = Vec::with_capacity(reader.safe_capacity(upvalnames_size, 1));
     for u_idx in 0..upvalnames_size {
         let (name_bytes, _) = reader.read_string_lua54()?;
-        let name_opt = name_bytes.map(|b| LuaString::from_bytes(&b));
+        let name_opt = name_bytes.map(|b| reader.lua_string(&b)).transpose()?;
         if let Some(upval) = upvalues.get_mut(u_idx) {
             upval.name = name_opt.clone();
         }
+        reader.charge_memory(size_of::<Option<LuaString>>())?;
         upvalue_names.push(name_opt);
     }
 
-    let source = reader.source_since(start_cursor)?;
+    let source = reader.source_of::<Prototype>(start_cursor)?;
 
     Ok(Prototype {
         id,
