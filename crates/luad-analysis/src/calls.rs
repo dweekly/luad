@@ -177,6 +177,11 @@ fn find_shapes(proto: &Prototype, shapes: &mut Shapes) {
             (*role == Lua51PhysicalRole::Instruction).then_some(word)
         })
         .collect();
+    // See `call_frame::can_lose_stack_top`.
+    let keeps_registers = !words
+        .iter()
+        .flatten()
+        .any(|word| word.opcode == Some(Op::TailCall) && word.c != 0);
     let sources = jump_sources(&words);
     let mut lookups: Vec<Lookup> = Vec::new();
     for (pc, word) in words.iter().enumerate() {
@@ -191,6 +196,7 @@ fn find_shapes(proto: &Prototype, shapes: &mut Shapes) {
         let is_call = matches!(word.opcode, Some(Op::Call | Op::TailCall));
         let id = || StableId::instruction(proto.path.clone(), pc);
         let is_method = is_call
+            && keeps_registers
             && lookups
                 .iter()
                 .any(|lookup| lookup.register == word.a && lookup.last_source < pc);
