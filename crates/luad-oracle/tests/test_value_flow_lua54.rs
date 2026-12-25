@@ -339,10 +339,8 @@ fn changed_instructions_are_described_as_lua_runs_them() {
     // Without a round, the loop's variable was never set.
     let source = "function f(n) for i = 5.0, n do end local a = n sink(a) end";
     let after = changed(source, |proto| {
-        let moves = proto.instructions.iter_mut().rev();
-        let last = moves
-            .filter(|i| i.raw_word & 0x7f == Opcode54::Move as u32)
-            .next();
+        let mut moves = proto.instructions.iter_mut().rev();
+        let last = moves.find(|i| i.raw_word & 0x7f == Opcode54::Move as u32);
         let word = &mut last.expect("the argument").raw_word;
         *word = *word & !(0xff << 16) | 4 << 16;
     });
