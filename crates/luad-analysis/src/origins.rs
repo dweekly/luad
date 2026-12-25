@@ -2241,11 +2241,7 @@ fn invalidate_table_aliases(
         }
         OriginExpressionKind::Field { .. }
         | OriginExpressionKind::Global { .. }
-        | OriginExpressionKind::Upvalue { .. }
-        // Metamethods can return any value.
-        | OriginExpressionKind::Unary { .. }
-        | OriginExpressionKind::Binary { .. }
-        | OriginExpressionKind::Concat { .. } => true,
+        | OriginExpressionKind::Upvalue { .. } => true,
         _ => false,
     };
     if aliases.iter().any(may_be_any_copy) {
