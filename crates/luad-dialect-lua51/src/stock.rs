@@ -71,6 +71,28 @@ pub fn write_stock_chunk_lua51(chunk: Chunk, size_t: u8) -> Result<Vec<u8>, Stoc
     checked_copy(out, profile, &original)
 }
 
+/// How many constants of an OpenWrt chunk are whole numbers stored as floats although they fit
+/// its integers, as for `1.0`. A standard copy stores `1` and `1.0` alike. `-0.0` is left out,
+/// because the copy keeps its sign.
+pub fn whole_number_floats(chunk: &Chunk) -> usize {
+    fn count(proto: &Prototype) -> usize {
+        let is_whole = |value: &ConstantValue| {
+            matches!(value, ConstantValue::Float { val, .. }
+                if val.fract() == 0.0 && val.to_bits() != (-0.0f64).to_bits() && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(val))
+        };
+        let here = proto.constants.iter().filter(|c| is_whole(&c.value));
+        here.count() + proto.protos.iter().map(count).sum::<usize>()
+    }
+    let has_integers = [Lua51Profile::Lnum32, Lua51Profile::Lnum32Tplink]
+        .iter()
+        .any(|profile| profile.name() == chunk.dialect);
+    if has_integers {
+        count(&chunk.main_proto)
+    } else {
+        0
+    }
+}
+
 /// The header that stock Lua compares with its own, byte for byte, before loading a chunk.
 fn stock_header(size_t: u8) -> [u8; 12] {
     [0x1b, b'L', b'u', b'a', 0x51, 0, 1, 4, size_t, 4, 8, 0]

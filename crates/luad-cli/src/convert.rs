@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 
 use crate::args::ConvertArgs;
 use crate::exit_codes::ExitCode;
-use crate::folder::{collect, read, report, unreadable, Failure, Input, OtherFiles, MAX_PATHS};
+use crate::folder::{
+    collect, file_count, luajit_count, read, report, unreadable, Failure, Input, OtherFiles,
+    MAX_PATHS,
+};
 
 /// Writes a standard copy of every compiled file below `args.file` to the same place below
 /// `args.output`, which must not exist yet. A file that can't be converted is reported and
@@ -45,10 +48,14 @@ pub(crate) fn convert_folder(args: &ConvertArgs, writer: &mut impl Write) -> io:
     }
     if inputs.is_empty() {
         report(format_args!(
-            "{} holds no compiled Lua. It has {}, {} named .lua",
+            "{} holds no compiled Lua. It has {}, {} named .lua{}",
             args.file,
             file_count(others.count),
-            others.named_lua
+            others.named_lua,
+            match others.luajit {
+                0 => String::new(),
+                files => format!(". {}", luajit_count(files)),
+            }
         ));
         return Ok(ExitCode::InvalidInput);
     }
@@ -65,6 +72,7 @@ pub(crate) fn convert_folder(args: &ConvertArgs, writer: &mut impl Write) -> io:
     let mut first_failure = None;
     let mut failed = 0;
     let mut with_trailing_bytes = 0;
+    let mut with_whole_floats = 0;
     for input in inputs {
         let (path, result) = match input {
             Input::Found(path) => {
@@ -74,9 +82,10 @@ pub(crate) fn convert_folder(args: &ConvertArgs, writer: &mut impl Write) -> io:
             Input::Unreadable(path, error) => (path, Err(unreadable(&error))),
         };
         match result {
-            Ok((dialect, has_trailing_bytes)) => {
-                *converted.entry(dialect).or_default() += 1;
-                with_trailing_bytes += usize::from(has_trailing_bytes);
+            Ok(done) => {
+                *converted.entry(done.dialect).or_default() += 1;
+                with_trailing_bytes += usize::from(done.has_trailing_bytes);
+                with_whole_floats += usize::from(done.has_whole_floats);
             }
             Err((code, message)) => {
                 report(format_args!("{}: {message}", path.display()));
@@ -90,6 +99,7 @@ pub(crate) fn convert_folder(args: &ConvertArgs, writer: &mut impl Write) -> io:
     let summary = Summary {
         converted,
         with_trailing_bytes,
+        with_whole_floats,
         failed,
         others,
     };
@@ -100,17 +110,11 @@ pub(crate) fn convert_folder(args: &ConvertArgs, writer: &mut impl Write) -> io:
     }
 }
 
-fn file_count(files: usize) -> String {
-    match files {
-        1 => "1 file".to_string(),
-        _ => format!("{files} files"),
-    }
-}
-
 struct Summary {
     /// Files converted, by the profile they were read as.
     converted: BTreeMap<String, usize>,
     with_trailing_bytes: usize,
+    with_whole_floats: usize,
     failed: usize,
     others: OtherFiles,
 }
@@ -139,6 +143,13 @@ impl Summary {
                 file_count(self.with_trailing_bytes)
             )?;
         }
+        if self.with_whole_floats > 0 {
+            writeln!(
+                writer,
+                "Whole numbers stored as floats though they fit an integer, like 1.0, are in {}. A decompiler can leave out the .0, because stock Lua 5.1 stores 1 and 1.0 alike.",
+                file_count(self.with_whole_floats)
+            )?;
+        }
         if self.failed > 0 {
             writeln!(
                 writer,
@@ -153,6 +164,9 @@ impl Summary {
                 file_count(self.others.count),
                 self.others.named_lua
             )?;
+        }
+        if self.others.luajit > 0 {
+            writeln!(writer, "{}.", luajit_count(self.others.luajit))?;
         }
         writer.flush()
     }
@@ -182,17 +196,26 @@ fn make_folder(folder: &Path, made: &mut BTreeSet<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
-/// Returns the profile the file was read as, and whether bytes after the chunk were left out.
+/// What there is to say about a converted file.
+struct Converted {
+    /// The profile it was read as.
+    dialect: String,
+    /// Whether bytes after the chunk were left out.
+    has_trailing_bytes: bool,
+    has_whole_floats: bool,
+}
+
 fn convert_one(
     args: &ConvertArgs,
     path: &Path,
     from: &Path,
     to: &Path,
     made: &mut BTreeSet<PathBuf>,
-) -> Result<(String, bool), Failure> {
+) -> Result<Converted, Failure> {
     let chunk = read(path, args.dialect.as_deref(), "convert")?;
     let dialect = chunk.dialect.clone();
     let has_trailing_bytes = chunk.trailing_bytes.is_some();
+    let has_whole_floats = luad_dialect_lua51::whole_number_floats(&chunk) > 0;
     let copy = match luad_dialect_lua51::write_stock_chunk_lua51(chunk, args.size_t) {
         Ok(copy) => copy,
         Err(error) => return Err((ExitCode::UnsupportedFormat, error.to_string())),
@@ -206,7 +229,11 @@ fn convert_one(
             let message = format!("could not write '{}': {error}", output.display());
             (ExitCode::IoError, message)
         })?;
-    Ok((dialect, has_trailing_bytes))
+    Ok(Converted {
+        dialect,
+        has_trailing_bytes,
+        has_whole_floats,
+    })
 }
 
 #[cfg(test)]

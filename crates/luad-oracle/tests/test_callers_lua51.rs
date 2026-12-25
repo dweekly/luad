@@ -657,6 +657,7 @@ fn test_callers_classifier_degrades_starved_analysis_and_separates_conflicts() {
         target_artifact: Some(target.clone()),
         target_proto: Some(proto),
         evidence: vec![StableId::Chunk],
+        evidence_incomplete: false,
         assumptions: Vec::new(),
     };
     let result = ChunkLinkResult {
@@ -719,6 +720,7 @@ fn test_callers_classifier_degrades_starved_analysis_and_separates_conflicts() {
                 target_artifact: Some(svc.clone()),
                 target_proto: Some(link_names.clone()),
                 evidence: vec![StableId::Chunk],
+                evidence_incomplete: false,
                 assumptions: Vec::new(),
             }],
             diagnostics: vec![],

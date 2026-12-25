@@ -380,6 +380,7 @@
         "files_failed",
         "files_read",
         "other_files",
+        "other_files_luajit",
         "other_files_named_lua",
         "requested_names",
         "unnamed_calls"
@@ -407,6 +408,12 @@
         },
         "other_files": {
           "description": "Files in the given folders that do not start like compiled Lua.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "other_files_luajit": {
+          "description": "How many of those are LuaJIT bytecode, which luad doesn't read.",
           "type": "integer",
           "format": "uint",
           "minimum": 0.0

@@ -23,7 +23,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
   `util.lua`, where 0.6.0 took 0.2 s, and 0.1 s on a 166 KB file that took 3.4 s. The gain
   grows with the number of functions: on a file of 4,000 small ones, `export` went from 24 s
   to 0.3 s. `origins` on 250 loops in a row went from 17 s to 0.2 s, and on
-  12,800 `elseif` branches from 25 s to 0.3 s.
+  12,800 `elseif` branches from 25 s to 0.3 s. Long runs of calls no longer make it slow either:
+  4,000 in a row took 69 s and now take 0.3 s.
 - The same commands need far less memory on small hostile files. On a 400 KB file of 100,000
   tiny blocks, `origins` went from 2.6 GB to about 150 MB. On a 96 KB file that stores and
   calls one global name 8,000 times, `export` went from 2 GB to about 60 MB.
@@ -32,6 +33,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
   out of a list, the command says so and exits 5: `ANA-LIMIT-003` for parameter fields,
   `ANA-LIMIT-004` for the targets of calls, and `ANA-LIMIT-005` for `query` on
   `origin.kind`. No limit was reached by the ordinary files we tried.
+  One of the limits is for a whole file: `origins` takes 1 s on an 81 KB file of 40 functions
+  with 48 nested loops each, where 0.6.0 took over 40 s.
 - `origins` treats values that change inside a loop differently: it gives up on one register at
   a time, and never because a loop passes one value around several variables.
 - luad no longer reports the old value of a local variable that an inner function may have
@@ -60,6 +63,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
   and `export` when it starts at a parameter. The rest of the chain was left out silently.
 - `require` of a name longer than 1,024 bytes, counted with its escapes, no longer gives its
   module a name; functions called from it are reported as `path-limit`.
+- `export --link-convention` no longer writes ever longer evidence when many calls link to a name
+  that is defined many times. Past 500,000 copied IDs for one calling file, a link keeps its
+  status and target, cites only the calling site and has `evidence_incomplete: true`.
 - `disasm` on Lua 5.4 files with line numbers is faster: 0.9 s on a 3.8 MB file, where 0.6.0
   took 4.6 s.
 - Comments in Lua 5.4 `disasm` cut upvalue names over 64 bytes and give the length, as they
@@ -105,6 +111,12 @@ is promoted to a supported tier and no interface carries a compatibility promise
   binary files, and now do about text with non-English characters near its start.
 - The guide's recipes for paging through results, checking output against a schema and
   searching a folder for callers now work as written.
+- `export` and `query --input-list` say when a file is empty or is LuaJIT bytecode, and tell
+  you to list the files when they find a folder. `convert` counts the LuaJIT files
+  in a folder.
+- `convert` says when an OpenWrt or TP-Link file stores whole numbers as floats though they
+  fit an integer, like `1.0`. The standard format stores them like `1`, so a decompiler can
+  show them that way.
 
 ## 0.6.0 — 2026-12-24
 
