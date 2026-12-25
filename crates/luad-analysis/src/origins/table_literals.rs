@@ -15,7 +15,7 @@ use super::{
 };
 use crate::call_frame::{changed_in_place, runs_functions_from};
 use crate::closure_writes::ClosureWrites;
-use crate::handed_tables::Handed;
+use crate::escaped_tables::Changed;
 use crate::later_writes::IndexSet;
 use crate::value_view::{captured_variables, hex, immediate_constant, is_close};
 
@@ -67,7 +67,7 @@ pub(super) struct BlockTables<'a> {
     pcs: &'a [usize],
     instructions: &'a [SemanticInstruction],
     closure_writes: &'a ClosureWrites,
-    handed_tables: Option<&'a BTreeMap<usize, Handed>>,
+    tables_within_reach: Option<&'a BTreeMap<usize, Changed>>,
     /// How many of `pcs` came before the current one.
     position: usize,
     /// For each register that holds a table of this block, the position of its `NEWTABLE`.
@@ -79,12 +79,6 @@ pub(super) struct BlockTables<'a> {
     /// The tables asked for so far, by the position of their `NEWTABLE`. Each goes on from
     /// where the last question about it stopped.
     scans: BTreeMap<usize, TableScan>,
-    /// The tables that something else got, which may have given them a metatable.
-    shared: BTreeSet<usize>,
-    /// For each table that is not shared, the tables stored in it.
-    holds: BTreeMap<usize, Vec<usize>>,
-    /// Where each table was first handed to an instruction that can run a metamethod with it.
-    handed_over: BTreeMap<usize, usize>,
 }
 
 impl<'a> BlockTables<'a> {
@@ -92,10 +86,10 @@ impl<'a> BlockTables<'a> {
         block: &'a crate::BasicBlock,
         instructions: &'a [SemanticInstruction],
         closure_writes: &'a ClosureWrites,
-        handed_tables: Option<&'a BTreeMap<usize, Handed>>,
+        tables_within_reach: Option<&'a BTreeMap<usize, Changed>>,
     ) -> Self {
         Self {
-            handed_tables,
+            tables_within_reach,
             pcs: &block.instruction_pcs,
             instructions,
             closure_writes,
@@ -104,117 +98,6 @@ impl<'a> BlockTables<'a> {
             stored: BTreeMap::new(),
             listed: BTreeMap::new(),
             scans: BTreeMap::new(),
-            shared: BTreeSet::new(),
-            holds: BTreeMap::new(),
-            handed_over: BTreeMap::new(),
-        }
-    }
-
-    /// Note that `table`, and with it every table stored in it, is within reach of other code.
-    /// `handed_over` says that the instruction at that position can run such code right away.
-    fn share(&mut self, table: usize, handed_over: Option<usize>) {
-        let mut tables = vec![table];
-        while let Some(table) = tables.pop() {
-            if let Some(pc) = handed_over {
-                self.handed_over.entry(table).or_insert(pc);
-            }
-            self.shared.insert(table);
-            tables.extend(self.holds.remove(&table).unwrap_or_default());
-        }
-    }
-
-    /// Put the tables in `registers` in the one in `target`. A table without a metatable just
-    /// holds them. Any other may have a `__newindex`, which a `SETLIST` does not look for.
-    fn hold(&mut self, inst: &SemanticInstruction, target: u8, registers: IndexSet) {
-        let outer = self.created_at.get(&target).copied();
-        let outer = outer.filter(|table| !self.shared.contains(table));
-        let stored: Vec<usize> = self.tables_in(registers).collect();
-        match outer {
-            Some(outer) => self.holds.entry(outer).or_default().extend(stored),
-            None => {
-                let runs = (inst.mnemonic != "SETLIST").then_some(inst.pc);
-                for table in stored {
-                    self.share(table, runs);
-                }
-            }
-        }
-    }
-
-    fn tables_in(&self, registers: IndexSet) -> impl Iterator<Item = usize> + '_ {
-        let held = self.created_at.iter();
-        held.filter(move |(register, _)| registers.contains(**register))
-            .map(|(_, table)| *table)
-    }
-
-    /// Follow which tables other code can reach after `inst`.
-    fn follow_sharing(&mut self, inst: &SemanticInstruction) {
-        if self.created_at.is_empty() {
-            return;
-        }
-        let one = |register: Option<u8>| {
-            register.map_or_else(IndexSet::default, |r| IndexSet::range(r, r))
-        };
-        let mut read = IndexSet::default();
-        for target in &inst.reads {
-            read = read.union(match target {
-                EffectTarget::Register { index } => one(Some(*index)),
-                EffectTarget::RegisterRange { start, end } => IndexSet::range(*start, *end),
-                EffectTarget::RegisterRangeToTop { start } => IndexSet::range(*start, u8::MAX),
-                _ => IndexSet::default(),
-            });
-        }
-        let mut reachable = IndexSet::default();
-        let mut handed_over = Some(inst.pc);
-        match inst.mnemonic.as_str() {
-            // These call nothing for a table that has no metatable.
-            "MOVE" | "TEST" | "TESTSET" | "NOT" | "LEN" => {}
-            "SETTABLE" | "SETLIST" => {
-                let target = register_operand(inst, 0);
-                let mut stored = IndexSet::default();
-                if inst.mnemonic == "SETLIST" {
-                    stored = read;
-                    stored.remove(target.unwrap_or(0));
-                } else {
-                    for position in 1..=2 {
-                        stored = stored.union(one(register_operand(inst, position)));
-                    }
-                }
-                if let Some(target) = target {
-                    self.hold(inst, target, stored);
-                }
-            }
-            "GETTABLE" | "SELF" => {
-                // The table read from may give out one that it holds.
-                let source = register_operand(inst, 1).and_then(|r| self.created_at.get(&r));
-                let held = source.and_then(|table| self.holds.remove(table));
-                for table in held.unwrap_or_default() {
-                    self.share(table, None);
-                }
-                reachable = one(register_operand(inst, 2));
-            }
-            "SETUPVAL" | "RETURN" => {
-                reachable = read;
-                handed_over = None;
-            }
-            _ if runs_functions_from(inst).is_some() => {
-                let first = match inst.mnemonic.as_str() {
-                    "CALL" | "TAILCALL" | "TFORLOOP" | "TFORCALL" => register_operand(inst, 0),
-                    _ => runs_functions_from(inst),
-                };
-                let above = first.map_or_else(IndexSet::default, |r| IndexSet::range(r, u8::MAX));
-                reachable = above.union(self.closure_writes.registers_captured_at(inst.pc));
-                handed_over = None;
-            }
-            _ => reachable = read,
-        }
-        if is_close(inst) {
-            let kept = self.closure_writes.registers_captured_at(inst.pc);
-            for table in self.tables_in(kept).collect::<Vec<_>>() {
-                self.share(table, None);
-            }
-        }
-        for table in self.tables_in(reachable).collect::<Vec<_>>() {
-            self.share(table, handed_over);
         }
     }
 
@@ -276,7 +159,6 @@ impl<'a> BlockTables<'a> {
         if let Some(stored) = stored {
             self.stored.insert(inst.pc, stored);
         }
-        self.follow_sharing(inst);
         let destination = register_operand(inst, 0);
         // `SELF` puts the table in the register after the method.
         let object = match inst.mnemonic.as_str() {
@@ -353,6 +235,11 @@ impl<'a> BlockTables<'a> {
             }
             if let Some(inst) = inst {
                 if !scan.lost {
+                    let within_reach = self.tables_within_reach;
+                    let changed = within_reach.and_then(|changed| changed.get(&inst.pc));
+                    let changed = changed.copied().unwrap_or_default();
+                    let has_any = |set| scan.aliases.intersection(set) != IndexSet::EMPTY;
+                    let (this, inner) = (has_any(changed.tables), has_any(changed.with_inner));
                     scan.pass(
                         inst,
                         self.instructions,
@@ -361,10 +248,11 @@ impl<'a> BlockTables<'a> {
                         &created.id,
                     );
                     // A metamethod may have changed any field, or how later ones are written.
-                    scan.lost |= self.handed_over.get(&created_at) == Some(&inst.pc);
-                    let handed = self.handed_tables.and_then(|handed| handed.get(&inst.pc));
-                    if handed == Some(&Handed::Shared) {
-                        scan.pass_shared_table(inst);
+                    scan.lost |= this;
+                    if inner {
+                        for (key, _) in scan.nested.drain(..) {
+                            forget_nested_table(&mut scan.fields, &key, inst);
+                        }
                     }
                 }
             }
@@ -843,15 +731,6 @@ impl TableScan {
                 let returned = IndexSet::range(start, u8::MAX);
                 self.possible_aliases = self.possible_aliases.union(returned);
             }
-        }
-    }
-
-    /// Go past an instruction that handed some table to a metamethod which is not only there.
-    /// It may be this one, or one that a field holds.
-    fn pass_shared_table(&mut self, inst: &SemanticInstruction) {
-        self.lost |= self.reachable_elsewhere;
-        for (key, _) in self.nested.drain(..) {
-            forget_nested_table(&mut self.fields, &key, inst);
         }
     }
 

@@ -14,6 +14,9 @@ use crate::ControlFlowGraph;
 pub(crate) struct IndexSet([u128; 2]);
 
 impl IndexSet {
+    pub(crate) const EMPTY: Self = Self([0; 2]);
+    pub(crate) const ALL: Self = Self([u128::MAX; 2]);
+
     pub(crate) fn range(start: u8, end: u8) -> Self {
         // The bits below `end`, of the 128 from `first` on.
         let upto = |end: usize, first: usize| match end.saturating_sub(first) {
@@ -63,6 +66,14 @@ impl IndexSet {
 
     pub(crate) fn union(self, other: Self) -> Self {
         Self([self.0[0] | other.0[0], self.0[1] | other.0[1]])
+    }
+
+    pub(crate) fn intersection(self, other: Self) -> Self {
+        Self([self.0[0] & other.0[0], self.0[1] & other.0[1]])
+    }
+
+    pub(crate) fn complement(self) -> Self {
+        Self([!self.0[0], !self.0[1]])
     }
 }
 

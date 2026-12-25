@@ -205,6 +205,16 @@ fn many_choices_inside_operators_are_cut_short() {
 #[test]
 fn tables_that_a_metamethod_was_given_are_not_described() {
     let kept = r#"sink({"a"})"#;
+    let assert_unknown = |source: &str| {
+        for chunk in [
+            compile_and_parse_lua51(source, true).expect("required official Lua 5.1"),
+            compile_and_parse_lua54(source, true).expect("required official Lua 5.4"),
+        ] {
+            let shown = expressions(&chunk).pop().unwrap();
+            assert!(shown.starts_with("sink("), "{source}: {shown}");
+            assert_ne!(shown, kept, "{source}");
+        }
+    };
     let given = [
         "o.k = t",
         "o[t] = 1",
@@ -229,15 +239,52 @@ fn tables_that_a_metamethod_was_given_are_not_described() {
         "local u = t if b then u = b end local x = o + u",
         "local u = t u = b or u local x = o + u",
         "local u = t u = b and u local x = o[u]",
+        "local x = t < 1",
+        "local x = 1 >= t",
+        // The metamethod finds the table by itself.
+        "local function g() return t end local x = o + 1",
+        "local function g() return t end local x = o.k",
+        "local function g() return t end local x = global",
+        "local g = {function() return t end} local x = -o",
+        "local u = {t} local w = {u} o.k = w local x = #o",
     ];
+    // Reading the global `sink` can run a metamethod too, so the call is also made without.
     for code in given {
-        let source = format!("local o = o local t = {{'a'}} {code} sink(t)");
-        for chunk in [
-            compile_and_parse_lua51(&source, true).expect("required official Lua 5.1"),
-            compile_and_parse_lua54(&source, true).expect("required official Lua 5.4"),
-        ] {
-            assert_ne!(expressions(&chunk).last().unwrap(), kept, "{source}");
+        for (named, sink) in [("local o = o", "sink"), ("local o, s = o, sink", "s")] {
+            assert_unknown(&format!("{named} local t = {{'a'}} {code} {sink}(t)"));
         }
+    }
+    // What the table goes into was there before, and may be one of several things.
+    for (before, code) in [
+        ("local u = o or {}", "u.k = t"),
+        ("local u = {} if b then u = o end", "u.k = t"),
+        ("local u if b then u = {} else u = o end", "u.k = t"),
+        ("local u = {} for i = 1, 2 do u.k = 1 u = o end", "u.k = t"),
+        ("local u = {} f(u)", "u.k = t"),
+        ("local u = {} f(u) local v = u", "v.k = t"),
+        ("local u = {} local x = o + u", "u.k = t"),
+        ("local u = {} local v = b or u", "u.k = t local x = o + v"),
+        ("local u = {} local v = u or b", "u.k = t local x = o + v"),
+        ("local u = {} local v = b and u", "u.k = t local x = o[v]"),
+        ("local u = {{}} local v = u[1]", "v.k = t local x = o + u"),
+        ("local u = {{}} local v = u[1] f(u)", "v.k = t"),
+        ("local u = {m = f} u:m()", "u.k = t"),
+        (
+            "local u = {} local g = function() return u end g()",
+            "u.k = t",
+        ),
+        (
+            "local u local g = function() return u end g()",
+            "u = t local x = #o",
+        ),
+        (
+            "",
+            "do local u local g = function() return u end g(g) u = t end local x = -o",
+        ),
+    ] {
+        assert_unknown(&format!(
+            "local o, s = o, sink {before} local t = {{'a'}} {code} s(t)"
+        ));
     }
     // The same for a table inside the one that is shown.
     for (setup, code) in [
@@ -246,6 +293,15 @@ fn tables_that_a_metamethod_was_given_are_not_described() {
         ("local u = {k = t}", "o.k = t"),
         ("local v = {t} local u = {v}", "local x = o .. t"),
         ("local u = {t}", "local x = o + u[1]"),
+        // Another table has it too.
+        ("local u, w = {t}, {t}", "local x = o + w"),
+        ("local u, w = {t}, {} local x = o + w", "w.k = t"),
+        (
+            "local u, w = {t}, {} for i = 1, 2 do w = {w, t} end",
+            "local x = o + w",
+        ),
+        // In a table, its own `SELF` gives it out.
+        ("local u = {t, m = f}", "local x = o + u:m()"),
     ] {
         let source = format!("local o = o local t = {{'a'}} {setup} {code} sink(u)");
         for chunk in [
@@ -254,6 +310,18 @@ fn tables_that_a_metamethod_was_given_are_not_described() {
         ] {
             let shown = expressions(&chunk).pop().unwrap();
             assert!(!shown.contains(r#""a""#), "{source}: {shown}");
+        }
+    }
+    // By way of a variable of an outer function.
+    for code in [
+        "v = {k = t} local x = o + v.k",
+        "v = t local x = o + 1",
+        "v.k = t local x = o + v.k",
+    ] {
+        let source =
+            format!("local v = {{}} function F() local t = {{'a'}} {code} sink(t) end F()");
+        for found in sinks(&source) {
+            assert_ne!(found, kept, "{source}");
         }
     }
     // A table without a metatable, and what looks at the table alone.
@@ -265,10 +333,74 @@ fn tables_that_a_metamethod_was_given_are_not_described() {
         "local x = #t",
         "local x = not t",
         "o.k = 1",
+        "local x = o + 1 local y = global",
+        "local u = {t} local v = u[1] local x = o + 1",
+        "local u = {} u.k = t local x = o.k",
+        "do local v = 1 f(function() return v end) end local x = o + 1",
     ];
     for code in kept_by {
         let source = format!("local o = o local t = {{'a'}} {code} sink(t)");
         assert_eq!(sinks(&source), [kept], "{source}");
+    }
+    for source in [
+        // A closure had a variable in the register that the table gets.
+        "local o = o do local v = 1 f(function() return v end) end local t = {'a'} local x = o + 1 sink(t)",
+        "local o = o local u if b then u = {} else u = {1} end local t = {'a'} u.k = t local x = o + 1 sink(t)",
+    ] {
+        assert_eq!(sinks(source), [kept], "{source}");
+    }
+}
+
+/// Bytecode that `luac` would not write can use a register that held a new table before.
+#[test]
+fn a_register_that_held_a_new_table_may_hold_another_value() {
+    type Code = fn(&dyn Fn(&str) -> u32) -> Vec<u32>;
+    let cases: [Code; 3] = [
+        // The test leaves `o` in R(1).
+        |k| {
+            vec![
+                Raw::encode_iabc(Op::NewTable, 2, 0, 0),
+                Raw::encode_iabx(Op::GetGlobal, 1, k("o")),
+                Raw::encode_iabc(Op::TestSet, 1, 2, 0),
+                Raw::encode_iasbx(Op::Jmp, 0, 0),
+            ]
+        },
+        // `__concat` returns something that stays in R(1).
+        |k| {
+            vec![
+                Raw::encode_iabc(Op::NewTable, 1, 0, 0),
+                Raw::encode_iabx(Op::GetGlobal, 2, k("o")),
+                Raw::encode_iabc(Op::Concat, 3, 1, 2),
+            ]
+        },
+        // The function called uses R(1) for its own values.
+        |k| {
+            vec![
+                Raw::encode_iabx(Op::GetGlobal, 0, k("f")),
+                Raw::encode_iabc(Op::NewTable, 1, 0, 0),
+                Raw::encode_iabc(Op::Call, 0, 1, 1),
+            ]
+        },
+    ];
+    for (case, setup) in cases.into_iter().enumerate() {
+        let chunk = chunk_with(&["a", "o", "f", "sink", "k"], |k| {
+            let mut code = setup(k);
+            code.extend([
+                Raw::encode_iabx(Op::GetGlobal, 4, k("sink")),
+                Raw::encode_iabc(Op::NewTable, 5, 1, 0),
+                Raw::encode_iabx(Op::LoadK, 6, k("a")),
+                Raw::encode_iabc(Op::SetList, 5, 1, 1),
+                Raw::encode_iabc(Op::SetTable, 1, 256 + k("k") as u16, 5),
+                Raw::encode_iabc(Op::Call, 4, 2, 1),
+                Raw::encode_iabc(Op::Return, 0, 1, 0),
+            ]);
+            code
+        });
+        let shown = expressions(&chunk).pop().unwrap();
+        assert!(
+            shown.starts_with("sink(") && !shown.contains(r#""a""#),
+            "{case}: {shown}"
+        );
     }
 }
 
@@ -1314,7 +1446,8 @@ fn a_table_that_holds_itself_is_not_described_inside() {
     );
     assert_eq!(
         sinks("local i = {} local t = {i, 'a'} local function g() return t end i.k = 1 sink(t)"),
-        [r#"sink({<unsupported-value>, "a"})"#]
+        // Reading the global `sink` can run a metamethod, which can call `g`.
+        ["sink(<unsupported-value>)"]
     );
     assert_eq!(
         sinks("local i = {} local t = {i, x and 'v' or 'q', 'a'} i.k = 1 sink(t)"),

@@ -733,6 +733,14 @@ symbolic link, and one run looks at up to 1,000,000 files, folders and links ins
 folders it is given. A name in `--to` can have up to 1,000 bytes. The exit code is 0 if at
 least one file was read.
 
+`limited_calls` in the `file` and `summary` records counts calls whose function or an argument
+is, or may be, unknown because luad reached an analysis limit. Any of them could be a call to
+the name. Once a limit has stopped the analysis of one function, the count can include any call
+in the file that has an unknown function or argument. A limit can also hide only part of a
+value, or leave it unknown for another reason, such as `unsupported-value`, and such calls
+aren't counted.
+Text output gives the number when it isn't 0. The exit code stays 0.
+
 ### `callers`
 
 `luad callers TARGET --proto PATH [CORPUS...] [--input-list FILE]
@@ -809,9 +817,9 @@ that is not a constant, or through a value loaded from elsewhere that may be the
 change any field, so only fields written after it are reported, and the contents are
 `incomplete`. Nothing of the table is reported after an instruction that could hand it to a
 metamethod of another value: `other.k = t`, `other[t]`, `other + t`, or a write to a global.
-The same goes for a table inside one that is handed over. Changes by a metamethod that finds the
-table in some other way, such as in a variable of an outer function, are not covered. Storing the table in an upvalue forgets the
-fields written before. A field that holds a table
+The same goes for a table inside one that is handed over. Once something else refers to the
+table, any instruction that can run a metamethod counts, also reading a global. Storing the
+table in an upvalue forgets the fields written before. A field that holds a table
 which may have changed since is `unknown`. A call that cannot reach the table leaves its other fields as they
 were, but luad does not check whether it could reach a table inside one, so it forgets what those
 hold. A list that no other register, table, closure or variable refers to keeps its entries
