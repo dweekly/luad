@@ -114,18 +114,64 @@ struct CallersSummaryRecord<'a> {
     summary: &'a CallersSummary,
 }
 
-enum Loaded {
-    Parsed {
-        chunk: Box<Chunk>,
-        identity: InputIdentity,
-        interpretation: ResolvedInterpretation,
-        valid: Result<(), Vec<Diagnostic>>,
-    },
-    ParseFailed {
-        identity: Option<InputIdentity>,
-        diagnostic: Option<Box<Diagnostic>>,
-    },
-    Unreadable,
+/// One corpus file between the pass that indexes exports and the pass that looks for callers.
+enum CorpusFile {
+    /// It cannot be searched, and this is its whole result.
+    Settled(Box<CallersFileCoverage>),
+    /// It is parsed again when it is searched, because a parsed file takes many times its size.
+    Searchable(Vec<u8>),
+}
+
+/// Parse and validate one corpus file. A file that cannot be searched gives its coverage.
+fn load(
+    path: &str,
+    bytes: &[u8],
+    args: &CallersArgs,
+) -> Result<(Chunk, InputIdentity, ResolvedInterpretation), Box<CallersFileCoverage>> {
+    let unsearched = |status, identity, interpretation, diagnostics| {
+        Box::new(CallersFileCoverage {
+            path: path.to_string(),
+            input_identity: Some(identity),
+            interpretation,
+            status,
+            is_target: false,
+            counts: None,
+            diagnostics,
+        })
+    };
+    let dialect = args.dialect.as_deref();
+    let (chunk, identity, _config, interpretation) =
+        super::parse_chunk_detailed(path, bytes, args.strict, dialect, false).map_err(
+            |(_code, diagnostic)| {
+                let identity = InputIdentity {
+                    path: path.to_string(),
+                    sha256: hex::encode(Sha256::digest(bytes)),
+                    byte_length: bytes.len(),
+                };
+                let diagnostics = diagnostic.into_iter().map(|d| *d).collect();
+                unsearched(CallersFileStatus::Failed, identity, None, diagnostics)
+            },
+        )?;
+    if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
+        let status = CallersFileStatus::UnsupportedProfile;
+        let interpretation = Some(interpretation);
+        return Err(unsearched(
+            status,
+            identity,
+            interpretation,
+            chunk.diagnostics,
+        ));
+    }
+    if let Err(diagnostics) = validate_for_analysis(&chunk) {
+        let status = CallersFileStatus::Failed;
+        return Err(unsearched(
+            status,
+            identity,
+            Some(interpretation),
+            diagnostics,
+        ));
+    }
+    Ok((chunk, identity, interpretation))
 }
 
 fn parse_target_proto(text: &str) -> Option<ProtoPath> {
@@ -257,11 +303,26 @@ pub(crate) fn handle_callers(
         }
         paths.push(path);
     }
+    let mut index = ModuleExportIndex::default();
+    if let Some(convention) = convention {
+        index_chunk_module_exports(&target_identity, &target_chunk, convention, &mut index);
+    }
     let mut total_bytes = target_bytes.len();
-    let mut loaded: BTreeMap<String, Loaded> = BTreeMap::new();
-    for path in &paths {
-        let Ok(bytes) = super::read_input_bytes_with_reporting(path, false) else {
-            loaded.insert(path.clone(), Loaded::Unreadable);
+    // The target has no `CorpusFile`.
+    let mut files_read = vec![(args.target.clone(), None)];
+    for path in paths {
+        let Ok(bytes) = super::read_input_bytes_with_reporting(&path, false) else {
+            index.dynamic_artifacts.insert(path.clone());
+            let coverage = CallersFileCoverage {
+                path: path.clone(),
+                input_identity: None,
+                interpretation: None,
+                status: CallersFileStatus::Unreadable,
+                is_target: false,
+                counts: None,
+                diagnostics: Vec::new(),
+            };
+            files_read.push((path, Some(CorpusFile::Settled(Box::new(coverage)))));
             continue;
         };
         total_bytes = total_bytes.saturating_add(bytes.len());
@@ -272,56 +333,23 @@ pub(crate) fn handle_callers(
             );
             return Ok(ExitCode::LimitExceeded);
         }
-        let entry = match super::parse_chunk_detailed(
-            path,
-            &bytes,
-            args.strict,
-            args.dialect.as_deref(),
-            false,
-        ) {
-            Ok((chunk, identity, _config, interpretation)) => {
-                let valid = if luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
-                    validate_for_analysis(&chunk)
-                } else {
-                    Ok(())
-                };
-                Loaded::Parsed {
-                    chunk: Box::new(chunk),
-                    identity,
-                    interpretation,
-                    valid,
+        let file = match load(&path, &bytes, &args) {
+            Ok((chunk, identity, _)) => {
+                if let Some(convention) = convention {
+                    index_chunk_module_exports(&identity, &chunk, convention, &mut index);
                 }
+                CorpusFile::Searchable(bytes)
             }
-            Err((_code, diagnostic)) => Loaded::ParseFailed {
-                identity: Some(InputIdentity {
-                    path: path.clone(),
-                    sha256: hex::encode(Sha256::digest(&bytes)),
-                    byte_length: bytes.len(),
-                }),
-                diagnostic,
-            },
-        };
-        loaded.insert(path.clone(), entry);
-    }
-
-    let mut index = ModuleExportIndex::default();
-    if let Some(convention) = convention {
-        index_chunk_module_exports(&target_identity, &target_chunk, convention, &mut index);
-        for (path, entry) in &loaded {
-            match entry {
-                Loaded::Parsed {
-                    chunk,
-                    identity,
-                    valid: Ok(()),
-                    ..
-                } => index_chunk_module_exports(identity, chunk, convention, &mut index),
+            Err(coverage) => {
                 // A provider that could not be read, parsed or validated may conceal a
                 // definition, exactly as export treats it.
-                _ => {
+                if !matches!(coverage.status, CallersFileStatus::UnsupportedProfile) {
                     index.dynamic_artifacts.insert(path.clone());
                 }
+                CorpusFile::Settled(coverage)
             }
-        }
+        };
+        files_read.push((path, Some(file)));
     }
 
     let mut callers: Vec<CallerSite> = Vec::new();
@@ -369,12 +397,15 @@ pub(crate) fn handle_callers(
         Ok((attribution.counts, file_diagnostics))
     };
 
-    let mut all: Vec<(String, bool)> = vec![(args.target.clone(), true)];
-    all.extend(paths.iter().map(|path| (path.clone(), false)));
-    all.sort();
-    for (path, is_target) in all {
-        let coverage = if is_target {
-            match analyze(&target_identity, &target_chunk, true, &mut callers) {
+    files_read.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, file) in files_read {
+        let loaded = match file {
+            None => None,
+            Some(CorpusFile::Searchable(bytes)) => Some(load(&path, &bytes, &args)),
+            Some(CorpusFile::Settled(coverage)) => Some(Err(coverage)),
+        };
+        let coverage = match loaded {
+            None => match analyze(&target_identity, &target_chunk, true, &mut callers) {
                 Ok((counts, file_diagnostics)) => CallersFileCoverage {
                     path,
                     input_identity: Some(target_identity.clone()),
@@ -385,72 +416,22 @@ pub(crate) fn handle_callers(
                     diagnostics: file_diagnostics,
                 },
                 Err(call_id) => return Ok(internal_join_error(&call_id)),
-            }
-        } else {
-            match &loaded[&path] {
-                Loaded::Parsed {
-                    chunk,
-                    identity,
-                    interpretation,
-                    valid,
-                } => {
-                    if !luad_dialect_lua51::is_lua51_profile(&chunk.dialect) {
-                        CallersFileCoverage {
-                            path,
-                            input_identity: Some(identity.clone()),
-                            interpretation: Some(interpretation.clone()),
-                            status: CallersFileStatus::UnsupportedProfile,
-                            is_target: false,
-                            counts: None,
-                            diagnostics: chunk.diagnostics.clone(),
-                        }
-                    } else if let Err(validation) = valid {
-                        CallersFileCoverage {
-                            path,
-                            input_identity: Some(identity.clone()),
-                            interpretation: Some(interpretation.clone()),
-                            status: CallersFileStatus::Failed,
-                            is_target: false,
-                            counts: None,
-                            diagnostics: validation.clone(),
-                        }
-                    } else {
-                        match analyze(identity, chunk, false, &mut callers) {
-                            Ok((counts, file_diagnostics)) => CallersFileCoverage {
-                                path,
-                                input_identity: Some(identity.clone()),
-                                interpretation: Some(interpretation.clone()),
-                                status: CallersFileStatus::Analyzed,
-                                is_target: false,
-                                counts: Some(counts),
-                                diagnostics: file_diagnostics,
-                            },
-                            Err(call_id) => return Ok(internal_join_error(&call_id)),
-                        }
-                    }
+            },
+            Some(Ok((chunk, identity, interpretation))) => {
+                match analyze(&identity, &chunk, false, &mut callers) {
+                    Ok((counts, file_diagnostics)) => CallersFileCoverage {
+                        path,
+                        input_identity: Some(identity),
+                        interpretation: Some(interpretation),
+                        status: CallersFileStatus::Analyzed,
+                        is_target: false,
+                        counts: Some(counts),
+                        diagnostics: file_diagnostics,
+                    },
+                    Err(call_id) => return Ok(internal_join_error(&call_id)),
                 }
-                Loaded::ParseFailed {
-                    identity,
-                    diagnostic,
-                } => CallersFileCoverage {
-                    path,
-                    input_identity: identity.clone(),
-                    interpretation: None,
-                    status: CallersFileStatus::Failed,
-                    is_target: false,
-                    counts: None,
-                    diagnostics: diagnostic.iter().map(|d| (**d).clone()).collect(),
-                },
-                Loaded::Unreadable => CallersFileCoverage {
-                    path,
-                    input_identity: None,
-                    interpretation: None,
-                    status: CallersFileStatus::Unreadable,
-                    is_target: false,
-                    counts: None,
-                    diagnostics: Vec::new(),
-                },
             }
+            Some(Err(coverage)) => *coverage,
         };
         files.push(coverage);
     }
