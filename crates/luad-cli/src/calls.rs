@@ -318,6 +318,8 @@ fn read(
             (Some(diagnostic), _) => diagnostic.message,
             (None, ExitCode::LimitExceeded) => "is too large".to_string(),
             (None, _) => super::unread_reason(&bytes)
+                .or(super::looks_like_text(&bytes)
+                    .then_some("looks like plain text, such as Lua source, not compiled Lua"))
                 .unwrap_or("not a compiled Lua file luad can read")
                 .to_string(),
         };
