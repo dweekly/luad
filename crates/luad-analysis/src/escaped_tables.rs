@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use luad_core::{EffectTarget, SemanticInstruction, TypedOperand};
 
-use crate::call_frame::{changed_in_place, runs_functions_from};
+use crate::call_frame::runs_functions_from;
 use crate::later_writes::IndexSet;
 use crate::value_view::{captured_variables, is_close};
 use crate::ControlFlowGraph;
@@ -186,9 +186,6 @@ impl Held {
             }
             _ if can_run_metamethod(name) => {
                 self.escape(registers_read(instruction));
-                if let Some((first, last)) = changed_in_place(instruction) {
-                    self.escape(IndexSet::range(first, last));
-                }
                 runs_metamethod = true;
             }
             _ => {}
@@ -216,9 +213,6 @@ impl Held {
         for write in &instruction.writes {
             written = written.union(range_of(write));
         }
-        if let Some((first, last)) = changed_in_place(instruction) {
-            written = written.union(IndexSet::range(first, last));
-        }
         if let Some(start) = runs_functions_from(instruction) {
             written = written.union(IndexSet::range(start, u8::MAX));
         }
@@ -234,32 +228,19 @@ impl Held {
         }
         if let Some((to, from)) = moved.filter(|(_, from)| source.tables.contains(*from)) {
             let object = (name == "SELF").then(|| to.checked_add(1)).flatten();
-            if name != "SELF" {
-                self.receive(to, &source, from);
+            for to in [Some(to), object].into_iter().flatten() {
+                self.tables.insert(to);
                 if name == "MOVE" && source.always.contains(from) {
                     self.always.insert(to);
                 }
-            } else if source.linked.contains(from) {
-                self.receive(to, &source, from);
-            }
-            if let Some(object) = object {
-                self.receive(object, &source, from);
+                if source.changeable.contains(from) {
+                    self.changeable.insert(to);
+                }
+                // `from` is shared, so `to` counts as escaped if that does.
+                self.share(IndexSet::range(to, to));
             }
         }
         changed
-    }
-
-    /// Note that `to` may hold the table in `from`, or one in it.
-    fn receive(&mut self, to: u8, source: &Self, from: u8) {
-        self.tables.insert(to);
-        self.share(IndexSet::range(to, to));
-        // Also if it is one inside the other that escaped.
-        if source.with_escaped.contains(from) {
-            self.escape(IndexSet::range(to, to));
-        }
-        if source.changeable.contains(from) {
-            self.changeable.insert(to);
-        }
     }
 }
 
