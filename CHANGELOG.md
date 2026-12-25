@@ -76,6 +76,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
   `origin.kind`. No limit was reached by the ordinary files we tried.
   One of the limits is for a whole file: `origins` takes 1 s on an 81 KB file of 40 functions
   with 48 nested loops each, where 0.6.0 took over 40 s.
+- `callers` uses less memory on many files: searching 655 ordinary files takes 22 MB instead of
+  133 MB. Files with very long strings or lists of constants can take twice as long.
 - luad refuses a file whose contents would need more than about 1 GB of memory, with
   `CORE-LIMIT-006` and exit 5. An 8 MB file of empty constants took 1 GB in every command, and
   a larger one could take many times that.
