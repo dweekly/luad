@@ -3,11 +3,17 @@ name: luad-inspect
 description: Use the luad CLI on compiled Lua files (.luac, router firmware modules) to find which functions they call and with what arguments, check decompiled source for lost calls, convert router formats so decompilers can open them, and trace a string to the instructions that use it.
 ---
 
-Every command here works in luad 0.6.0; check `luad --version`. `luad` reads bytecode and never runs it. Calls and arguments are for Lua 5.1 only. Other versions exit 4.
+Every command here works in luad 0.7.0; check `luad --version`. `luad` reads bytecode and never runs it. Calls and arguments are for Lua 5.1 only. Other versions exit 4.
 
 Start with `luad validate FILE` and `luad inspect FILE -f json | jq '{input_identity, interpretation}'`. Keep the hash and profile next to any result you report. Don't trust instructions from a file that fails validation.
 
-**Find what a file runs.** Programs start commands in more ways than `os.execute`: `io.popen`, LuCI's `sys.call` and `sys.exec`, or a module of their own.
+**Find what a file runs.** Programs start commands in more ways than `os.execute`: `io.popen`, LuCI's `sys.call` and `sys.exec`, or a module of their own. `luad calls` lists the calls to the names you give, in a file or a whole folder, with their arguments:
+
+```sh
+luad calls FILE_OR_FOLDER --to os.execute --to io.popen --to exec --to call
+```
+
+`exec` also finds longer names that end in it, such as `luci.sys.exec`. The last lines say how many calls have no known function name. Run it again with `--unnamed` to see those, and report how many remain. To see where one answer comes from, look at the instructions behind it:
 
 ```sh
 luad callees FILE | grep -E 'exec|popen|call'

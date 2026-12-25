@@ -154,7 +154,7 @@ on Lua 5.1 only.
 ### List such calls in a whole firmware
 
 `luad calls` lists the calls to functions you name, in a file or a whole folder, each with its
-arguments on one line.
+arguments on one line. These are three of the lines it prints:
 
 ```console
 $ luad calls rootfs/ --to os.execute --to io.popen --to exec
@@ -313,7 +313,8 @@ spells out the assumption.
 
 The callee and argument-origin analysis throws away a call frame's temporary values
 before it keeps a call's results. It also refuses to use a captured value that might be
-stale across overlapping calls, or a generic `for` loop's control variables. Ordinary
+stale across overlapping calls. For a loop variable, `origins` says what the loop goes over,
+not which value the variable has in a given pass. Ordinary
 live locals, new definitions and the results of literal `require` calls keep their
 facts, except that a call discards the value of a local that an inner function may have
 changed. The [call-frame tests](crates/luad-oracle/tests/test_symbolic_callees_lua51.rs)
@@ -348,7 +349,7 @@ versions, use the `--facts` list above. The analysis commands refuse these versi
 Regression tests cover the fixes made through 0.7.0 to layout handling, operands, which
 files get analyzed, caller attribution and malformed input. They don't prove every instruction is
 interpreted correctly or that every vendor layout works. The
-[changelog](CHANGELOG.md#060--2026-12-24) has release details.
+[changelog](CHANGELOG.md#070--2026-12-25) has release details.
 
 `luad` also doesn't extract firmware, decompile, rebuild source, judge whether
 something is exploitable, or keep notes between runs. Other tools do those jobs, and
@@ -356,8 +357,8 @@ something is exploitable, or keep notes between runs. Other tools do those jobs,
 
 A small file can still need far more memory than its size. In our tests, a 4 MB file that
 holds nothing but a million calls took 180 MB in `disasm`, 1.4 GB in `callees` and
-`origins`, and 1.8 GB in `export`. Output can also be far larger than the input, because each
-instruction repeats the constant it uses: a 124 KB file made `origins -f json` write 7.7 GB.
+`origins`, and about 2 GB in `export` and `calls`. Output can also be far larger than the input, because each
+instruction repeats the constant it uses: a 124 KB file made `disasm -f json` write 1.6 GB.
 Run luad under time, memory and output limits on files you don't trust.
 
 "Valid" from `luad validate` means the file fits the selected format and passes the

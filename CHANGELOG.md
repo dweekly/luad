@@ -16,7 +16,7 @@ is promoted to a supported tier and no interface carries a compatibility promise
   arguments when a later entry is itself a call, as in `f({a, g(b), c})`. They used to
   report `unsupported-value`, or `open-argument-window` when the last entry was a call. That
   last entry is now `open-result-window` and stands for any number of values.
-- `origins`, `calls`, `callers` and `export` describe the variables of `for` loops as a new
+- `origins`, `callers` and `export` describe the variables of `for` loops as a new
   `loop-variable` kind that says what the loop goes over, such as the call to `ipairs(t)`, or
   a numeric loop's start, limit and step. They used to report `overwritten`. A local variable
   declared without a value at the start of a function is now `nil` instead of
@@ -35,8 +35,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
   luad could not follow is reported as `analysis-limit`. When a limit may have left something
   out of a list, the command says so and exits 5: `ANA-LIMIT-003` for parameter fields,
   `ANA-LIMIT-004` for the targets of calls, and `ANA-LIMIT-005` for `query` on
-  `origin.kind`. On 811 router files, `calls`
-  counts 18 calls in 4 files as affected by a limit.
+  `origin.kind`. `calls` instead prints how many calls a limit may have affected and exits 0.
+  On 811 router files, that is 18 calls in 4 files.
   One of the limits is for a whole file: `origins` takes 1 s on an 81 KB file of 40 functions
   with 48 nested loops each, where 0.6.0 took over 40 s.
   Strings count toward the limits. A 620 KB file that passes one 500 KB string to 10,000
@@ -46,7 +46,8 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - `callers` uses less memory on many files: searching 655 ordinary files takes 22 MB instead of
   133 MB. Files with very long strings or lists of constants can take twice as long.
 - luad refuses a file whose contents would need more than about 1 GB of memory, with
-  `CORE-LIMIT-006` and exit 5. An 8 MB file of empty constants took 1 GB in every command, and
+  `CORE-LIMIT-006`. Commands that read one file exit 5. `export` and `calls` can read many
+  files and report the refused one as failed. An 8 MB file of empty constants took 1 GB in every command, and
   a larger one could take many times that.
 - An invalid string reference in a Lua 5.5 file exits 1, and a string over the length limit
   exits 5. They were the wrong way round.
@@ -74,10 +75,9 @@ is promoted to a supported tier and no interface carries a compatibility promise
   variable, is no longer listed as a parameter field. That was already so for later loops.
 - `origins` describes lists of tables that look alike, such as `{{1, 2}, {3, 4}}`, which it
   gave up on before. Writing to a new table no longer makes it forget others that look the same.
-- Together, these changes to `origins` affect 1,286 of 87,320 arguments in 655 ordinary files.
-  Of these, 449 were unknown and now have at least part of a description, and 144 had one and
-  are now unknown, most of them because an inner function may have changed the value. The other
-  693 differ in detail, reason or evidence.
+- On 811 router files, `origins` says something else than 0.6.0 about 5,878 of 130,467
+  arguments, not counting those where only the evidence differs. Loop variables are part of 4,579
+  of them.
 - A chain of more than 24 field names, such as `p.a.b.c`, now gives `ANA-LIMIT-003` in `origins`
   and `export` when it starts at a parameter. The rest of the chain was left out silently.
 - `require` of a name longer than 1,024 bytes, counted with its escapes, no longer gives its
@@ -89,7 +89,7 @@ is promoted to a supported tier and no interface carries a compatibility promise
   took 4.6 s.
 - Comments in Lua 5.4 `disasm` cut upvalue names over 64 bytes and give the length, as they
   do for strings. JSON operands keep the whole name.
-- luad reads big-endian files of every supported Lua version, such as those in VLC packages
+- luad reads big-endian files of every Lua version it reads, such as those in VLC packages
   for s390x, PowerPC and older MIPS systems. The same program gives the same answers in either
   byte order, and `convert` writes a little-endian copy of a Lua 5.1 one. Before, luad refused
   them.
@@ -103,17 +103,18 @@ is promoted to a supported tier and no interface carries a compatibility promise
 - Source citations of Lua 5.1, 5.2, 5.3 and 5.5 instructions name the opcode's case in
   `lvm.c`, as on 5.4. The line numbers they gave before were wrong.
 - Validation reports more damage in Lua 5.2, 5.3 and 5.5 files: extended instructions without
-  their extension, captures of variables that don't exist, register numbers over 255 and
-  string constants without a value. On 5.5 it also checks that arithmetic is followed by its
+  their extension, captures of variables that don't exist and string constants without a
+  value. On 5.2 and 5.3 it also reports register numbers over 255. On 5.5 it also checks that arithmetic is followed by its
   metamethod instruction, and that stored constants and table sizes are possible.
 - `validate` refuses instructions that use more registers than their function has. On Lua 5.4 it
   checked one register of each instruction and only warned. On 5.2 and 5.3, `CALL`, `TAILCALL`,
-  `TFORCALL` and `SETLIST` could go one register too far, and on 5.5 `SETLIST` and `VARARG`
-  weren't checked. `cfg`, `xrefs` and `query` refuse such Lua 5.4 files too.
+  `TFORCALL` and `SETLIST` could go one or two registers too far, and on 5.5 `SETLIST` and `VARARG`
+  weren't checked. `cfg`, `xrefs`, `query` and `diff` refuse such Lua 5.4 files too.
 - `validate --strict` no longer refuses Lua 5.3 and 5.5 functions that use more than 250
   registers. Those versions allow up to 255, though the 5.3 compiler stops at 254.
-- `cfg`, `xrefs`, `query` and `diff` no longer say that a good Lua 5.2, 5.3 or 5.5 file "failed
-  validation checks". They say that the command doesn't support its Lua version.
+- Given a good Lua 5.2, 5.3 or 5.5 file, `cfg`, `xrefs`, `query`, `diff` and `convert` no longer
+  say that it "failed validation checks". They say that the command doesn't support its Lua
+  version. `query --input-list` still says that validation failed.
 - On damaged Lua 5.4 files, `companion_pc` in `disasm` links two instructions only when their
   opcodes form a pair. It linked `LOADKX` or a metamethod instruction to any neighbor.
 - `disasm -f json` no longer labels the upvalue number of Lua 5.4 `GETUPVAL`, `SETUPVAL`,
