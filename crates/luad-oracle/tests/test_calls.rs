@@ -2153,14 +2153,17 @@ fn a_loop_at_the_start_of_a_function_brings_its_values_back() {
     let (expression, callee) =
         callees("if flag then f = os.execute end if f then f('id') end f = other");
     assert!(expression.contains("param[0]"), "{expression}");
-    assert!(matches!(
-        callee,
-        CalleeResolution::Unresolved {
-            reason: CalleeUnresolvedReason::ControlFlowConflict
-        }
-    ));
+    let is_conflict = |callee: &CalleeResolution| {
+        matches!(
+            callee,
+            CalleeResolution::Unresolved {
+                reason: CalleeUnresolvedReason::ControlFlowConflict
+            }
+        )
+    };
+    assert!(is_conflict(&callee), "{callee:?}");
     let (_, callee) = callees("other('id') other = os.execute");
-    assert!(!is_named(&callee), "{callee:?}");
+    assert!(is_conflict(&callee), "{callee:?}");
     // The nil before the first pass can't be called, so one name is left.
     let (_, callee) = callees("if f then f('id') end f = os.execute");
     assert!(is_named(&callee), "{callee:?}");
