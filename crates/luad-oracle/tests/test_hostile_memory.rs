@@ -440,3 +440,33 @@ fn test_history_of_a_captured_value_is_not_copied_per_closure_without_limit() {
         &commands,
     );
 }
+
+#[test]
+fn test_lists_of_values_with_a_long_history_are_not_copied_per_branch() {
+    let history = format!(
+        "return function(c) local v if c then v = 1 {} else v = 1 end ",
+        "elseif c then v = 1 ".repeat(3_999)
+    );
+    let entries = "v, ".repeat(50);
+    let lists: String = (1..9)
+        .map(|n| format!("local t{n} = {{{entries}}} "))
+        .collect();
+    let stores: String = (1..9).map(|n| format!("c.a = t{n} ")).collect();
+    let copies: String = (1..15).map(|n| format!("local a{n} = t ")).collect();
+    let programs = [
+        // Each branch reads every list, so another table may hold it too.
+        format!(
+            "{history} {lists} {} end",
+            format!("if c then {stores} return end ").repeat(100)
+        ),
+        // Each branch calls something, which may change every list.
+        format!(
+            "{history} local t = {{{entries}}} {copies} {} end",
+            "if c then c() return end ".repeat(1_000)
+        ),
+    ];
+    for source in programs {
+        let bytes = luad_oracle::compile_source_lua51(&source, true).expect("compile");
+        assert_commands("lists.luac", &bytes, BUDGET_KIB, 0, &[&["origins"]]);
+    }
+}
