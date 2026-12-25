@@ -1767,16 +1767,18 @@ fn invalidate_table_aliases(
     if aliases.is_empty() {
         return 0;
     }
+    let compared = Cell::new(0);
     let is_alias = |part: &OriginExpression| {
-        contains_table(part) && aliases.iter().any(|alias| same_shape(part, alias))
+        let mut aliases = aliases.iter();
+        aliases.any(|alias| shapes_match(part, alias, &compared))
     };
     let looked_at = forget_tables_in_registers(state, &is_alias, instruction, captures);
-    looked_at.saturating_mul(aliases.len())
+    looked_at.saturating_add(compared.get())
 }
 
 /// Forget the tables of every register that `may_change` selects, but keep the entries of a
 /// list that only its own register refers to. Tables inside such a list can still change.
-/// Returns how many expression nodes were looked at.
+/// Returns how many expression nodes were looked at, with those of new values counted in full.
 fn forget_tables_in_registers(
     state: &mut RegisterState,
     may_change: &dyn Fn(&OriginExpression) -> bool,
@@ -1823,6 +1825,7 @@ fn forget_tables_in_registers(
                 forget_tables(&mut rewritten, &may_change, instruction);
             }
         }
+        looked_at.set(looked_at.get() + retained_nodes(&rewritten) * NODES_LOOKED_AT_PER_WORK);
         *value = FlowValue::table(rewritten, is_private);
     }
     looked_at.get()
@@ -2418,8 +2421,15 @@ fn reconstruct_table_literal(
                         }
                     }
                     EffectTarget::RegisterRangeToTop { start } => {
+                        // Fewer values may come than would replace every copy up there.
+                        if aliases.range(*start..).next().is_some() {
+                            reachable_elsewhere = true;
+                            incomplete = true;
+                        }
                         aliases.retain(|r| *r < *start);
-                        possible_aliases.retain(|r| *r < *start);
+                        if reachable_elsewhere {
+                            possible_aliases.extend(*start..=u8::MAX);
+                        }
                         newer_tables.retain(|r, _| *r < *start);
                     }
                     _ => {}
@@ -3515,8 +3525,18 @@ fn merge_equal(left: &OriginExpression, right: &OriginExpression) -> Option<Orig
 
 /// Whether two expressions are equal apart from the evidence of every node in them.
 fn same_shape(left: &OriginExpression, right: &OriginExpression) -> bool {
+    shapes_match(left, right, &Cell::new(0))
+}
+
+/// `same_shape`, adding the number of nodes compared to `compared`.
+fn shapes_match(left: &OriginExpression, right: &OriginExpression, compared: &Cell<usize>) -> bool {
+    compared.set(compared.get() + 1);
     let all = |left: &[OriginExpression], right: &[OriginExpression]| {
-        left.len() == right.len() && left.iter().zip(right).all(|(l, r)| same_shape(l, r))
+        left.len() == right.len()
+            && left
+                .iter()
+                .zip(right)
+                .all(|(l, r)| shapes_match(l, r, compared))
     };
     match (&left.kind, &right.kind) {
         (
@@ -3530,7 +3550,11 @@ fn same_shape(left: &OriginExpression, right: &OriginExpression) -> bool {
                 key: right_key,
                 key_id: right_id,
             },
-        ) => left_key == right_key && left_id == right_id && same_shape(left_base, right_base),
+        ) => {
+            left_key == right_key
+                && left_id == right_id
+                && shapes_match(left_base, right_base, compared)
+        }
         (OriginExpressionKind::Concat { parts: l }, OriginExpressionKind::Concat { parts: r })
         | (
             OriginExpressionKind::Table { entries: l },
@@ -3553,7 +3577,9 @@ fn same_shape(left: &OriginExpression, right: &OriginExpression) -> bool {
             left_incomplete == right_incomplete
                 && left_fields.len() == right_fields.len()
                 && left_fields.iter().zip(right_fields).all(|(l, r)| {
-                    l.key == r.key && l.key_id == r.key_id && same_shape(&l.value, &r.value)
+                    l.key == r.key
+                        && l.key_id == r.key_id
+                        && shapes_match(&l.value, &r.value, compared)
                 })
         }
         (
@@ -3565,7 +3591,7 @@ fn same_shape(left: &OriginExpression, right: &OriginExpression) -> bool {
                 operator: right_operator,
                 operand: right_operand,
             },
-        ) => left_operator == right_operator && same_shape(left_operand, right_operand),
+        ) => left_operator == right_operator && shapes_match(left_operand, right_operand, compared),
         (
             OriginExpressionKind::Binary {
                 operator: left_operator,
@@ -3579,8 +3605,8 @@ fn same_shape(left: &OriginExpression, right: &OriginExpression) -> bool {
             },
         ) => {
             left_operator == right_operator
-                && same_shape(left_left, right_left)
-                && same_shape(left_right, right_right)
+                && shapes_match(left_left, right_left, compared)
+                && shapes_match(left_right, right_right, compared)
         }
         // Every remaining kind is a leaf, whose evidence is outside its `kind`.
         (left, right) => left == right,
