@@ -600,7 +600,7 @@ fn test_a_table_changed_through_a_value_a_limit_hides_is_not_known() {
         // Here the table is one of two options, so the limit also hides the kind of the set.
         let source = format!(
             "{} local k = other return function()
-                local t = {{'old'}}
+                local t = {{'old'}} local u = t
                 if more then k[1] = 'new' end
                 sink(t)
             end",
