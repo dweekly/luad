@@ -113,7 +113,10 @@ fn file_count(files: usize) -> String {
 
 fn luajit_count(files: usize) -> String {
     let verb = if files == 1 { "is" } else { "are" };
-    format!("{files} of them {verb} LuaJIT bytecode, which luad doesn't read")
+    format!(
+        "{} {verb} LuaJIT bytecode, which luad doesn't read",
+        file_count(files)
+    )
 }
 
 struct Summary {

@@ -392,11 +392,12 @@ fn looks_like_text(bytes: &[u8]) -> bool {
 
 /// Whether this is LuaJIT bytecode, which can also follow a `#!` line.
 fn is_luajit(bytes: &[u8]) -> bool {
-    let line = bytes.iter().position(|&byte| byte == b'\n');
-    let after_line = line.filter(|_| bytes.starts_with(b"#"));
-    after_line
-        .map_or(bytes, |end| &bytes[end + 1..])
-        .starts_with(b"\x1bLJ")
+    let mut code = bytes;
+    if bytes.starts_with(b"#") {
+        let line = bytes.iter().position(|&byte| byte == b'\n');
+        code = line.map_or(&[], |end| &bytes[end + 1..]);
+    }
+    code.starts_with(b"\x1bLJ")
 }
 
 /// Why luad doesn't read a file that is neither text nor any kind of official bytecode, to
