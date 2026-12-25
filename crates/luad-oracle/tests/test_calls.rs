@@ -100,6 +100,10 @@ fn tables_that_a_call_could_change_are_not_described() {
         "local t = {'a'} G = t G[1] = 'b' sink(t)",
         "local t = {'a'} for _ in function(s) s[1] = 'b' end, t do end sink(t)",
         "local t = {'a'} G = t for _ in g do sink(t) end",
+        // `x`'s metamethods can return any table.
+        "local t = {'a'} G = t local r = x .. 'a' r[1] = 'b' sink(t)",
+        "local t = {'a'} G = t local r = x + 1 r[1] = 'b' sink(t)",
+        "local t = {'a'} G = t local r = -x r[1] = 'b' sink(t)",
     ] {
         let found = sinks(source);
         assert!(!found.is_empty(), "{source}");
@@ -682,6 +686,17 @@ fn a_captured_variable_changed_in_place_is_not_known() {
         concat.unwrap().raw_word = replacement;
         assert_eq!(expressions(&chunk), ["sink(<mutable-capture>)"], "{source}");
     }
+}
+
+/// The same for a table with named fields.
+#[test]
+fn a_metamethod_can_return_a_table_that_was_stored_elsewhere() {
+    let kept = r#"sink({k = 1.0, <more>})"#;
+    let known = "local t = {} G = t t.k = 1 local r = x .. 'a' sink(t)";
+    assert_eq!(sinks(known), [kept]);
+    let source = "local t = {} G = t t.k = 1 local r = x .. 'a' r.k = 2 sink(t)";
+    let found = sinks(source);
+    assert!(!found[0].contains("1.0"), "{found:?}");
 }
 
 /// `CONCAT` leaves what it has joined so far in its operands' registers, and `LOADNIL` clears its

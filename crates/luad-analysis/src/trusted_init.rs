@@ -261,6 +261,15 @@ pub(crate) fn admit_trusted_module(chunk: &Chunk) -> TrustedOutcome {
                 *slot = Token::Other;
             }
         }
+        if let Some((start, end)) = crate::call_frame::changed_in_place(instruction) {
+            for slot in registers
+                .iter_mut()
+                .take(usize::from(end) + 1)
+                .skip(usize::from(start))
+            {
+                *slot = Token::Other;
+            }
+        }
         for target in &instruction.writes {
             for register in written_registers(target, frame) {
                 if let Some(slot) = registers.get_mut(register) {

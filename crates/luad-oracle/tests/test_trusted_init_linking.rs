@@ -300,3 +300,39 @@ fn test_links_stay_certain_when_their_evidence_is_too_much_to_repeat() {
     let kept: usize = many.iter().map(|link| link.evidence.len()).sum();
     assert!(kept < 600_000, "{kept}");
 }
+
+#[test]
+fn test_trusted_init_does_not_take_a_module_name_that_concat_replaced() {
+    use luad_dialect_lua51::opcodes::{Opcode51, RawInstruction51};
+    let source = "local u = require 'luci.util' local name, x = 'luci.sys', w \
+                  local s = name .. x module(name) function exec() end";
+    let (identity, mut chunk) = compiled("provider.luac", source);
+    let link = |identity: &InputIdentity, chunk: &luad_core::Chunk| {
+        let caller = compiled("caller.luac", CALLER);
+        let provider = (identity.clone(), chunk.clone());
+        let links =
+            analyze_corpus_links(&[provider, caller], LinkConvention::LuciModuleTrustedInit);
+        let mut links = links.into_iter();
+        links
+            .find(|link| link.caller_path == "caller.luac")
+            .unwrap()
+            .status
+    };
+    let words = &mut chunk.main_proto.instructions;
+    let concat = words
+        .iter_mut()
+        .find(|word| RawInstruction51::from_word(word).opcode == Some(Opcode51::Concat));
+    let concat = concat.unwrap();
+    // The compiler copies the operands to new registers, so `name` stays what it was.
+    assert_eq!(
+        concat.raw_word,
+        RawInstruction51::encode_iabc(Opcode51::Concat, 3, 3, 4)
+    );
+    let in_place = RawInstruction51::encode_iabc(Opcode51::Concat, 3, 1, 2);
+    let mut changed = chunk.clone();
+    let word = changed.main_proto.instructions.iter_mut();
+    let mut word = word.filter(|w| RawInstruction51::from_word(w).opcode == Some(Opcode51::Concat));
+    word.next().unwrap().raw_word = in_place;
+    assert_eq!(link(&identity, &chunk), LinkStatus::Resolved);
+    assert_ne!(link(&identity, &changed), LinkStatus::Resolved);
+}
