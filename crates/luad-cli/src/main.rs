@@ -2442,8 +2442,10 @@ fn handle_convert(args: &ConvertArgs, writer: &mut impl io::Write) -> io::Result
     if whole_floats > 0 {
         writeln!(
             writer,
-            "{whole_floats} of the numbers {} written like 1.0. A decompiler can show them as 1, because stock Lua 5.1 stores both alike.",
-            if whole_floats == 1 { "was" } else { "were" }
+            "{} stored as {}, like 1.0. A decompiler can show {} as 1, because stock Lua 5.1 stores both alike.",
+            if whole_floats == 1 { "1 whole number was".to_string() } else { format!("{whole_floats} whole numbers were") },
+            if whole_floats == 1 { "a float" } else { "floats" },
+            if whole_floats == 1 { "it" } else { "them" }
         )?;
     }
     Ok(ExitCode::Success)

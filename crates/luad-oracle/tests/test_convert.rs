@@ -615,7 +615,7 @@ fn folders_that_differ_in_case_stay_apart() {
 
 /// OpenWrt's compiler keeps `1.0` apart from `1`, and the standard format cannot.
 #[test]
-fn numbers_written_like_floats_are_mentioned() {
+fn whole_numbers_stored_as_floats_are_mentioned() {
     let dir = tempfile::tempdir().unwrap();
     let from = dir.path().join("files");
     std::fs::create_dir(&from).unwrap();
@@ -625,14 +625,19 @@ fn numbers_written_like_floats_are_mentioned() {
     let mut whole = vendor.clone();
     whole[at.unwrap()..][..8].copy_from_slice(&1f64.to_le_bytes());
     std::fs::write(from.join("whole"), whole).unwrap();
-    std::fs::write(from.join("other"), vendor).unwrap();
+    let mut other = vendor;
+    other[at.unwrap()..][..8].copy_from_slice(&(-0f64).to_le_bytes());
+    std::fs::write(from.join("other"), other).unwrap();
     for (name, expected) in [
         (
             "files/whole",
-            Some("1 of the numbers was written like 1.0."),
+            Some("1 whole number was stored as a float, like 1.0."),
         ),
         ("files/other", None),
-        ("files", Some("Numbers written like 1.0 are in 1 file.")),
+        (
+            "files",
+            Some("Whole numbers stored as floats, like 1.0, are in 1 file."),
+        ),
     ] {
         let to = dir.path().join(name.replace('/', "-") + ".out");
         let result = convert(&dir.path().join(name), &to, &[]);

@@ -146,7 +146,7 @@ impl Summary {
         if self.with_whole_floats > 0 {
             writeln!(
                 writer,
-                "Numbers written like 1.0 are in {}. A decompiler can show them as 1, because stock Lua 5.1 stores both alike.",
+                "Whole numbers stored as floats, like 1.0, are in {}. A decompiler can show them as 1, because stock Lua 5.1 stores both alike.",
                 file_count(self.with_whole_floats)
             )?;
         }
