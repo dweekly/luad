@@ -3,7 +3,9 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use luad_analysis::{list_calls, CallListing, CallNameMatch, MAX_CALL_NAME};
+use luad_analysis::{
+    list_calls, visit_calls, CallFilter, CallListing, CallNameMatch, ListedCall, MAX_CALL_NAME,
+};
 use luad_core::diagnostic::Verdict;
 use luad_core::model::{Chunk, ConstantValue};
 use luad_dialect_lua51::{validate_chunk_lua51, Opcode51 as Op, RawInstruction51 as Raw};
@@ -1126,6 +1128,13 @@ fn descriptions_are_bounded() {
     assert!(every
         .iter()
         .all(|one| one.len() < 2_010 && one.ends_with('…')));
+    // The calls listed carry their arguments too, and those hold the string only so often.
+    let holds_text = |call: &ListedCall| !format!("{:?}", call.argument_window).contains("Limit");
+    let listed = list(&source, &["sink"]).calls;
+    assert!(holds_text(&listed[0]) && !holds_text(&listed[499]));
+    // Calls that are not listed don't count.
+    let last = list(&format!("{source} print(s)"), &["print"]).calls;
+    assert!(holds_text(&last[0]));
     let nested = format!("sink({}x{})", "f(".repeat(100), ")".repeat(100));
     let [one] = &sinks(&nested)[..] else { panic!() };
     assert!(one.contains("<result of proto:0:pc:"), "{one}");
@@ -1433,4 +1442,46 @@ fn a_list_put_into_itself_is_not_described_inside() {
         ]
     });
     assert_eq!(expressions(&chunk), ["sink({<unsupported-value>})"]);
+}
+
+#[test]
+fn calls_left_out_do_not_use_up_the_text_limit() {
+    let long = "a".repeat(200_000);
+    let source = format!(
+        "local s = '{long}' {} sink(x .. '{}')",
+        "sink(s) ".repeat(100),
+        "b".repeat(40)
+    );
+    let chunk = compile_and_parse_lua51(&source, true).unwrap();
+    let last_is_known = |computed| {
+        let filter = CallFilter {
+            computed,
+            ..CallFilter::default()
+        };
+        let mut last = None;
+        let visit = |call| {
+            last = Some(call);
+            Ok::<(), ()>(())
+        };
+        let listing = visit_calls(&chunk, filter, visit).unwrap();
+        // The other calls say that something is missing.
+        assert_eq!(listing.limited > 0, !computed);
+        let window = serde_json::to_string(&last.unwrap().argument_window).unwrap();
+        !window.contains("analysis-limit")
+    };
+    assert!(last_is_known(true));
+    assert!(!last_is_known(false));
+
+    // Text output doesn't show the arguments that were left out, so it doesn't count them.
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("long.luac");
+    std::fs::write(&path, compile_source_lua51(&source, true).unwrap()).unwrap();
+    let warns = |format| {
+        let mut command = Command::new(luad_binary_path());
+        let output = command.args(["calls", "--format", format]).arg(&path);
+        let stdout = String::from_utf8(output.output().unwrap().stdout).unwrap();
+        stdout.contains("analysis limit") || stdout.contains("\"limited_calls\":2")
+    };
+    assert!(warns("jsonl"));
+    assert!(!warns("text"));
 }

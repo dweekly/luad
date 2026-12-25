@@ -1,6 +1,7 @@
 //! Lossless AST model representing parsed Lua chunks, headers, prototypes, constants,
 //! code, upvalues, and debug metadata.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -16,7 +17,7 @@ use crate::scalar;
 // clone, so owned buffers would let a small file with one long string use gigabytes. This is
 // not a doc comment because doc comments become part of the published schema.
 /// A lossless Lua string retaining exact byte contents along with escaped display representation.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LuaString {
     /// Raw byte sequence of the string.
     pub raw_bytes: Arc<[u8]>,
@@ -26,7 +27,35 @@ pub struct LuaString {
     pub is_utf8: bool,
 }
 
+// The other fields follow from the bytes, and the escaped text can be four times as long.
+impl PartialEq for LuaString {
+    fn eq(&self, other: &Self) -> bool {
+        self.is_copy_of(other) || self.raw_bytes == other.raw_bytes
+    }
+}
+
+impl Ord for LuaString {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.is_copy_of(other) {
+            return Ordering::Equal;
+        }
+        self.raw_bytes.cmp(&other.raw_bytes)
+    }
+}
+
+impl PartialOrd for LuaString {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 impl LuaString {
+    /// Whether both hold the same bytes in memory, and not just equal ones.
+    #[must_use]
+    pub fn is_copy_of(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.raw_bytes, &other.raw_bytes)
+    }
+
     /// Create a LuaString from raw byte slice.
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Self {

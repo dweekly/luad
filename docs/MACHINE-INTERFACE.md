@@ -679,7 +679,9 @@ place. It looks like Lua but is not source: `param[0]` is the first parameter of
 calling function, `0/1:param[0]` belongs to another function, `<a | b>` means either value
 can arrive, `<item 2 of ipairs(t)>` is the second variable of a `for` loop, `<number from 1.0
 to #t>` is the variable of a numeric one, and `<dynamic-key>` and similar are the reasons `origins` gives for an unknown
-value. After 2,000 bytes it is cut and ends in `…`. `argument_window` has the full tree.
+value. After 2,000 bytes it is cut and ends in `…`. `argument_window` has the full tree, except
+that the arguments listed for one file can have about 16 MB of text together. After that, an
+argument with a string or name of 32 bytes or more is `unknown` with reason `analysis-limit`.
 `constant_arguments` is true when every argument is a constant; `--computed` leaves those
 calls out.
 
@@ -695,7 +697,8 @@ is, or may be, unknown because luad reached an analysis limit. Any of them could
 the name. Once a limit has stopped the analysis of one function, the count can include any call
 in the file that has an unknown function or argument. A limit can also hide only part of a
 value, or leave it unknown for another reason, such as `unsupported-value`, and such calls
-aren't counted.
+aren't counted. JSONL also counts listed calls that had an argument left out of
+`argument_window` for its text, so there the number can depend on which calls are listed.
 Text output gives the number when it isn't 0. The exit code stays 0.
 
 ### `callers`
