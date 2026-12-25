@@ -901,6 +901,15 @@ fn run_dataflow(
     }
 }
 
+fn is_overwritten(value: &OriginExpression) -> bool {
+    matches!(
+        value.kind,
+        OriginExpressionKind::Unknown {
+            reason: OriginUnknownReason::Overwritten,
+        }
+    )
+}
+
 fn nil_from(evidence: StableId) -> FlowValue {
     let nil = OriginExpressionKind::Literal {
         constant_id: None,
@@ -1156,6 +1165,20 @@ fn meet_value(left: &FlowValue, right: &FlowValue) -> FlowValue {
             // The variable of one loop, seen from its first round and from the others.
             if let Some(variable) = meet_counts(left, right) {
                 return FlowValue::origin(variable);
+            }
+            // Where ways out of a loop meet, its variables may hold anything. Nothing that a
+            // compiler writes reads them there, so only say that.
+            let is_loop_variable = |value: &OriginExpression| {
+                matches!(value.kind, OriginExpressionKind::LoopVariable { .. })
+            };
+            if (is_loop_variable(left) && is_overwritten(right))
+                || (is_overwritten(left) && is_loop_variable(right))
+            {
+                let known = if is_overwritten(left) { left } else { right };
+                if known.counts.is_none() {
+                    return FlowValue::Origin(Arc::clone(known));
+                }
+                return FlowValue::origin(OriginExpression::clone(known));
             }
             if let Some(cutoff) = first_cutoff(left).or_else(|| first_cutoff(right)) {
                 return FlowValue::origin(unknown(
