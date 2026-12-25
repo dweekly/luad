@@ -34,7 +34,7 @@ const MAX_VALUE_WORK: usize = 4_000_000;
 /// Most work spent building the register values of all functions in one file.
 ///
 /// A small function can cost as much as `MAX_VALUE_WORK`, and a file can repeat it.
-const MAX_FILE_VALUE_WORK: usize = 12_000_000;
+const MAX_FILE_VALUE_WORK: usize = 24_000_000;
 
 /// Registers compared where paths meet, for each unit of work.
 const REGISTERS_MET_PER_WORK: usize = 16;
