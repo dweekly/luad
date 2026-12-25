@@ -615,6 +615,41 @@ fn test_tables_that_share_one_large_value_are_described_until_the_limit() {
     assert!(limited(150));
 }
 
+#[test]
+fn test_a_long_string_is_not_printed_for_every_use_of_it() {
+    let text = "a".repeat(20_000);
+    let programs = [
+        ("origins", format!("local s = '{text}' "), "sink(s) "),
+        ("callees", format!("local f = t['{text}'] "), "f() "),
+        (
+            "origins",
+            "local p = ... return function(p) local x ".into(),
+            "x = p.LONG ",
+        ),
+    ];
+    for (command, before, used) in programs {
+        let used = used.replace("LONG", &text);
+        let after = if before.contains("return") { "end" } else { "" };
+        let printed = |uses: usize| {
+            let source = before.clone() + &used.repeat(uses) + after;
+            let (_, records) = json_lines(&source, &[command, "-f", "jsonl"]);
+            let lines = records.iter().map(ToString::to_string);
+            lines.filter(|line| line.contains(&text)).count()
+        };
+        assert_eq!(printed(10), 10, "{command}");
+        let many = printed(4_000);
+        assert!((300..3_999).contains(&many), "{command}: {many}");
+    }
+    // A string that is itself called is not printed, so it hides no other call.
+    let source = format!("local s = '{text}' {} os.execute()", "s() ".repeat(4_000));
+    let (code, records) = json_lines(&source, &["callees", "-f", "jsonl"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        records[4_001]["data"]["resolution"]["segments"][1],
+        "execute"
+    );
+}
+
 fn count_of(records: &[Value], record_type: &str) -> usize {
     records
         .iter()

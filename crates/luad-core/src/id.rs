@@ -10,8 +10,24 @@ use std::sync::Arc;
 /// Prototype structural path, representing nesting hierarchy (e.g. "0/2/1").
 ///
 /// Clones share the indices, because every instruction and constant ID carries its path.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProtoPath(pub Arc<[usize]>);
+
+impl Ord for ProtoPath {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Most compared paths are clones, and a path can be long.
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return std::cmp::Ordering::Equal;
+        }
+        self.0.cmp(&other.0)
+    }
+}
+
+impl PartialOrd for ProtoPath {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 impl ProtoPath {
     /// Root prototype path "0".

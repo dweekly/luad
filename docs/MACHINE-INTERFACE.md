@@ -699,7 +699,9 @@ means that it can have other fields. Strings
 joined to each other are shown as one. `f(g())` passes every result of `g`, or only the first, as
 in `f((g()))`; `argument_window` tells which. All numbers of Lua 5.1 are floats, so a whole one has no
 `.0` there, while Lua 5.4 files show `1` and `1.0`. After 2,000 bytes the text is cut and ends
-in `…`. `argument_window` has the full tree.
+in `…`. `argument_window` has the full tree, except
+that the arguments listed for one file can have about 16 MB of text together. After that, an
+argument with a string or name of 32 bytes or more is `unknown` with reason `analysis-limit`.
 `constant_arguments` is true when every argument is a constant; `--computed` leaves those
 calls out.
 
@@ -715,7 +717,8 @@ is, or may be, unknown because luad reached an analysis limit. Any of them could
 the name. Once a limit has stopped the analysis of one function, the count can include any call
 in the file that has an unknown function or argument. A limit can also hide only part of a
 value, or leave it unknown for another reason, such as `unsupported-value`, and such calls
-aren't counted.
+aren't counted. JSONL also counts listed calls that had an argument left out of
+`argument_window` for its text, so there the number can depend on which calls are listed.
 Text output gives the number when it isn't 0. The exit code stays 0.
 
 ### `callers`
