@@ -215,6 +215,11 @@ fn tables_that_a_metamethod_was_given_are_not_described() {
             assert_ne!(shown, kept, "{source}");
         }
     };
+    let assert_unknown_inside = |source: &str| {
+        for shown in sinks(source) {
+            assert!(!shown.contains(r#""a""#), "{source}: {shown}");
+        }
+    };
     let given = [
         "o.k = t",
         "o[t] = 1",
@@ -312,6 +317,14 @@ fn tables_that_a_metamethod_was_given_are_not_described() {
             assert!(!shown.contains(r#""a""#), "{source}: {shown}");
         }
     }
+    // The register that gets a table from inside another one had that other one.
+    for from in ["u[1]", "u.k"] {
+        assert_unknown_inside(&format!(
+            "local v function F() local o, s, u = o, sink
+            do local t = {{'a'}} u = {{t, k = t}} v = t end
+            local x, y, z = 1, 2, 3 u = {from} local w = o + 1 s(u) end"
+        ));
+    }
     // By way of a variable of an outer function.
     for code in [
         "v = {k = t} local x = o + v.k",
@@ -355,7 +368,15 @@ fn tables_that_a_metamethod_was_given_are_not_described() {
 #[test]
 fn a_register_that_held_a_new_table_may_hold_another_value() {
     type Code = fn(&dyn Fn(&str) -> u32) -> Vec<u32>;
-    let cases: [Code; 3] = [
+    let cases: [Code; 4] = [
+        // A register copied to itself, whose table a global has.
+        |k| {
+            vec![
+                Raw::encode_iabc(Op::NewTable, 1, 0, 0),
+                Raw::encode_iabx(Op::SetGlobal, 1, k("o")),
+                Raw::encode_iabc(Op::Move, 1, 1, 0),
+            ]
+        },
         // The test leaves `o` in R(1).
         |k| {
             vec![
