@@ -702,8 +702,9 @@ function apply(macs)
 end
 ```
 
-unluac-rs 2.0.0 loses the value of `list` (2026-12-25). This source, shown without its comments,
-still compiles:
+unluac-rs 2.0.0 loses the value of `list` (2026-12-25; it looks like the bug reported as
+[issue 44](https://github.com/x3zvawq/unluac-rs/issues/44)). This source, shown without its
+comments, still compiles:
 
 ```lua
 function apply(a)
