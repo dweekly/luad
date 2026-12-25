@@ -1255,7 +1255,7 @@ pub struct CallFilter<'a> {
     pub without_arguments: bool,
 }
 
-/// List the calls of a validated Lua 5.1 chunk to any of `requested`, or every call when it
+/// List the calls of a validated Lua 5.1 or 5.4 chunk to any of `requested`, or every call when it
 /// is empty. `unnamed` adds the calls whose function has no known name.
 #[must_use]
 pub fn list_calls(chunk: &Chunk, requested: &[String], unnamed: bool) -> CallListing {
